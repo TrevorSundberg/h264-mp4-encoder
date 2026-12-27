@@ -1,14 +1,15 @@
 // Starts the browsers. Chrome and Edge are the installed ones; Firefox and WebKit are Playwright's
 // own builds, from `npx playwright-core install firefox webkit` (PLAYWRIGHT_BROWSERS_PATH works).
-// With HME_TEST_NO_GPU=1, Chrome and Edge do as on a machine without a graphics card.
+// With HME_TEST_NO_GPU=1, all but WebKit do as on a machine without a graphics card.
 import { existsSync } from "node:fs";
 import { chromium, firefox, webkit } from "playwright-core";
 
-const args = process.env.HME_TEST_NO_GPU ? ["--disable-gpu"] : [];
+const hasNoGpu = Boolean(process.env.HME_TEST_NO_GPU);
+const args = hasNoGpu ? ["--disable-gpu"] : [];
 const LAUNCH = {
   chrome: () => chromium.launch({ channel: "chrome", args }),
   edge: () => chromium.launch({ channel: "msedge", args }),
-  firefox: () => firefox.launch(),
+  firefox: () => firefox.launch({ firefoxUserPrefs: hasNoGpu ? { "webgl.disabled": true } : {} }),
   webkit: () => webkit.launch(),
 };
 

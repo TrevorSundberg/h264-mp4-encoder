@@ -809,6 +809,7 @@ function snapshotTests(gpuTest) {
       for (const type of ["2d", "webgl", "webgl2"]) {
         const canvas = createCanvas(kind);
         const context = canvas.getContext(type);
+        if (!context) continue; // No WebGL on this machine.
         const draw = i => paint[type](context, i);
         const wanted = await reference();
         const Real = VideoFrame;
@@ -827,6 +828,7 @@ function snapshotTests(gpuTest) {
   gpuTest("a canvas that a worker draws on", async () => {
     const result = {};
     for (const type of ["2d", "webgl", "webgl2"]) {
+      if (!createCanvas("offscreen").getContext(type)) continue; // No WebGL on this machine.
       const canvas = createCanvas("dom");
       document.body.append(canvas);
       const script = `onmessage = ({ data: [canvas, type] }) => {
@@ -848,7 +850,9 @@ function snapshotTests(gpuTest) {
       const control = canvas.transferControlToOffscreen();
       worker.postMessage([control, type], [control]);
       const probe = new OffscreenCanvas(1, 1).getContext("2d", { willReadFrequently: true });
+      const start = performance.now();
       do {
+        if (performance.now() - start > 30000) throw new Error(`Nothing was drawn with ${type}`);
         await new Promise(requestAnimationFrame);
         probe.drawImage(canvas, 0, 0);
       } while (probe.getImageData(0, 0, 1, 1).data[0] !== 200);

@@ -324,8 +324,8 @@ export function webCodecsTests(name, pageTest, isSoftware) {
       ];
       for (const [fault, at, settings, message] of FAULTS) {
         encoderTest(`${fault} at frame ${at}${settings.stream ? ", with onData" : ""}`, async page => {
-          // Firefox and encoders in software cannot hold the quality constant, so "auto" would not use them without a bitrate.
-          const run = (backend, slow) => page.evaluate(settings => encodeNumbered(settings), { groupOfPictures: 20, kbps: name === "firefox" || isSoftware ? 900 : 0, ...settings, backend, worker: `/page/broken-worker.js?${slow}fault=${fault}&at=${at}` });
+          // Firefox, WebKit and encoders in software cannot hold the quality constant, so "auto" would not use them without a bitrate.
+          const run = (backend, slow) => page.evaluate(settings => encodeNumbered(settings), { groupOfPictures: 20, kbps: name === "firefox" || name === "webkit" || isSoftware ? 900 : 0, ...settings, backend, worker: `/page/broken-worker.js?${slow}fault=${fault}&at=${at}` });
           assert.equal((await run("webcodecs", "")).error, message);
           // "auto" may use our encoder in the first attempt, while the browser looks for its hardware.
           let result;
@@ -341,19 +341,22 @@ export function webCodecsTests(name, pageTest, isSoftware) {
           assert.deepEqual(numbersIn(file), upTo(45));
           // Ours continues with a key frame at the first missing frame, which the encoder may still have held.
           const switched = switchOf(file);
-          if (at) assert.ok(switched > 0 && switched <= at, `switched at ${switched}, key frames ${keysOf(file)}`);
+          // Firefox on Linux holds all of them until the end, and then the whole video is ours.
+          if (at && !(name === "firefox" && switched === undefined)) assert.ok(switched > 0 && switched <= at, `switched at ${switched}, key frames ${keysOf(file)}`);
           else assert.equal(switched, undefined);
-          const played = await page.evaluate(async ({ file, at }) => {
+          // After the switch and then before it, which needs the first parameter sets again. WebKit
+          // on Linux plays all fragments, but seeks only in the first ones.
+          const shown = name === "webkit" && settings.stream ? [3] : [Math.min(44, at + 5), 3];
+          const played = await page.evaluate(async ({ file, shown }) => {
             const data = Uint8Array.from(atob(file), character => character.charCodeAt(0));
             const points = Array.from({ length: 8 }, (_, bit) => [bit * 40 + 20, 16]);
-            // After the switch and then before it, which needs the first parameter sets again.
             const results = [];
-            for (const frame of [Math.min(44, at + 5), 3]) results.push(await playBack(data, { width: 320, height: 180, time: (frame + 0.5) / 30, points }));
+            for (const frame of shown) results.push(await playBack(data, { width: 320, height: 180, time: (frame + 0.5) / 30, points }));
             return results;
-          }, { file: result.file, at });
+          }, { file: result.file, shown });
           for (const [i, { error, pixels }] of played.entries()) {
             assert.equal(error, undefined);
-            assert.equal(pixels.reduce((number, [red], bit) => number | (Number(red > 128) << bit), 0), [Math.min(44, at + 5), 3][i], "the frame that a <video> shows");
+            assert.equal(pixels.reduce((number, [red], bit) => number | (Number(red > 128) << bit), 0), shown[i], "the frame that a <video> shows");
           }
         });
       }

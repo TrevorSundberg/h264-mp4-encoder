@@ -46,6 +46,17 @@ const describeAudio = (track: AudioTrack): Uint8Array => {
   return new Uint8Array([(2 << 3) | (rate >> 1), ((rate & 1) << 7) | (layout << 3)]);
 };
 
+/** Seconds of sound in an Opus packet, which says so in its first two bytes (RFC 6716, section 3.1), or else 20 ms. */
+const opusDuration = ([first = 31 << 3, second = 0]: Uint8Array): number => {
+  const kind = first >> 3;
+  const frame = kind < 12 ? [10, 20, 40, 60][kind & 3] : kind < 16 ? [10, 20][kind & 1] : [2.5, 5, 10, 20][kind & 3];
+  return (frame * [1, 2, 2, second & 63][first & 3]) / 1000 || 0.02;
+};
+
+/** Whether every packet has 1024 samples: low complexity, at the declared rate, and not the short variant. */
+const isPlainAac = ([first, second]: Uint8Array, sampleRate: number): boolean =>
+  ((first << 8) | second) >> 7 === ((2 << 4) | AAC_RATES.indexOf(sampleRate)) && !(second & 4);
+
 /** `settings` is read live, so `frameRate` counts as it is when the headers are written. */
 export const createContainer = (native: Native, settings: VideoSettings): Container => {
   const muxer = native.hme_muxer_create();
@@ -54,6 +65,8 @@ export const createContainer = (native: Native, settings: VideoSettings): Contai
   let video: Sample[] = [];
   let audio: Sample[] = [];
   let audioTrack: AudioTrack | undefined;
+  /** Seconds in a packet, given what a chunk says about itself. */
+  let audioDuration: (data: Uint8Array, own: number | null | undefined) => number;
   let hasVideo = false;
   /** The parameter sets in use, as they are stored in samples. */
   let sets = new Uint8Array(0);
@@ -143,6 +156,11 @@ export const createContainer = (native: Native, settings: VideoSettings): Contai
         native.hme_muxer_audio(muxer, track.codec === "aac" ? 0 : 1, track.sampleRate, track.numberOfChannels, at, config.length),
       );
       audioTrack = { ...track };
+      // WebKit on Linux says that each packet lasts as long as all the sound it was given, so that
+      // is asked only where nothing else tells.
+      const standard = 1024 / track.sampleRate;
+      const isPlain = isPlainAac(config, track.sampleRate);
+      audioDuration = track.codec === "opus" ? opusDuration : (_, own) => (own && !isPlain ? own / 1e6 : standard);
     },
 
     addAudioChunk(chunk, duration) {
@@ -157,8 +175,7 @@ export const createContainer = (native: Native, settings: VideoSettings): Contai
       } else {
         data = toBytes(chunk).slice();
       }
-      const standard = audioTrack.codec === "aac" ? 1024 / audioTrack.sampleRate : 0.02;
-      audio.push({ data, isKey: true, duration: duration ?? (own ? own / 1e6 : standard) });
+      audio.push({ data, isKey: true, duration: duration ?? audioDuration(data, own) });
     },
 
     finish() {

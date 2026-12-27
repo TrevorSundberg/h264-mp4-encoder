@@ -105,9 +105,13 @@ const run = (port: Port) => {
           const input = frames.input(format);
           if (visibleRect?.width === width && visibleRect.height === height && !rotation && !flip && source.allocationSize() === input.length) {
             const start = performance.now();
-            await source.copyTo(input);
-            copyTime = performance.now() - start;
-            return format;
+            try {
+              await source.copyTo(input);
+              copyTime = performance.now() - start;
+              return format;
+            } catch {
+              // WebKit on Linux cannot copy frames made of a canvas or an image. It can draw them.
+            }
           }
         }
       }

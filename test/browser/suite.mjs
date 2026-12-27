@@ -25,7 +25,8 @@ export async function runSuite(name) {
   // Firefox is off by up to 12 in the blue of saturated colors when it plays a video, and so is
   // Chrome without a graphics card. Firefox shows the very same pixels for a file from x264, while
   // Chrome with one and ffmpeg show the right ones for both.
-  const tolerance = name === "firefox" || isSoftware ? 13 : 4;
+  // WebKit on Linux is off by up to 5.
+  const tolerance = name === "firefox" || isSoftware ? 13 : name === "webkit" ? 5 : 4;
   const server = await serve(
     { "/package/": packageRoot, "/page/": join(import.meta.dirname, "page"), "/vue/": join(repository, "node_modules", "@vue", "reactivity", "dist") },
     path => {
@@ -302,15 +303,19 @@ export async function runSuite(name) {
         const drawn = new Promise(resolve => { worker.onmessage = resolve; });
         worker.postMessage(control, [control]);
         await drawn;
-        for (let i = 0; i < 5; ++i) await new Promise(requestAnimationFrame);
         const data = new Uint8Array(320 * 180 * 4).map((_, i) => [200, 50, 100, 255][i % 4]);
-        const file = await encodeSync(encoder => encoder.addFrameCanvas(canvas), { frames: 1 });
+        const wanted = await encodeSync(encoder => encoder.addFrameRgba(data), { frames: 1 });
+        // It takes WebKit 100 ms to show what was drawn. And once per page, reading such a canvas
+        // takes Firefox 10 seconds, and it is black.
+        let isRight = false;
+        for (let attempt = 0; attempt < 40 && !isRight; ++attempt) {
+          await new Promise(resolve => setTimeout(resolve, 50));
+          isRight = same(await encodeSync(encoder => encoder.addFrameCanvas(canvas), { frames: 1 }), wanted);
+        }
         worker.terminate();
-        return same(file, await encodeSync(encoder => encoder.addFrameRgba(data), { frames: 1 }));
+        return isRight;
       });
       if (result === undefined) return t.skip("no transferControlToOffscreen");
-      // Once per page, reading such a canvas takes Firefox 10 seconds, and it is black.
-      if (name === "firefox") return t.diagnostic(`Firefox drew it: ${result}`);
       assert.equal(result, true);
     });
 

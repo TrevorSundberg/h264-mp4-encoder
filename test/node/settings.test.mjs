@@ -322,6 +322,17 @@ describe("FS", () => {
   });
 });
 
+setFlagsFromString("--expose-gc");
+const collect = runInNewContext("gc");
+/** Bytes in arrays. Node frees them some time after collecting them, and those of a worker when it has ended. */
+const memory = async () => {
+  for (let i = 0; i < 10; ++i) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+    collect();
+  }
+  return process.memoryUsage().arrayBuffers;
+};
+
 describe("worker encoder", () => {
   const open = settings => HME.createH264MP4WorkerEncoder({ width: 64, height: 48, workers: 1, ...settings });
 
@@ -368,34 +379,18 @@ describe("worker encoder", () => {
   });
 
   test("transferred frames are not kept", async () => {
-    setFlagsFromString("--expose-gc");
-    const collect = runInNewContext("gc");
     const size = 640 * 480 * 4;
     const encoder = await open({ width: 640, height: 480, speed: 10 });
-    const memory = () => {
-      collect();
-      return process.memoryUsage().arrayBuffers / size;
-    };
-    const before = memory();
+    const before = await memory();
     for (let i = 0; i < 100; ++i) await encoder.addFrame({ data: new Uint8Array(size), format: "rgba", transfer: true });
     await encoder.finalize();
-    const kept = memory() - before;
+    const kept = (await memory() - before) / size;
     encoder.delete();
     assert.ok(kept < 10, `${kept.toFixed(0)} of 100 frames are still in memory`);
   });
 
   test("a finished or deleted encoder does not keep the video", async () => {
-    setFlagsFromString("--expose-gc");
-    const collect = runInNewContext("gc");
     const size = 32 << 20;
-    const memory = async () => {
-      // Node frees the memory of an array some time after collecting it.
-      for (let i = 0; i < 3; ++i) {
-        await new Promise(resolve => setTimeout(resolve, 20));
-        collect();
-      }
-      return process.memoryUsage().arrayBuffers;
-    };
     for (const end of ["finalize", "delete"]) {
       const encoder = await open();
       await encoder.addFrame({ data: pattern(64, 48, 0), format: "rgba" });

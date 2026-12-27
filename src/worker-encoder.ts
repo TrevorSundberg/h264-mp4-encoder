@@ -24,6 +24,11 @@ const MAX_UNREAD_BYTES = 128 * 1024 * 1024;
 
 /** Frames that the backend "webgpu" works on at the same time. More of them take memory without being faster. */
 const MAX_ON_GPU = 3;
+/**
+ * WebKit on Linux turns a VideoFrame of a WebGL canvas upside down, but not one of a 2D canvas on
+ * which it was drawn. Chromium claims to be version 537.36 of WebKit.
+ */
+const IS_WEBKIT = /AppleWebKit\/(?!537\.36)/.test(globalThis.navigator?.userAgent);
 
 /** The class name, which unlike instanceof also works for objects from an iframe. */
 const kindOf = (source: unknown): string => Object.prototype.toString.call(source).slice(8, -1);
@@ -267,7 +272,7 @@ export const createH264MP4WorkerEncoder = async (options: WorkerEncoderOptions):
       // A VideoFrame is only a reference to the pixels, so the worker does the slow part: reading
       // them back from the GPU. Discarding alpha blends a canvas with black, but not an ImageBitmap.
       if (typeof VideoFrame !== "undefined") {
-        return canvas ? new VideoFrame(source, { timestamp: 0, alpha: "discard" }) : flatten(source, width, height);
+        return canvas && !IS_WEBKIT ? new VideoFrame(source, { timestamp: 0, alpha: "discard" }) : flatten(source, width, height);
       }
       const pixels = canvas ? grabCanvas(source, width, height) : readPixels(source, width, height);
       return { data: pixels.buffer as ArrayBuffer, format: "rgba" };

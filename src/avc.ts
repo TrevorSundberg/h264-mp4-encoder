@@ -20,7 +20,8 @@ const golomb = (value: number): string => "0".repeat(Math.floor(Math.log2(value 
 
 /**
  * Replaces the optional part of an SPS (the VUI) with one that says how the frames were converted
- * and that they are stored in the order in which they are shown. Throws if the size is not right.
+ * and that they are stored in the order in which they are shown. Throws if the size is not right,
+ * or if the encoder says that the order may be another. x264 does that long before it reorders.
  */
 export const labelSps = (sps: Uint8Array, width: number, height: number, colorSpace: ColorSpace): Uint8Array<ArrayBuffer> => {
   // Drop the 3 that separates two zeros from a small byte, which is not part of the data.
@@ -34,6 +35,9 @@ export const labelSps = (sps: Uint8Array, width: number, height: number, colorSp
     let zeros = 0;
     while (!read(1)) ++zeros;
     return 2 ** zeros - 1 + read(zeros);
+  };
+  const skipGolombs = (count: number): void => {
+    for (; count > 0; --count) readGolomb();
   };
   const readSigned = (): number => {
     const code = readGolomb();
@@ -83,9 +87,36 @@ export const labelSps = (sps: Uint8Array, width: number, height: number, colorSp
   if (codedWidth !== width || codedHeight !== height) {
     throw new Error(`The browser's encoder returned ${codedWidth}x${codedHeight} instead of ${width}x${height}`);
   }
+  const end = at;
+  if (read(1)) {
+    // The VUI. Only its last part matters: how many frames may be reordered.
+    if (read(1) && read(8) === 255) read(32); // Aspect ratio.
+    if (read(1)) read(1); // Overscan.
+    if (read(1) && read(5) & 1) read(24); // Video signal type.
+    if (read(1)) skipGolombs(2); // Chroma location.
+    if (read(1)) read(65); // Timing.
+    let hasBuffers = false;
+    for (let model = 0; model < 2; ++model) {
+      if (!read(1)) continue;
+      hasBuffers = true;
+      const count = readGolomb() + 1;
+      read(8);
+      for (let i = 0; i < count; ++i) {
+        skipGolombs(2);
+        read(1);
+      }
+      read(20);
+    }
+    read(hasBuffers ? 2 : 1); // Low delay, and picture structure.
+    if (read(1)) {
+      read(1);
+      skipGolombs(4); // Limits on sizes and vectors.
+      if (readGolomb()) throw new Error("The browser's encoder may reorder frames");
+    }
+  }
 
   const labeled = [
-    bits.slice(0, at),
+    bits.slice(0, end),
     "1", // There is a VUI. It has no aspect ratio (0) and no overscan (0), but
     "001", // a video signal type:
     "101" + "0" + "1", // unspecified format, limited range, and a description of the colors, which are

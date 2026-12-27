@@ -18,7 +18,6 @@ const DESCRIPTIONS = {
   "Chrome, hardware, Baseline": "0142041fffe1001d6742041fe900a00b77fe00020002810000030001000003003c8f08846a01000468ce3c80",
   "Chrome, software, High": "01640c1fffe1001367640c1fac18d00a00b74d40404041e1108d4001000468ce3c80fdf8f800",
   "Chrome, software, Baseline": "0142c01fffe100126742c01f8c6805005ba6a0202020f08846a001000468ce3c80",
-  "Firefox, High": "0164001f0301001a6764001fac2cac05005ba10000030001000003003c0da088453801000468ce3c30",
   "Firefox, Baseline": "0142c01f030100196742c01f95b014016e84000003000400000300f03682211b8001000468ca8f20",
 };
 
@@ -33,10 +32,10 @@ const withScalingLists = () => {
 /** [name, width, height, SPS] */
 const SETS = [
   ...Object.entries(DESCRIPTIONS).map(([name, hex]) => [name, 1280, 720, readDescription(bytes(hex)).sps]),
-  ["x264, cropped", 1920, 1080, bytes("67640028acd940780227e5c044000003000400000300f03c60c658")],
-  ["x264, interlaced", 1920, 1080, bytes("67640028acd94078044fde0220000003002000000783e2c5b2c0")],
+  ["x264, cropped", 1920, 1080, bytes("67640028acb200f0044fcbff80018002080000030008000003019078c19240")],
+  ["x264, interlaced", 1920, 1080, bytes("67640028ace401e0113f7ff8001800208000000300800000190f8b1724")],
   ["x264, cropped on two sides", 34, 18, bytes("6742c00ad90d78888c0440000003004000000f03c48992")],
-  ["x264, with buffer models", 1280, 720, bytes("6764001facd9405005bb0110000003001000000303ce26000f424001e84e4c30078c18cb")],
+  ["x264, with buffer models", 1280, 720, bytes("6764001facb200a00b77fe000600082000000300200000064c4c001e848003d09c98600f183248")],
   ["scaling lists", 64, 48, withScalingLists()],
 ];
 
@@ -72,6 +71,16 @@ test("an SPS that does not fit is refused", () => {
   assert.throws(() => labelSps(sps, 1280, 722, "bt709"), { message: "The browser's encoder returned 1280x720 instead of 1280x722" });
   assert.throws(() => labelSps(sps.subarray(0, 9), 1280, 720, "bt709"), { message: "The browser's encoder returned a damaged SPS" });
   assert.throws(() => labelSps(bytes("677a000abcd94426c044000003000400000300f03c489658"), 64, 64, "bt709"), { message: "The browser's encoder did not return 4:2:0 video" });
+});
+
+test("an encoder that says it may reorder frames is refused", () => {
+  for (const [name, width, height, sps] of [
+    ["Firefox, High", 1280, 720, "6764001fac2cac05005ba10000030001000003003c0da0884538"],
+    ["x264", 1280, 720, "6764001facd9405005bbff000300041000000300100000030320f1831960"],
+    ["x264, cropped", 1920, 1080, "67640028acd940780227e5c044000003000400000300f03c60c658"],
+    ["x264, interlaced", 1920, 1080, "67640028acd94078044fde0220000003002000000783e2c5b2c0"],
+    ["x264, with buffer models", 1280, 720, "6764001facd9405005bb0110000003001000000303ce26000f424001e84e4c30078c18cb"],
+  ]) assert.throws(() => labelSps(bytes(sps), width, height, "bt709"), { message: "The browser's encoder may reorder frames" }, name);
 });
 
 test("descriptions that cannot be used are refused", () => {

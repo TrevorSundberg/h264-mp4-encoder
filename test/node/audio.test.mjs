@@ -128,6 +128,37 @@ test("the channel layout that is derived for AAC", async t => {
   }
 });
 
+test("how long a packet lasts, whatever the browser says", async () => {
+  /** What WebKit on Linux says of every packet: the length of all the sound that it was given. */
+  const own = 1e6;
+  const seconds = async (track, data, chunkDuration, duration) => {
+    const { encoder, add } = await OPEN.sync();
+    encoder.addAudioTrack({ sampleRate: 48000, numberOfChannels: 2, ...track });
+    const packet = Uint8Array.from(data);
+    for (let i = 0; i < 2; ++i) encoder.addAudioChunk({ byteLength: packet.length, duration: chunkDuration, copyTo: target => target.set(packet) }, duration);
+    add(frames[0]);
+    const { samples, timescale } = audioTrack(encoder.finalize());
+    encoder.delete();
+    return samples[1].start / timescale;
+  };
+  const near = (actual, wanted, what) => assert.ok(Math.abs(actual - wanted) < 1 / 40000, `${what}: ${actual} instead of ${wanted}`);
+  const opus = (kind, count) => [(kind << 3) | count, 3];
+  for (const [kind, milliseconds] of [[0, 10], [1, 20], [2, 40], [11, 60], [12, 10], [15, 20], [16, 2.5], [17, 5], [30, 10], [31, 20]]) {
+    near(await seconds({ codec: "opus" }, opus(kind, 0), own), milliseconds / 1000, `Opus ${kind}`);
+    near(await seconds({ codec: "opus" }, opus(kind, 1), own), (2 * milliseconds) / 1000, `Opus ${kind}, twice`);
+    near(await seconds({ codec: "opus" }, opus(kind, 3), own), (3 * milliseconds) / 1000, `Opus ${kind}, 3 times`);
+  }
+  near(await seconds({ codec: "opus" }, [], own), 0.02, "an empty packet");
+  near(await seconds({ codec: "aac" }, [1], own), 1024 / 48000, "AAC");
+  near(await seconds({ codec: "aac", description: Uint8Array.of(0x11, 0x90, 0x56, 0xe5, 0) }, [1], own), 1024 / 48000, "AAC with a description");
+  near(await seconds({ codec: "aac" }, [1], own, 0.03), 0.03, "a duration that is passed");
+  // Twice as many samples, or 960: only the chunk knows.
+  for (const [what, description, samples] of [["HE-AAC", [0x2b, 0x11, 0x88], 2048], ["HE-AAC at the rate of its core", [0x13, 0x10], 2048], ["AAC with 960", [0x11, 0x94], 960]]) {
+    near(await seconds({ codec: "aac", description: Uint8Array.from(description) }, [1], (samples / 48000) * 1e6), samples / 48000, what);
+    near(await seconds({ codec: "aac", description: Uint8Array.from(description) }, [1], null), 1024 / 48000, `${what}, unknown`);
+  }
+});
+
 test("a late audio track in a fragmented file is refused", async () => {
   const { encoder, add } = await OPEN.sync({ groupOfPictures: 2, onData: () => {} });
   for (const frame of frames.slice(0, 3)) add(frame);

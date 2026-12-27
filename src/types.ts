@@ -56,8 +56,9 @@ export interface AudioInput {
    */
   addAudioTrack(track: AudioTrack): void;
   /**
-   * Adds one encoded audio packet, without ADTS or Ogg framing. `duration` is in seconds, and
-   * defaults to the chunk's own, or else to 1024 samples for AAC and 20 ms for Opus.
+   * Adds one encoded audio packet, without ADTS or Ogg framing. `duration` is in seconds. By
+   * default it is what an Opus packet says, and 1024 samples for AAC, except for variants of AAC
+   * with other sizes, if the chunk has a duration of its own.
    */
   addAudioChunk(chunk: AudioChunkLike | ArrayBufferLike | ArrayBufferView, duration?: number): void;
 }
