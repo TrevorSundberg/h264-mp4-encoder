@@ -1,22 +1,19 @@
 {
   "compilerOptions": {
-    "sourceMap": true,
-    "noImplicitAny": false,
+    "target": "ES2022",
     "module": "ESNext",
-    "moduleResolution": "Node",
-    "target": "ES6",
-    "removeComments": false,
-    "allowSyntheticDefaultImports": true,
-    "allowJs": true,
-    "esModuleInterop": true,
-    "baseUrl": "./"
+    "moduleResolution": "Bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": ["node"],
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noImplicitReturns": true,
+    "noFallthroughCasesInSwitch": true,
+    "declaration": true,
+    "emitDeclarationOnly": true,
+    "rootDir": "src",
+    "outDir": "build/types"
   },
-  "exclude": [
-    "build",
-    "embuild",
-    "node_modules"
-  ],
-  "files": [
-    "h264-mp4-encoder.ts"
-  ]
+  "include": ["src"]
 }

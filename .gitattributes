@@ -1,0 +1,2 @@
+# The same line endings everywhere, so that a build does not depend on the system.
+* text=auto eol=lf

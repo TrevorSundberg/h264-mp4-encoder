@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<!-- Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+     Measures the library in the browser that opens this page. Run `npm run build` first, then open
+     the file, or drive it from the command line with bench/browser.mjs. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<link rel="icon" href="data:,">
+<title>h264-mp4-encoder browser benchmark</title>
+<style>
+  :root { color-scheme: light dark; --line: color-mix(in srgb, currentColor 20%, transparent); }
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 960px; margin: 2rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.5rem; } h2 { font-size: 1.1rem; margin: 2rem 0 0; }
+  p { margin: 0.4rem 0; } .note { opacity: 0.75; }
+  form { display: flex; flex-wrap: wrap; gap: 0.6rem 1.2rem; align-items: center; margin: 1rem 0; }
+  table { border-collapse: collapse; width: 100%; margin-top: 0.5rem; }
+  th, td { text-align: right; padding: 0.3rem 0.6rem; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+  th:first-child, td:first-child { text-align: left; }
+  #stage canvas { width: 320px; border: 1px solid var(--line); }
+  #status { min-height: 1.5em; font-weight: 600; }
+</style>
+</head>
+<body>
+<h1>h264-mp4-encoder browser benchmark</h1>
+<p>Records an animated canvas in several ways and shows how long each takes. Keep this tab visible, and close other busy programs.</p>
+<form id="options">
+  <label>Size <select name="size"><option>1280x720</option><option selected>1920x1080</option></select></label>
+  <label>Canvas <select name="canvas"><option value="2d">2D</option><option value="memory">2D, willReadFrequently</option><option value="webgl">WebGL</option></select></label>
+  <label>Speed <select name="speed"><option>0</option><option selected>5</option><option>10</option></select></label>
+  <label><input type="checkbox" name="v1"> Compare with version 1 (downloads it)</label>
+  <button>Run</button>
+</form>
+<p id="status"></p>
+<p id="environment" class="note"></p>
+<div id="results"></div>
+<div id="stage"></div>
+
+<script src="../dist/h264-mp4-encoder.min.js"></script>
+<script>
+"use strict";
+const V1 = "https://unpkg.com/h264-mp4-encoder@1.0.12/embuild/dist/h264-mp4-encoder.web.js";
+const element = id => document.getElementById(id);
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const nextFrame = () => new Promise(resolve => requestAnimationFrame(resolve));
+const quantile = (values, q) => [...values].sort((a, b) => a - b)[Math.round(q * (values.length - 1))];
+const median = values => quantile(values, 0.5);
+
+// ---------------------------------------------------------------------------------------------
+// Scenes: deterministic animations with gradients, rotating textures, translucent shapes and text.
+// ---------------------------------------------------------------------------------------------
+const loadTexture = async () => {
+  const canvas = Object.assign(document.createElement("canvas"), { width: 256, height: 256 });
+  const context = canvas.getContext("2d");
+  const pixels = context.createImageData(256, 256);
+  let seed = 12345;
+  for (let i = 0; i < 65536; ++i) {
+    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+    const x = i & 255, y = i >> 8, noise = (seed >> 16) & 31;
+    pixels.data.set([(x ^ y) * 0.6 + noise, x + noise, y * 0.8 + noise, 255], i * 4);
+  }
+  context.putImageData(pixels, 0, 0);
+  const image = new Image();
+  image.src = canvas.toDataURL();
+  await image.decode();
+  return image;
+};
+const texture = loadTexture();
+
+const draw2d = (context, image, width, height, t) => {
+  const gradient = context.createLinearGradient(0, 0, width, height);
+  gradient.addColorStop(0, `hsl(${(t * 2) % 360} 60% 30%)`);
+  gradient.addColorStop(1, `hsl(${(t * 2 + 120) % 360} 60% 55%)`);
+  context.fillStyle = gradient;
+  context.fillRect(0, 0, width, height);
+  for (let i = 0; i < 12; ++i) {
+    context.save();
+    context.translate(width * (0.1 + 0.8 * ((i * 0.37) % 1)) + 40 * Math.sin(t / 20 + i), height * (0.1 + 0.8 * ((i * 0.61) % 1)) + 30 * Math.cos(t / 17 + i));
+    context.rotate(t / 60 + i);
+    context.drawImage(image, -128, -128);
+    context.restore();
+  }
+  context.globalAlpha = 0.7;
+  for (let i = 0; i < 150; ++i) {
+    context.fillStyle = `hsl(${(i * 47) % 360} 80% 60%)`;
+    context.beginPath();
+    context.arc((i * 131 + t * (2 + (i % 5))) % width, (i * 77 + t * (1 + (i % 3))) % height, 6 + (i % 14), 0, 7);
+    context.fill();
+  }
+  context.globalAlpha = 1;
+  context.fillStyle = "#fff";
+  context.font = "48px sans-serif";
+  context.fillText(`Frame ${t}`, 40, 80);
+};
+
+const VERTEX = `#version 300 es
+void main() { gl_Position = vec4(vec2[3](vec2(-1), vec2(3, -1), vec2(-1, 3))[gl_VertexID], 0, 1); }`;
+const FRAGMENT = `#version 300 es
+precision highp float;
+uniform float t;
+out vec4 color;
+float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+float noise(vec2 p) {
+  vec2 i = floor(p), f = smoothstep(0., 1., fract(p));
+  return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + 1.), f.x), f.y);
+}
+void main() {
+  vec2 p = gl_FragCoord.xy / 90.;
+  float v = 0., scale = .5;
+  for (int i = 0; i < 4; i++) { v += scale * noise(p + t * .03 * float(i + 1)); p *= 2.; scale *= .5; }
+  color = vec4(v, v * v, 1. - v, 1);
+}`;
+
+/** A canvas in the page, and a function that draws frame t on it. */
+const createScene = async (kind, width, height) => {
+  const image = await texture;
+  const canvas = Object.assign(document.createElement("canvas"), { width, height });
+  element("stage").replaceChildren(canvas);
+  if (kind !== "webgl") {
+    const context = canvas.getContext("2d", kind === "memory" ? { willReadFrequently: true } : undefined);
+    return { canvas, context, draw: t => draw2d(context, image, width, height, t) };
+  }
+  const gl = canvas.getContext("webgl2");
+  if (!gl) throw new Error("This browser has no WebGL 2");
+  const program = gl.createProgram();
+  for (const [type, source] of [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, FRAGMENT]]) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    gl.attachShader(program, shader);
+  }
+  gl.linkProgram(program);
+  gl.useProgram(program);
+  const time = gl.getUniformLocation(program, "t");
+  return { canvas, gl, draw: t => { gl.uniform1f(time, t); gl.drawArrays(gl.TRIANGLES, 0, 3); } };
+};
+
+// ---------------------------------------------------------------------------------------------
+// Encoders behind one interface. `add` returns a promise only for the worker encoder.
+// ---------------------------------------------------------------------------------------------
+let v1Library;
+const loadV1 = url => (v1Library ??= new Promise((resolve, reject) => {
+  const current = HME; // Both versions define the same global.
+  const script = Object.assign(document.createElement("script"), { src: url });
+  script.onload = () => { resolve(globalThis.HME); globalThis.HME = current; };
+  script.onerror = () => reject(new Error(`Cannot load ${url}`));
+  document.head.append(script);
+}));
+
+const onThisThread = async (library, settings, add) => {
+  const encoder = await library.createH264MP4Encoder();
+  Object.assign(encoder, settings);
+  encoder.initialize();
+  return {
+    add: scene => add(encoder, scene),
+    finish: () => { encoder.finalize(); return encoder.FS.readFile(encoder.outputFilename); },
+    delete: () => encoder.delete(),
+  };
+};
+const addPixels = (encoder, { canvas, context }) => encoder.addFrameRgba(context.getImageData(0, 0, canvas.width, canvas.height).data);
+const METHODS = {
+  v1: { label: "Version 1, addFrameRgba(getImageData)", frames: 6, needs2d: true, create: async (settings, v1) => onThisThread(await loadV1(v1), settings, addPixels) },
+  rgba: { label: "addFrameRgba(getImageData)", frames: 40, needs2d: true, create: settings => onThisThread(HME, settings, addPixels) },
+  canvas: { label: "addFrameCanvas", frames: 40, create: settings => onThisThread(HME, settings, (encoder, { canvas }) => encoder.addFrameCanvas(canvas)) },
+  worker: {
+    label: "Worker encoder", frames: 160,
+    create: async settings => {
+      const encoder = await HME.createH264MP4WorkerEncoder(settings);
+      return { add: ({ canvas }) => encoder.addFrame(canvas), finish: () => encoder.finalize(), delete: () => encoder.delete() };
+    },
+  },
+};
+
+/**
+ * Records a canvas. With `realTime`, one frame per display refresh for three seconds, as when a
+ * game is captured while it is played; otherwise as fast as possible.
+ */
+const record = async ({ method, canvas = "2d", width, height, speed = 5, frames = METHODS[method].frames, realTime = false, v1 = V1, ...settings }) => {
+  const scene = await createScene(canvas, width, height);
+  scene.draw(0);
+  const encoder = await METHODS[method].create({ width, height, speed, ...settings }, v1);
+  await sleep(50);
+  const blocked = [];
+  const start = performance.now();
+  let count = 0;
+  while (realTime ? performance.now() - start < 3000 : count < frames) {
+    if (realTime) await nextFrame();
+    scene.draw(count++);
+    const before = performance.now();
+    const added = encoder.add(scene);
+    blocked.push(performance.now() - before);
+    await added;
+  }
+  const recorded = performance.now() - start;
+  const file = await encoder.finish();
+  const total = performance.now() - start;
+  encoder.delete();
+  return { method, frames: count, msPerFrame: total / count, recordedFps: (count / recorded) * 1000, blockedMedian: median(blocked), blocked90: quantile(blocked, 0.9), bytes: file.length };
+};
+
+/** Encodes prepared frames, so that neither drawing nor reading back the canvas is included. */
+const scale = async ({ workers, width, height, speed = 5, frames = 240, ...settings }) => {
+  const scene = await createScene("memory", width, height);
+  const pictures = Array.from({ length: 12 }, (_, i) => { scene.draw(i * 2); return scene.context.getImageData(0, 0, width, height); });
+  const encoder = await HME.createH264MP4WorkerEncoder({ width, height, speed, workers, ...settings });
+  const start = performance.now();
+  for (let i = 0; i < frames; ++i) await encoder.addFrame(pictures[Math.abs((i % 22) - 11)]); // Back and forth.
+  await encoder.finalize();
+  const total = performance.now() - start;
+  encoder.delete();
+  return { workers, frames, msPerFrame: total / frames };
+};
+
+/** Creates both encoders; the first ones also decode and compile the WebAssembly. */
+const startUp = async () => {
+  const rows = [];
+  for (const state of ["first", "second"]) {
+    for (const method of ["canvas", "worker"]) {
+      const scene = await createScene("2d", 320, 180);
+      scene.draw(0);
+      const start = performance.now();
+      const encoder = await METHODS[method].create({ width: 320, height: 180, speed: 5 });
+      const ready = performance.now() - start;
+      await encoder.add(scene);
+      await encoder.finish();
+      encoder.delete();
+      rows.push({ method, state, ready });
+    }
+  }
+  return rows;
+};
+
+const describeEnvironment = () => {
+  const gl = document.createElement("canvas").getContext("webgl");
+  const info = gl?.getExtension("WEBGL_debug_renderer_info");
+  const renderer = gl ? gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER) : "no WebGL";
+  return {
+    userAgent: navigator.userAgent, processors: navigator.hardwareConcurrency, renderer,
+    softwareRendering: /swiftshader|llvmpipe|software|basic render/i.test(renderer),
+    videoFrame: typeof VideoFrame !== "undefined",
+  };
+};
+
+// Interleaved, because the speed of a machine drifts; the middle one of the repeats is kept.
+const repeat = async (times, variants, run, progress) => {
+  const results = variants.map(() => []);
+  for (let i = 0; i < times; ++i) {
+    for (const [k, variant] of variants.entries()) {
+      progress?.(`${i * variants.length + k + 1} of ${times * variants.length}`);
+      results[k].push(await run(variant));
+    }
+  }
+  return results.map(rows => {
+    const sorted = rows.sort((a, b) => a.msPerFrame - b.msPerFrame);
+    return { ...sorted[sorted.length >> 1], fastest: sorted[0].msPerFrame, slowest: sorted.at(-1).msPerFrame };
+  });
+};
+
+/** Everything, as plain data. This is what bench/browser.mjs calls. */
+const benchmark = async ({ width, height, canvas = "2d", speed = 5, v1 = null, repeats = 3, progress } = {}) => {
+  const environment = describeEnvironment();
+  const startup = await startUp();
+  const methods = Object.keys(METHODS).filter(name => (name !== "v1" || v1) && !(METHODS[name].needs2d && canvas === "webgl"));
+  const base = { canvas, width, height, speed, v1 };
+  const recording = await repeat(repeats, methods, method => record({ ...base, method }), text => progress?.(`Recording, ${text}`));
+  const realTime = [];
+  for (const method of methods.filter(name => name !== "v1")) {
+    progress?.(`Recording in real time: ${METHODS[method].label}`);
+    realTime.push(await record({ ...base, method, realTime: true }));
+  }
+  const most = navigator.hardwareConcurrency ?? 4;
+  const counts = [1, 2, 4, 6, 8, 12].filter(count => count <= most);
+  const scaling = await repeat(repeats, counts, workers => scale({ workers, width, height, speed }), text => progress?.(`Worker threads, ${text}`));
+  return { settings: { width, height, canvas, speed, repeats }, environment, startup, recording, realTime, scaling };
+};
+
+// ---------------------------------------------------------------------------------------------
+// The page.
+// ---------------------------------------------------------------------------------------------
+const table = (title, note, head, rows) => {
+  const section = document.createElement("section");
+  const make = (tag, text) => Object.assign(document.createElement(tag), { textContent: text });
+  const grid = document.createElement("table");
+  for (const [tag, cells] of [["th", head], ...rows.map(row => ["td", row])]) {
+    const line = grid.insertRow();
+    line.append(...cells.map(cell => make(tag, typeof cell === "number" ? cell.toFixed(cell < 10 ? 1 : 0) : cell)));
+  }
+  section.append(make("h2", title), make("p", note), grid);
+  section.children[1].className = "note";
+  return section;
+};
+
+const show = ({ startup, recording, realTime, scaling }) => {
+  const label = ({ method }) => METHODS[method].label;
+  element("results").replaceChildren(
+    table("Recording as fast as possible", "Main thread is how long the page freezes per frame. Total includes drawing and finishing the file.",
+      ["Method", "Total ms per frame", "Fastest to slowest", "Main thread ms, median", "90 % below", "Frames"],
+      recording.map(row => [label(row), row.msPerFrame, `${row.fastest.toFixed(1)} to ${row.slowest.toFixed(1)}`, row.blockedMedian, row.blocked90, String(row.frames)])),
+    table("Recording in real time", "One frame per display refresh for three seconds. Fewer frames per second than the display means the animation stutters.",
+      ["Method", "Frames per second", "Main thread ms, median", "90 % below"],
+      realTime.map(row => [label(row), row.recordedFps, row.blockedMedian, row.blocked90])),
+    table("Worker threads", "Prepared frames, without drawing or reading a canvas.",
+      ["Workers", "Total ms per frame", "Fastest to slowest", "Speedup"],
+      scaling.map(row => [String(row.workers), row.msPerFrame, `${row.fastest.toFixed(1)} to ${row.slowest.toFixed(1)}`, `${(scaling[0].msPerFrame / row.msPerFrame).toFixed(1)}x`])),
+    table("Start", "Time until the encoder is ready. The first one also compiles the WebAssembly.",
+      ["Method", "First ms", "Second ms"],
+      startup.slice(0, 2).map((row, i) => [label(row), row.ready, startup[i + 2].ready])),
+  );
+};
+
+const environment = describeEnvironment();
+element("environment").textContent = `${environment.renderer}, ${environment.processors} logical processors${environment.softwareRendering ? ". Warning: this browser draws without the GPU, so canvas results are not typical." : ""}`;
+element("options").onsubmit = async event => {
+  event.preventDefault();
+  const form = new FormData(event.target);
+  const [width, height] = form.get("size").split("x").map(Number);
+  const button = event.target.querySelector("button");
+  button.disabled = true;
+  try {
+    show(await benchmark({
+      width, height, canvas: form.get("canvas"), speed: Number(form.get("speed")), v1: form.get("v1") ? V1 : null,
+      progress: text => (element("status").textContent = text),
+    }));
+    element("status").textContent = "Finished.";
+  } catch (error) {
+    element("status").textContent = `Failed: ${error.message}`;
+  } finally {
+    button.disabled = false;
+  }
+};
+</script>
+</body>
+</html>

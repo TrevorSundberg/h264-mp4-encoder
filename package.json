@@ -1,31 +1,87 @@
 {
   "name": "h264-mp4-encoder",
-  "version": "1.0.12",
-  "description": "",
-  "main": "./embuild/dist/h264-mp4-encoder.node.js",
-  "types": "./embuild/dist/h264-mp4-encoder.d.ts",
+  "version": "2.0.0",
+  "description": "Fast H.264 MP4 encoding in the browser and Node, in pure WebAssembly with SIMD and worker threads.",
+  "main": "./dist/index.js",
+  "module": "./dist/index.mjs",
+  "types": "./dist/index.d.ts",
+  "unpkg": "./dist/h264-mp4-encoder.min.js",
+  "jsdelivr": "./dist/h264-mp4-encoder.min.js",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.mts",
+        "default": "./dist/index.mjs"
+      },
+      "require": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    },
+    "./slim": {
+      "types": "./dist/index.d.mts",
+      "default": "./dist/slim.mjs"
+    },
+    "./webgpu": {
+      "types": "./dist/webgpu.d.ts",
+      "default": "./dist/h264-mp4-encoder.webgpu.min.js"
+    },
+    "./worker": "./dist/worker.js",
+    "./simd.wasm": "./dist/simd.wasm",
+    "./scalar.wasm": "./dist/scalar.wasm",
+    "./dist/*": "./dist/*",
+    "./embuild/dist/h264-mp4-encoder": {
+      "types": "./embuild/dist/h264-mp4-encoder.d.ts",
+      "default": "./embuild/dist/h264-mp4-encoder.node.js"
+    },
+    "./embuild/dist/h264-mp4-encoder.node": "./embuild/dist/h264-mp4-encoder.node.js",
+    "./embuild/dist/h264-mp4-encoder.web": "./embuild/dist/h264-mp4-encoder.web.js",
+    "./embuild/dist/*": "./embuild/dist/*",
+    "./package.json": "./package.json"
+  },
+  "sideEffects": [
+    "./dist/h264-mp4-encoder.webgpu.min.js"
+  ],
+  "files": [
+    "dist",
+    "embuild/dist",
+    "THIRD_PARTY_LICENSES.md"
+  ],
   "scripts": {
-    "build": "webpack --mode production && npm run typings && npm run pages",
-    "typings": "tsc --declaration --emitDeclarationOnly --project ./tsconfig.json --declarationDir ./embuild/dist && rm -rf ./embuild/dist/embuild",
-    "pages": "mkdir -p ./embuild/pages/embuild/dist && cp ./embuild/dist/h264-mp4-encoder.web.js ./embuild/pages/embuild/dist && cp ./test.html ./embuild/pages/index.html",
-    "test": "node test.js"
+    "build": "node scripts/build.mjs --cli",
+    "build:native": "node scripts/build-native.mjs --cli",
+    "test": "node test/run.mjs node",
+    "test:browser": "node test/run.mjs browser",
+    "test:bundlers": "npm install --prefix test/bundlers --no-audit --no-fund && node test/run.mjs bundlers",
+    "test:all": "npm test && npm run test:browser && npm run test:bundlers"
   },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/TrevorSundberg/h264-mp4-encoder.git"
   },
-  "keywords": [],
-  "author": "",
+  "keywords": [
+    "h264",
+    "mp4",
+    "encoder",
+    "video",
+    "webassembly",
+    "wasm",
+    "simd",
+    "canvas",
+    "worker",
+    "avc"
+  ],
+  "author": "Trevor Sundberg",
   "license": "MIT",
   "bugs": {
     "url": "https://github.com/TrevorSundberg/h264-mp4-encoder/issues"
   },
   "homepage": "https://github.com/TrevorSundberg/h264-mp4-encoder#readme",
-  "dependencies": {},
   "devDependencies": {
-    "ts-loader": "^7.0.4",
-    "typescript": "^3.9.2",
-    "webpack": "^4.43.0",
-    "webpack-cli": "^3.3.11"
+    "@types/node": "^26.6.12",
+    "@vue/reactivity": "^3.5.48",
+    "esbuild": "^0.28.2",
+    "playwright-core": "^1.66.1",
+    "typescript": "^7.1.2"
   }
 }

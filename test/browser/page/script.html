@@ -1,0 +1,5 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>One or more script files</title>
+<script>for (const src of new URLSearchParams(location.search).getAll("src")) document.write(`<script src="${src}"><\/script>`);</script>
+<script>window.ready = true;</script>

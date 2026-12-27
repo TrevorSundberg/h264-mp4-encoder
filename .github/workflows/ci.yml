@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_call: # By publish.yml, for a release.
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: npm
+      - uses: actions/cache@v6
+        with:
+          path: .toolchain
+          key: toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/toolchain.mjs') }}
+      - run: npm ci
+      - run: npm audit
+      - run: npm run build
+      # The tests decode their output with ffmpeg where there is one.
+      - if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install --yes ffmpeg
+      - run: npm test
+      - run: npm run test:bundlers
+      # Chrome and Edge are already on the runner.
+      - if: matrix.os == 'ubuntu-latest'
+        run: npx playwright-core install --with-deps firefox webkit
+      - if: matrix.os == 'ubuntu-latest'
+        run: npm run test:browser
+      - uses: actions/upload-artifact@v7
+        if: matrix.os == 'ubuntu-latest'
+        with:
+          name: package
+          path: |
+            dist
+            embuild
+            build/demo

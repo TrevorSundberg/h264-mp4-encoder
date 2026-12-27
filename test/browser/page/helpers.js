@@ -1,0 +1,105 @@
+// Runs in the page. A scene of flat rectangles can be drawn exactly by every kind of canvas and
+// also computed, so files made from any source can be compared byte for byte.
+export const scene = { width: 320, height: 180, frames: 8 };
+
+/** [x, y, width, height, [r, g, b]] with the origin at the top left. */
+const rectangles = i => [
+  [0, 0, 320, 180, [20, 40, 60]],
+  [0, 0, 80, 60, [0xe4, 0x3e, 0x3e]],
+  [80, 0, 80, 60, [0, 255, 0]],
+  [160, 0, 80, 60, [0, 0, 255]],
+  [240, 0, 80, 60, [255, 255, 0]],
+  [10 + i * 20, 70 + i * 6, 64, 48, [255, 255 - i * 20, i * 30]],
+];
+
+/** The scene as raw RGBA. */
+export function expected(i) {
+  const { width, height } = scene;
+  const data = new Uint8ClampedArray(width * height * 4);
+  for (const [left, top, w, h, color] of rectangles(i)) {
+    for (let y = top; y < top + h; ++y) for (let x = left; x < left + w; ++x) data.set([...color, 255], (y * width + x) * 4);
+  }
+  return data;
+}
+
+export const paint = {
+  "2d"(context, i) {
+    for (const [x, y, w, h, color] of rectangles(i)) {
+      context.fillStyle = `rgb(${color})`;
+      context.fillRect(x, y, w, h);
+    }
+  },
+  webgl(gl, i) {
+    gl.enable(gl.SCISSOR_TEST);
+    for (const [x, y, w, h, color] of rectangles(i)) {
+      gl.scissor(x, scene.height - y - h, w, h);
+      gl.clearColor(...color.map(value => value / 255), 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+    }
+  },
+};
+paint.webgl2 = paint.webgl;
+
+export function createCanvas(kind, width = scene.width, height = scene.height) {
+  return kind === "offscreen" ? new OffscreenCanvas(width, height) : Object.assign(document.createElement("canvas"), { width, height });
+}
+
+/** Low quantization, so that small differences between sources are not hidden. */
+const SETTINGS = { quantizationParameter: 12, groupOfPictures: 3 };
+
+export async function encodeSync(addFrame, { frames = scene.frames, ...settings } = {}) {
+  const encoder = Object.assign(await HME.createH264MP4Encoder(), { width: scene.width, height: scene.height }, SETTINGS, settings);
+  encoder.initialize();
+  for (let i = 0; i < frames; ++i) await addFrame(encoder, i);
+  const file = encoder.finalize();
+  encoder.delete();
+  return file;
+}
+
+export async function encodeWorker(addFrame, { frames = scene.frames, ...settings } = {}) {
+  const encoder = await HME.createH264MP4WorkerEncoder({ width: scene.width, height: scene.height, workers: 2, ...SETTINGS, ...settings });
+  try {
+    for (let i = 0; i < frames; ++i) await addFrame(encoder, i);
+    return await encoder.finalize();
+  } finally {
+    encoder.delete();
+  }
+}
+
+export const same = (a, b) => a.length === b.length && a.every((value, i) => value === b[i]);
+
+/** The file that raw pixels give, which every other source must match. */
+export const reference = settings => encodeSync((encoder, i) => encoder.addFrameRgba(expected(i)), settings);
+
+/** Binary data for page.evaluate, which only returns JSON. */
+export function toBase64(bytes) {
+  let text = "";
+  for (let i = 0; i < bytes.length; i += 32768) text += String.fromCharCode(...bytes.subarray(i, i + 32768));
+  return btoa(text);
+}
+
+/** Plays a file in a <video> and returns the pixels at `points` of frame `i`, or an error text. */
+export async function playBack(file, { width, height, time, points }) {
+  const video = Object.assign(document.createElement("video"), { muted: true, playsInline: true, preload: "auto" });
+  video.src = URL.createObjectURL(new Blob([file], { type: "video/mp4" }));
+  document.body.append(video);
+  try {
+    const event = name => new Promise((resolve, reject) => {
+      video.addEventListener(name, resolve, { once: true });
+      video.addEventListener("error", () => reject(new Error(`video error ${video.error?.code}: ${video.error?.message}`)), { once: true });
+      setTimeout(() => reject(new Error(`The video never fired ${name}`)), 30000);
+    });
+    await event("loadeddata");
+    const seeked = event("seeked");
+    video.currentTime = time;
+    await seeked;
+    await new Promise(resolve => setTimeout(resolve, 200));
+    const context = createCanvas("dom", width, height).getContext("2d", { willReadFrequently: true });
+    context.drawImage(video, 0, 0);
+    return { size: [video.videoWidth, video.videoHeight], duration: video.duration, pixels: points.map(([x, y]) => [...context.getImageData(x, y, 1, 1).data].slice(0, 3)) };
+  } catch (error) {
+    return { error: error.message };
+  } finally {
+    video.remove();
+  }
+}

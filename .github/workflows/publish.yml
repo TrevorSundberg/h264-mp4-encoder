@@ -1,0 +1,61 @@
+# Releases a version: `npm version <patch|minor|major> && git push --follow-tags`.
+# npm trusts this file by its name, so there is no token to store. To set that up again:
+#   npm trust github h264-mp4-encoder --file publish.yml --allow-publish
+name: Publish
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  npm:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # Proves to npm that this workflow is running.
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      # What the tests ran with, so nothing is installed or built with the right to publish.
+      - uses: actions/download-artifact@v8
+        with:
+          name: package
+      - run: test "v$(node --print 'require("./package.json").version')" = "$GITHUB_REF_NAME"
+      - run: npm publish
+
+  demo:
+    needs: npm
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: gh-pages
+      - uses: actions/download-artifact@v8
+        with:
+          name: package
+          path: package
+      - run: |
+          cp -r package/build/demo/. .
+          rm -r package
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add --all
+          git diff --cached --quiet || git commit --message "Demo of $GITHUB_REF_NAME"
+          git push
+          gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds" # Not by itself after a push from here.
+        env:
+          GH_TOKEN: ${{ github.token }}
