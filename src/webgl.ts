@@ -12,17 +12,24 @@ export const CHROMA_BIAS = (128 << 17) + (1 << 16);
 /** Bytes per row of luma in what comes back from the GPU, which works on eight pixels at once. Rows of chroma take half. */
 export const strideOf = (width: number): number => Math.ceil(width / 8) * 8;
 
+/** Rows of each plane of chroma. Both planes together take as many rows of what comes back. */
+export const chromaRowsOf = (height: number): number => Math.ceil(height / 2);
+
+/** An expression for a shader, kept inside the picture where that has an odd size: the last column or row counts twice. */
+export const clampTo = (size: number, expression: string): string => (size % 2 ? `min(${expression}, ${size - 1})` : expression);
+
 /** Copies a frame without the padding of its rows. */
 export const copyRows = (from: Uint8Array, to: Uint8Array, width: number, height: number): void => {
   const stride = strideOf(width);
   if (stride === width) return to.set(from);
   let [source, target] = [0, 0];
-  for (let row = 0; row < height * 2; ++row) {
+  for (let row = 0; row < height + 2 * chromaRowsOf(height); ++row) {
     // Luma, and then two planes of chroma with half as many rows of half the length.
     const half = row < height ? 1 : 2;
-    to.set(from.subarray(source, source + width / half), target);
+    const length = Math.ceil(width / half);
+    to.set(from.subarray(source, source + length), target);
     source += stride / half;
-    target += width / half;
+    target += length;
   }
 };
 
@@ -53,7 +60,7 @@ uniform highp sampler2D image;
 out uvec4 result;
 
 ivec3 rgb(int x, int y) {
-  ivec4 color = ivec4(texelFetch(image, ivec2(x, ${isUpsideDown ? `${height - 1} - y` : "y"}), 0) * 255. + .5);
+  ivec4 color = ivec4(texelFetch(image, ivec2(${clampTo(width, "x")}, ${isUpsideDown ? `${height - 1} - ` : ""}${clampTo(height, "y")}), 0) * 255. + .5);
   return ${isTransparent ? "(color.rgb * color.a + 127) / 255" : "color.rgb"};
 }
 int weigh(ivec3 color, ivec3 row) { return color.r * row.r + color.g * row.g + color.b * row.b; }
@@ -74,10 +81,10 @@ void main() {
     x -= ${strideOf(width) / 8};
     ++y;
   }
-  bool isV = y >= ${height / 2};
+  bool isV = y >= ${chromaRowsOf(height)};
   ivec3 row = isV ? ivec3(${MATRICES[matrix][2]}) : ivec3(${MATRICES[matrix][1]});
   x *= 8;
-  y = (isV ? y - ${height / 2} : y) * 2;
+  y = (isV ? y - ${chromaRowsOf(height)} : y) * 2;
   result = uvec4(chroma(x, y, row), chroma(x + 2, y, row), chroma(x + 4, y, row), chroma(x + 6, y, row));
 }`;
 
@@ -105,7 +112,7 @@ export interface GlConverter {
 /** Undefined if the context cannot do it. Changes the same state as `start`. */
 export const createGlConverter = (gl: WebGL2RenderingContext, picture: Picture, slots: number): GlConverter | undefined => {
   const { width, height } = picture;
-  const [columns, rows] = [strideOf(width) / 4, height * 1.5];
+  const [columns, rows] = [strideOf(width) / 4, height + chromaRowsOf(height)];
   if (Math.max(width, rows) > gl.getParameter(gl.MAX_TEXTURE_SIZE)) return;
   const program = gl.createProgram();
   const vertices = gl.createVertexArray();

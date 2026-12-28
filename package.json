@@ -1,7 +1,7 @@
 {
   "name": "h264-mp4-encoder",
   "version": "2.0.0",
-  "description": "Fast H.264 MP4 encoding in the browser and Node, in pure WebAssembly with SIMD and worker threads.",
+  "description": "Fast H.264 MP4 encoding with AAC or Opus sound in the browser and Node, in pure WebAssembly with SIMD and worker threads.",
   "main": "./dist/index.js",
   "module": "./dist/index.mjs",
   "types": "./dist/index.d.ts",
@@ -52,6 +52,7 @@
     "build:native": "node scripts/build-native.mjs --cli",
     "test": "node test/run.mjs node",
     "test:browser": "node test/run.mjs browser",
+    "test:sanitizers": "sh scripts/sanitize.sh",
     "test:bundlers": "npm install --prefix test/bundlers --no-audit --no-fund && node test/run.mjs bundlers",
     "test:all": "npm test && npm run test:browser && npm run test:bundlers"
   },
@@ -69,7 +70,10 @@
     "simd",
     "canvas",
     "worker",
-    "avc"
+    "avc",
+    "audio",
+    "aac",
+    "opus"
   ],
   "author": "Trevor Sundberg",
   "license": "MIT",

@@ -4,7 +4,11 @@
 import assert from "node:assert/strict";
 import { decode, hasFfmpeg, save } from "../support/ffmpeg.mjs";
 
-const SIZES = [[640, 362], [642, 360], [644, 360], [646, 358], [648, 358], [650, 356], [652, 354], [654, 354], [1366, 768], [1918, 1078], [130, 1774], [30, 7682], [8174, 30], [8176, 34]];
+const SIZES = [[640, 362], [642, 360], [644, 360], [646, 358], [648, 358], [650, 356], [652, 354], [654, 354], [1366, 768], [1918, 1078], [130, 1774], [30, 7682], [8174, 30], [8176, 34],
+  // Odd ones, where the last column or row counts twice.
+  [641, 361], [640, 361], [647, 358]];
+/** Every kind of canvas is converted at both of these. */
+const PICTURES = [{ colorSpace: "bt709", width: 640, height: 360 }, { colorSpace: "bt601", width: 641, height: 361 }];
 const allTrue = result => assert.deepEqual(result, Object.fromEntries(Object.keys(result).map(name => [name, true])));
 
 export function gpuTests(pageTest) {
@@ -25,11 +29,10 @@ function converterTests(gpuTest) {
 
   for (const kind of ["dom", "offscreen"]) {
     for (const type of ["2d", "webgl", "webgl2"]) {
-      for (const colorSpace of ["bt709", "bt601"]) {
-        gpuTest(`${kind} canvas with ${type} in ${colorSpace}, also redrawn right after addFrame`, async ([kind, type, colorSpace]) => {
-          const canvas = createCanvas(kind, size.width, size.height);
+      for (const picture of PICTURES) {
+        gpuTest(`${kind} canvas with ${type} in ${picture.colorSpace} at ${picture.width}x${picture.height}, also redrawn right after addFrame`, async ([kind, type, settings]) => {
+          const canvas = createCanvas(kind, settings.width, settings.height);
           const context = canvas.getContext(type);
-          const settings = { ...size, colorSpace };
           const wanted = await encodeSync((encoder, i) => { paintNoise(context, i); encoder.addFrameCanvas(canvas); }, settings);
           const waiting = await encodeOnGpu((encoder, i) => { paintNoise(context, i); return encoder.addFrame(canvas); }, settings);
           const pending = [];
@@ -42,7 +45,7 @@ function converterTests(gpuTest) {
           }, settings);
           await Promise.all(pending);
           return [waiting, hasty].map(({ file, ways }) => ({ same: same(file, wanted), ways }));
-        }, result => assert.deepEqual(result, [{ same: true, ways: byWebGl }, { same: true, ways: byWebGl }]), [kind, type, colorSpace]);
+        }, result => assert.deepEqual(result, [{ same: true, ways: byWebGl }, { same: true, ways: byWebGl }]), [kind, type, picture]);
       }
     }
   }
@@ -68,7 +71,7 @@ function converterTests(gpuTest) {
     const result = {};
     for (const [width, height] of sizes) {
       const canvas = createCanvas("dom", width, height);
-      const context = canvas.getContext("2d");
+      const context = canvas.getContext(height % 2 ? "webgl" : "2d");
       const wanted = [];
       const pending = [];
       const { ways, pixels } = await encodeOnGpu(async (encoder, i, upgraded) => {
@@ -330,16 +333,15 @@ function converterTests(gpuTest) {
 function pageContextTests(gpuTest) {
   const ATTRIBUTES = [{}, { alpha: false }, { antialias: false }, { alpha: false, antialias: false }, { preserveDrawingBuffer: true }, { premultipliedAlpha: false }];
   for (const kind of ["dom", "offscreen"]) {
-    gpuTest(`${kind} canvas, also redrawn right after addFrame`, async ([kind, all]) => {
+    gpuTest(`${kind} canvas, also redrawn right after addFrame`, async ([kind, all, pictures]) => {
       if (kind === "offscreen" && typeof OffscreenCanvas === "undefined") return { skip: "no OffscreenCanvas" };
       const result = {};
       for (const attributes of all) {
-        for (const colorSpace of ["bt709", "bt601"]) {
-          const canvas = createCanvas(kind, size.width, size.height);
+        for (const settings of pictures) {
+          const canvas = createCanvas(kind, settings.width, settings.height);
           const context = canvas.getContext("webgl2", attributes);
-          const settings = { ...size, colorSpace };
           const wanted = await encodeSync((encoder, i) => { paintNoise(context, i); encoder.addFrameCanvas(canvas); }, settings);
-          const title = `${JSON.stringify(attributes)} in ${colorSpace}`;
+          const title = JSON.stringify({ ...attributes, ...settings });
           const reads = count(WebGL2RenderingContext.prototype, "getBufferSubData");
           result[title] = same(await encodeWorker((encoder, i) => { paintNoise(context, i); return encoder.addFrame(canvas); }, settings), wanted);
           const pending = [];
@@ -356,7 +358,7 @@ function pageContextTests(gpuTest) {
         }
       }
       return result;
-    }, (result, t) => (result.skip ? t.skip(result.skip) : allTrue(result)), [kind, ATTRIBUTES]);
+    }, (result, t) => (result.skip ? t.skip(result.skip) : allTrue(result)), [kind, ATTRIBUTES, PICTURES]);
   }
 
   gpuTest("sizes whose rows are not a multiple of 4, 8, 16 or 256 bytes", async sizes => {

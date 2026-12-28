@@ -3,6 +3,7 @@
 // An H.264 encoder (constrained baseline profile) in compute shaders, written from the standard,
 // ITU-T H.264. Numbers of clauses in the comments refer to it. Planes hold four pixels per u32.
 import { MATRICES } from "../color.js";
+import { evenSize } from "../settings.js";
 import { ROUNDS } from "./deblocking.js";
 import { TABLES } from "./tables.js";
 import type { ColorSpace } from "../types.js";
@@ -68,6 +69,7 @@ const each = (count: number, code: (i: number) => string): string => Array.from(
 export const createPasses = (width: number, height: number, colorSpace: ColorSpace): Record<string, Pass> => {
   const { columns, rows, buffers } = sizesOf(width, height);
   const count = columns * rows;
+  const video = evenSize({ width, height });
   const [y, u, v] = MATRICES[colorSpace];
 
   const common = `
@@ -216,12 +218,14 @@ fn count_block(m: Block) -> u32 {
 
   const passes: Record<string, Pass> = {};
 
+  // The last column or row of an odd size counts twice. Even sizes do not need this check.
+  const pixel = width % 2 || height % 2 ? `min(vec2u(x, y), vec2u(${width - 1}, ${height - 1}))` : "vec2u(x, y)";
   passes.convert = {
     bindings: ["texture", "picture="],
     groups: [Math.ceil(columns / 4), rows],
     code: `${common}
 fn rgb(x: u32, y: u32) -> vec3i {
-  return vec3i(textureLoad(image, vec2u(x, y), 0).rgb * 255 + 0.5);
+  return vec3i(textureLoad(image, ${pixel}, 0).rgb * 255 + 0.5);
 }
 fn luma(color: vec3i) -> u32 { return u32((dot(color, vec3i(${y})) + ${(16 << 15) + (1 << 14)}) >> 15); }
 fn chroma(sum: vec3i, row: vec3i) -> u32 { return u32((dot(sum, row) + ${(128 << 17) + (1 << 16)}) >> 17); }
@@ -235,16 +239,16 @@ fn chroma(sum: vec3i, row: vec3i) -> u32 { return u32((dot(sum, row) + ${(128 <<
   var u: u32;
   var v: u32;
   for (var i = 0u; i < 4; i++) {
-    let left = min(x + i * 2, ${width - 2}u);
-    let above = min(y, ${height - 2}u);
+    let left = min(x + i * 2, ${video.width - 2}u);
+    let above = min(y, ${video.height - 2}u);
     var a = rgb(left, above);
     var b = rgb(left + 1, above);
     var c = rgb(left, above + 1);
     let d = rgb(left + 1, above + 1);
     let sum = a + b + c + d;
     // Beyond the picture, its last pixels and its last colors are repeated, as for I420.
-    if (x + i * 2 >= ${width}) { a = b; c = d; }
-    if (y >= ${height}) { a = c; b = d; }
+    if (x + i * 2 >= ${video.width}) { a = b; c = d; }
+    if (y >= ${video.height}) { a = c; b = d; }
     let shift = i % 2 * 16;
     top[i / 2] |= (luma(a) | (luma(b) << 8)) << shift;
     bottom[i / 2] |= (luma(c) | (luma(d) << 8)) << shift;
@@ -262,7 +266,7 @@ fn chroma(sum: vec3i, row: vec3i) -> u32 { return u32((dot(sum, row) + ${(128 <<
   };
 
   /** The same for BGRA. */
-  passes.swapped = { ...passes.convert, code: passes.convert.code.replace(".rgb * 255", ".bgr * 255") };
+  passes.swapped = { ...passes.convert, code: passes.convert.code.replace(".rgb", ".bgr") };
 
   // ---------------------------------------------------------------------------------------------
   // Key frames. A macroblock needs the finished ones to its left, above, and above to the right,

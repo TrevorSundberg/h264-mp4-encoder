@@ -9,7 +9,7 @@ const { outputFiles } = await build({
   stdin: { contents: 'export * from "./src/webgpu/rate.ts"; export * from "./src/webgpu/shaders.ts";', resolveDir: repository },
   bundle: true, format: "esm", target: "es2022", write: false,
 });
-const { createPasses, createRateControl, KEY_OFFSET } = await import(`data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString("base64")}`);
+const { createPasses, createRateControl, KEY_OFFSET, sizesOf } = await import(`data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString("base64")}`);
 
 /** A stand-in for the encoder, whose frames take `complexity(i)` bits at a quantizer of 26, and arrive `delay` frames later. */
 const simulate = ({ kbps, complexity, frames = 300, frameRate = 30, group = 20, delay = 3, early = false, steps = 6 }) => {
@@ -78,9 +78,22 @@ test("sizes that arrive early change nothing, so the file does not depend on the
 });
 
 test("no size up to 8K needs more workgroups than WebGPU allows", () => {
-  for (const [width, height] of [[2, 2], [8176, 2], [2, 8176], [3840, 2160], [7680, 4320], [4320, 7680]]) {
+  for (const [width, height] of [[1, 1], [2, 2], [8176, 2], [2, 8176], [8175, 1], [1, 8175], [3840, 2160], [7680, 4320], [4320, 7680]]) {
     for (const [name, { groups }] of Object.entries(createPasses(width, height, "bt709"))) {
       for (const count of groups) assert.ok(count >= 1 && count <= 65535, `${name} at ${width}x${height}: ${count}`);
+    }
+  }
+});
+
+test("an odd size differs from the even one only in how RGB is read", () => {
+  for (const [width, height] of [[1, 1], [17, 33], [15, 64], [64, 17], [1919, 1079]]) {
+    const even = [width + (width % 2), height + (height % 2)];
+    assert.deepEqual(sizesOf(width, height), sizesOf(...even));
+    const [odd, wanted] = [[width, height], even].map(size => createPasses(...size, "bt709"));
+    for (const [name, pass] of Object.entries(odd)) {
+      const isReader = pass.bindings.includes("texture");
+      assert.equal(isReader, ["convert", "swapped"].includes(name));
+      assert.deepEqual(isReader ? { ...pass, code: "" } : pass, isReader ? { ...wanted[name], code: "" } : wanted[name], `${name} at ${width}x${height}`);
     }
   }
 });

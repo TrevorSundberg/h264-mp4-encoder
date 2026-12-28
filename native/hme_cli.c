@@ -25,7 +25,7 @@ static int usage(void)
 {
   fprintf(stderr,
           "usage: h264-mp4-encoder --width W --height H [options] input.raw [output.mp4]\n"
-          "  --format rgba|bgra|i420|nv12  pixel layout of the input (i420)\n"
+          "  --format rgba|bgra|rgb|bgr|i420|nv12  pixel layout of the input (i420)\n"
           "  --fps N        frame rate (30)\n"
           "  --speed N      0 best quality .. 10 fastest (0)\n"
           "  --qp N         constant quantizer 10..51 (33)\n"
@@ -52,7 +52,7 @@ int main(int argc, char **argv)
   const char *paths[2] = {0};
   int path_count = 0;
 
-  static const char *const formats[] = {"rgba", "bgra", "i420", "nv12"};
+  static const char *const formats[] = {"rgba", "bgra", "i420", "nv12", "rgb", "bgr"};
   const struct
   {
     const char *name;
@@ -123,7 +123,7 @@ int main(int argc, char **argv)
   hme_muxer *muxer = hme_muxer_create();
   if (!encoder || !muxer)
   {
-    return fail("unsupported size (both sides must be even and at most 8176), or out of memory");
+    return fail("unsupported size (from 1 to 8176), or out of memory");
   }
   hme_encoder_rate(encoder, speed, qp, kbps, fps, 0);
   uint8_t *input = hme_encoder_input(encoder, format);

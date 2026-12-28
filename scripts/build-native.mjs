@@ -3,7 +3,8 @@
 //   build/scalar.wasm  the same without SIMD, for very old engines
 //   build/cli.wasm     a WASI command for wasmtime, wasmer, and so on (--cli)
 //   build/kernels.wasm the SIMD against plain C test (--cli)
-//   build/stress.wasm  the test with hostile input (--cli)
+//   build/stress.wasm, build/audio.wasm
+//                      the tests with hostile input (--cli)
 import { execFile } from "node:child_process";
 import { mkdirSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -11,7 +12,9 @@ import { promisify } from "node:util";
 import { findClang, root } from "./toolchain.mjs";
 
 const run = promisify(execFile);
-const LIBRARY = ["hme_encoder.c", "hme_muxer.c", "hme_color.c"];
+const VIDEO = ["hme_encoder.c", "hme_muxer.c", "hme_color.c"];
+const AUDIO = ["hme_audio.c", "hme_mdct.c", "hme_aac.c", "hme_opus.c"];
+const LIBRARY = [...VIDEO, ...AUDIO];
 const COMMON = ["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Wno-unused-function"];
 // -O3 is a seventh larger and no faster. clang would also run any wasm-opt it finds in the PATH, so that builds differ.
 const FAST = ["-O2", "-flto", "-DNDEBUG", "--no-wasm-opt"];
@@ -38,9 +41,11 @@ export async function buildNative({ cli = false } = {}) {
   ];
   if (cli) {
     jobs.push(
-      compile("cli.wasm", ["hme_cli.c", ...LIBRARY], [...PROFILE, ...SIMD]),
+      compile("cli.wasm", ["hme_cli.c", ...VIDEO], [...PROFILE, ...SIMD]),
       compile("kernels.wasm", ["test/kernels.c"], ["-O2", ...SIMD]),
-      compile("stress.wasm", ["test/stress.c"], ["-O2", ...SIMD]),
+      compile("stress.wasm", ["test/stress.c", "test/guard.c"], ["-O2", ...SIMD]),
+      // Every file sees the heap for tests instead of the real one.
+      compile("audio.wasm", ["test/audio.c", "test/guard.c", ...AUDIO], ["-O2", ...SIMD, "-include", "test/guard.h"]),
     );
   }
   await Promise.all(jobs);

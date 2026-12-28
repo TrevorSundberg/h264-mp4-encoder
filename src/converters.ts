@@ -6,7 +6,7 @@
 // for some 200 ms, so it only takes over once a video has kept WebGL2 busy for a while.
 import { MATRICES } from "./color.js";
 import type { ConvertRequest, ConvertResponse } from "./protocol.js";
-import { CHROMA_BIAS, copyRows, createGlConverter, LUMA_BIAS, strideOf, untilReady, type Picture } from "./webgl.js";
+import { CHROMA_BIAS, chromaRowsOf, clampTo, copyRows, createGlConverter, LUMA_BIAS, strideOf, untilReady, type Picture } from "./webgl.js";
 
 /** Frames that a converter works on at the same time. More of them take memory without being faster. */
 const SLOTS = 3;
@@ -48,7 +48,7 @@ const createShader = ({ width, height, colorSpace }: Picture, stride: number) =>
 @group(0) @binding(0) var image: texture_2d<f32>;
 @group(0) @binding(1) var<storage, read_write> yuv: array<u32>;
 
-fn rgb(x: u32, y: u32) -> vec3i { return vec3i(textureLoad(image, vec2u(x, y), 0).rgb * 255 + 0.5); }
+fn rgb(x: u32, y: u32) -> vec3i { return vec3i(textureLoad(image, vec2u(${clampTo(width, "x")}, y), 0).rgb * 255 + 0.5); }
 fn luma(color: vec3i) -> u32 { return u32((dot(color, vec3i(${MATRICES[colorSpace][0]})) + ${LUMA_BIAS}) >> 15); }
 fn chroma(sum: vec3i, row: vec3i) -> u32 { return u32((dot(sum, row) + ${CHROMA_BIAS}) >> 17); }
 
@@ -56,6 +56,7 @@ fn chroma(sum: vec3i, row: vec3i) -> u32 { return u32((dot(sum, row) + ${CHROMA_
   let x = id.x * 8;
   let y = id.y * 2;
   if (x >= ${width} || y >= ${height}) { return; }
+  let next = ${clampTo(height, "y + 1")};
   var top: vec2u;
   var bottom: vec2u;
   var u: u32;
@@ -63,8 +64,8 @@ fn chroma(sum: vec3i, row: vec3i) -> u32 { return u32((dot(sum, row) + ${CHROMA_
   for (var i = 0u; i < 4; i++) {
     let a = rgb(x + i * 2, y);
     let b = rgb(x + i * 2 + 1, y);
-    let c = rgb(x + i * 2, y + 1);
-    let d = rgb(x + i * 2 + 1, y + 1);
+    let c = rgb(x + i * 2, next);
+    let d = rgb(x + i * 2 + 1, next);
     let shift = i % 2 * 16;
     top[i / 2] |= (luma(a) | (luma(b) << 8)) << shift;
     bottom[i / 2] |= (luma(c) | (luma(d) << 8)) << shift;
@@ -74,11 +75,12 @@ fn chroma(sum: vec3i, row: vec3i) -> u32 { return u32((dot(sum, row) + ${CHROMA_
   let at = (y * ${stride} + x) / 4;
   yuv[at] = top.x;
   yuv[at + 1] = top.y;
-  yuv[at + ${stride / 4}] = bottom.x;
-  yuv[at + ${stride / 4 + 1}] = bottom.y;
+  let below = (next * ${stride} + x) / 4;
+  yuv[below] = bottom.x;
+  yuv[below + 1] = bottom.y;
   let chroma_at = ${(stride * height) / 4} + id.y * ${stride / 8} + id.x;
   yuv[chroma_at] = u;
-  yuv[chroma_at + ${(stride * height) / 16}] = v;
+  yuv[chroma_at + ${(stride / 8) * chromaRowsOf(height)}] = v;
 }`;
 
 let device: Promise<GPUDevice | undefined> | undefined;
@@ -95,7 +97,7 @@ const createWebGpu = async (picture: Picture, slots: number): Promise<Converter 
   if (!gpu) return;
   const { width, height } = picture;
   const stride = strideOf(width);
-  const size = (stride * height * 3) / 2;
+  const size = stride * (height + chromaRowsOf(height));
   const module = gpu.createShaderModule({ code: createShader(picture, stride) });
   const pipeline = await gpu.createComputePipelineAsync({ layout: "auto", compute: { module } });
 

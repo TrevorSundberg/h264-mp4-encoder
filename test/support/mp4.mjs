@@ -44,6 +44,8 @@ export function readTracks(file) {
       id: u32(child(trak, "tkhd").body + 20),
       kind: String.fromCharCode(...file.subarray(child(trak, "mdia", "hdlr").body + 8, child(trak, "mdia", "hdlr").body + 12)),
       codec: String.fromCharCode(...file.subarray(entry + 4, entry + 8)),
+      width: u32(child(trak, "tkhd").body + 88) / 65536,
+      height: u32(child(trak, "tkhd").body + 92) / 65536,
       timescale: u32(mdhd + 20),
       duration: u64(mdhd + 24),
       samples: [],

@@ -362,7 +362,8 @@ void H264E_begin_group(
 #define MAX_LONG_TERM_FRAMES 8 // Max long-term frames count
 #endif
 
-#if !defined(MINIH264_ONLY_SIMD) && (defined(_M_X64) || defined(_M_ARM64) || defined(__x86_64__) || defined(__aarch64__))
+/* [hme] The sanitizers run what WebAssembly runs: its SIMD code, or with HME_PLAIN_C, none */
+#if !defined(MINIH264_ONLY_SIMD) && !defined(__wasm_simd128__) && !defined(HME_PLAIN_C) && (defined(_M_X64) || defined(_M_ARM64) || defined(__x86_64__) || defined(__aarch64__))
 /* x64 always have SSE2, arm64 always have neon, no need for generic code */
 #define MINIH264_ONLY_SIMD
 #endif /* SIMD checks... */
@@ -374,6 +375,7 @@ void H264E_begin_group(
 #define MINIH264_ONLY_SIMD
 #endif
 #include "../../wasm_sse2.h"
+#elif defined(HME_PLAIN_C)
 #elif (defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))) || ((defined(__i386__) || defined(__x86_64__)) && defined(__SSE2__))
 #define H264E_ENABLE_SSE2 1
 #if defined(_MSC_VER)
@@ -12955,7 +12957,7 @@ static void df_strength(deblock_filter_t *df, int mb_type, int mbx, uint8_t *str
             ((uint32_t*)(sv))[1] = ((uint32_t*)(sv))[2] = ((uint32_t*)(sv))[3] =             // for inner columns
             ((uint32_t*)(sh))[1] = ((uint32_t*)(sh))[2] = ((uint32_t*)(sh))[3] = 0x03030303; // for inner rows
         }
-        if ((mb_type >= 5 || df->mb_type[mbx - 1] >= 5)) // speculative read
+        if (mb_type >= 5 || (mbx && df->mb_type[mbx - 1] >= 5)) // [hme] upstream also reads what is left of the picture
         {
             ((uint32_t*)(strength))[0] = 0x04040404;    // Deblock mode #4 (strong intra) for left column
         }
@@ -13016,11 +13018,11 @@ static uint32_t hme_strength(deblock_filter_t *df, int mb_type, int mbx, uint32_
             }
             s[0] |= ((differ & 15) * 0x204081 & 0x01010101) & ~(s[0] >> 1);
             s[4] |= ((differ >> 4) * 0x204081 & 0x01010101) & ~(s[4] >> 1);
-        } else if (df->mb_type[mbx - 1] >= 5 || df->mb_type[mbx] >= 5)
+        } else if ((mbx && df->mb_type[mbx - 1] >= 5) || df->mb_type[mbx] >= 5)
         {
             memset(s, 0, 8*sizeof(*s));
         }
-        if (df->mb_type[mbx - 1] >= 5) // speculative read
+        if (mbx && df->mb_type[mbx - 1] >= 5)
         {
             any |= s[0] = 0x04040404;
         }
@@ -13983,6 +13985,7 @@ static int H264E_encode_one(H264E_persist_t *enc, const H264E_run_param_t *opt,
 
     enc->mb.x = enc->mb.y = enc->mb.num = 0;
     memset(enc->df.df_nzflag, 0, enc->frame.nmbx);
+    memset(enc->df.mb_type, 0, enc->frame.nmbx); // [hme] nothing is above the first row
 #if defined(__wasm_simd128__)
     memset(enc->half.filled, 0, (enc->frame.nmbx + 2)*(HME_HALF_ROWS/16)*sizeof(uint16_t));
     memset(enc->scratch->memo, 0, sizeof(enc->scratch->memo));

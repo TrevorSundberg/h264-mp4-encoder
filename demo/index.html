@@ -14,12 +14,13 @@
 </head>
 <body>
   <h1>h264-mp4-encoder</h1>
-  <p>Records the canvas below into an H.264 MP4, entirely in your browser.
+  <p>Records the canvas below and a melody into an H.264 MP4, entirely in your browser.
     <a href="https://github.com/TrevorSundberg/h264-mp4-encoder/blob/master/demo/index.html">See the source</a></p>
   <fieldset>
     <legend>Settings</legend>
     <label>Size <select id="size"><option>1280x720</option><option>1920x1080</option><option>800x600</option></select></label>
     <label>Speed <select id="speed"><option>0</option><option selected>5</option><option>10</option></select></label>
+    <label>Sound <select id="sound"><option value="">None</option><option value="aac" selected>AAC</option><option value="opus">Opus</option></select></label>
     <label><input type="checkbox" id="workers" checked> Use workers</label>
     <button id="record">Record 5 seconds</button>
   </fieldset>
@@ -35,7 +36,9 @@
     const canvas = $("canvas");
     const context = canvas.getContext("2d");
     const FRAME_RATE = 60;
-    const FRAMES = FRAME_RATE * 5;
+    const SECONDS = 5;
+    const FRAMES = FRAME_RATE * SECONDS;
+    const SAMPLE_RATE = 48000;
 
     const draw = time => {
       const { width, height } = canvas;
@@ -54,6 +57,29 @@
     };
     draw(0);
 
+    /** Raw audio: eight plucked notes per second, which move from left to right and back. */
+    const compose = () => {
+      const channels = [new Float32Array(SAMPLE_RATE * SECONDS), new Float32Array(SAMPLE_RATE * SECONDS)];
+      const scale = [0, 3, 5, 7, 10, 12, 15, 17];
+      for (let note = 0; note < SECONDS * 8; ++note) {
+        const frequency = 220 * 2 ** (scale[(note * 5 + (note >> 3)) % 8] / 12);
+        const right = 0.5 + 0.4 * Math.sin(note * 0.7);
+        for (let i = 0, at = (note * SAMPLE_RATE) / 8; at < channels[0].length; ++i, ++at) {
+          const time = i / SAMPLE_RATE;
+          const value = 0.25 * Math.min(1, time * 200) * Math.exp(-5 * time) * Math.sin(2 * Math.PI * frequency * time + 2 * Math.exp(-9 * time) * Math.sin(4 * Math.PI * frequency * time));
+          channels[0][at] += value * (1 - right);
+          channels[1][at] += value * right;
+        }
+      }
+      return { data: channels, sampleRate: SAMPLE_RATE };
+    };
+    const addSound = async encoder => {
+      const codec = $("sound").value;
+      if (!codec) return;
+      encoder.addAudioTrack({ codec, sampleRate: SAMPLE_RATE, numberOfChannels: 2, bitrate: 128000 });
+      await encoder.addAudio(compose());
+    };
+
     $("record").onclick = async () => {
       const [width, height] = $("size").value.split("x").map(Number);
       Object.assign(canvas, { width, height });
@@ -65,6 +91,7 @@
         let file;
         if ($("workers").checked) {
           encoder = await HME.createH264MP4WorkerEncoder(settings);
+          await addSound(encoder);
           for (let i = 0; i < FRAMES; ++i) {
             draw(i / FRAME_RATE);
             await encoder.addFrame(canvas);
@@ -75,6 +102,7 @@
           encoder = await HME.createH264MP4Encoder();
           Object.assign(encoder, settings);
           encoder.initialize();
+          await addSound(encoder);
           for (let i = 0; i < FRAMES; ++i) {
             draw(i / FRAME_RATE);
             encoder.addFrameCanvas(canvas);

@@ -15,8 +15,8 @@ export interface ModuleOptions {
 /** Raw bytes. A string is encoded as UTF-8, as version 1 did. */
 export type FrameBuffer = ArrayBufferLike | ArrayBufferView | string;
 
-/** Layout of a raw frame. All are tightly packed with no padding between rows. */
-export type PixelFormat = "rgba" | "bgra" | "i420" | "nv12";
+/** Layout of a raw frame. All are tightly packed with no padding between rows. 2.1 added `"rgb"` and `"bgr"`, with 3 bytes per pixel. */
+export type PixelFormat = "rgba" | "bgra" | "rgb" | "bgr" | "i420" | "nv12";
 
 /** RGB to YUV matrix, also written into the file so that players reproduce the same colors. */
 export type ColorSpace = "bt709" | "bt601";
@@ -38,7 +38,62 @@ export interface AudioTrack {
    * one is derived from the other fields.
    */
   description?: ArrayBufferLike | ArrayBufferView;
+  /**
+   * 2.1: Bits per second for all channels together, for `addAudio`. Opus varies around it with the
+   * content.
+   * @default 64000 for each channel with AAC and 48000 with Opus, but at most 1.5 times the sample rate
+   */
+  bitrate?: number;
 }
+
+type SampleType = "u8" | "s8" | "alaw" | "ulaw" | `${"s16" | "s24" | "s32" | "f32" | "f64"}${"" | "be"}`;
+
+/**
+ * Type of raw samples: unsigned or signed integers that use their whole range, or floating point
+ * numbers from -1 to 1. `"s24"` has 3 bytes. Little-endian without `"be"`. The channels alternate,
+ * or with `"-planar"`, all samples of the first come before those of the second.
+ */
+export type SampleFormat = SampleType | `${SampleType}-planar`;
+
+export interface RawAudio {
+  /** The samples of all channels, or an array for each channel. */
+  data: ArrayBufferLike | ArrayBufferView | readonly ArrayBufferView[];
+  /** Only needed if `data` is not an Int8Array, Int16Array, Int32Array, Float32Array or Float64Array, which say it themselves. */
+  format?: SampleFormat;
+  /** From 1000 to 1000000. Rounded to a whole number. */
+  sampleRate: number;
+  /**
+   * Up to 8, in the order of WAV files: left, right, center, bass, then the sides of 5.1, or the
+   * back and then the sides of 7.1. With 4, they are left, right and the two behind. Not needed with
+   * an array for each channel.
+   */
+  numberOfChannels?: number;
+}
+
+/** A complete WAV file. */
+export interface WavAudio {
+  data: ArrayBufferLike | ArrayBufferView;
+  format: "wav";
+}
+
+/** The part of a Web Audio AudioBuffer that is used. */
+export interface AudioBufferLike {
+  readonly sampleRate: number;
+  readonly numberOfChannels: number;
+  getChannelData(channel: number): Float32Array;
+}
+
+/** The part of a WebCodecs AudioData that is used. */
+export interface AudioDataLike {
+  readonly format: string | null;
+  readonly sampleRate: number;
+  readonly numberOfChannels: number;
+  allocationSize(options: { planeIndex: number }): number;
+  copyTo(destination: Uint8Array, options: { planeIndex: number }): void;
+}
+
+/** Raw audio, such as an AudioBuffer from `decodeAudioData`, an AudioData, or samples of any format. */
+export type AudioSource = RawAudio | WavAudio | AudioBufferLike | AudioDataLike;
 
 /** The part of a WebCodecs EncodedAudioChunk that is used. */
 export interface AudioChunkLike {
@@ -48,11 +103,12 @@ export interface AudioChunkLike {
   copyTo(destination: Uint8Array): void;
 }
 
-/** Adding already encoded audio, for example from a WebCodecs AudioEncoder. */
+/** What both encoders have for audio that is already encoded, for example by a WebCodecs AudioEncoder. */
 export interface AudioInput {
   /**
    * Declares the audio track. Call once, before the first `addAudioChunk`, and with `onData` also
-   * before the second group of pictures.
+   * before the second group of pictures. For `addAudio` it is optional: it chooses the codec, the
+   * bitrate, and the sample rate and channels that everything is converted to.
    */
   addAudioTrack(track: AudioTrack): void;
   /**
@@ -77,9 +133,12 @@ export interface FileSystem {
 
 /** Options shared by both encoders. */
 export interface VideoSettings {
-  /** Width of the video. Must be a multiple of 2. Required. */
+  /**
+   * Width of the frames. Required. H.264 has only even sizes, so the last column of an odd width is
+   * repeated, and the video is one pixel wider.
+   */
   width: number;
-  /** Height of the video. Must be a multiple of 2. Required. */
+  /** Height of the frames. Required. The last row of an odd height is repeated, too. */
   height: number;
   /**
    * Frames per second; fractions such as 29.97 are fine. It may change until `finalize()`, and
@@ -154,7 +213,7 @@ export interface H264MP4Encoder extends VideoSettings, AudioInput {
    * `desiredNaluBytes`, `colorSpace` and `onData` are locked until `finalize()`.
    */
   initialize(): void;
-  /** Adds a frame of planar YUV 4:2:0 (I420, `width * height * 3 / 2` bytes). */
+  /** Adds a frame of planar YUV 4:2:0 (I420): all of Y, then U and V, which have half the width and height, rounded up. */
   addFrameYuv(buffer: FrameBuffer, options?: FrameOptions): void;
   /** Adds an RGBA frame (`width * height * 4` bytes), such as `getImageData().data`. Alpha is ignored. */
   addFrameRgba(buffer: FrameBuffer, options?: FrameOptions): void;
@@ -162,6 +221,13 @@ export interface H264MP4Encoder extends VideoSettings, AudioInput {
   addFrame(buffer: FrameBuffer, format: PixelFormat, options?: FrameOptions): void;
   /** 2.0: Adds the current content of a canvas of any context type. Transparent parts are blended with black. */
   addFrameCanvas(canvas: CanvasLike, options?: FrameOptions): void;
+  /**
+   * 2.1: Encodes raw audio, with AAC if `addAudioTrack` did not choose Opus. The first sample plays
+   * with the first frame, and each call continues where the last one ended. The rate and the
+   * channels may change. An AudioData is left open; close it yourself. With `onData`, call this or
+   * `addAudioTrack` with a `bitrate` before the second group of pictures.
+   */
+  addAudio(source: AudioSource): void;
   /** Finishes the video, stores it in `FS` as `outputFilename`, and (2.0) returns it. */
   finalize(): Uint8Array;
   /** Frees all memory. The encoder must not be used again; files in `FS` remain. */
@@ -297,7 +363,15 @@ export interface H264MP4WorkerEncoder extends AudioInput {
    * An ImageBitmap or VideoFrame is left open; close it yourself.
    */
   addFrame(source: FrameSource, options?: FrameOptions): Promise<void>;
-  /** Waits for all frames and returns the finished MP4. */
+  /**
+   * 2.1: Encodes raw audio in a thread of its own, with AAC if `addAudioTrack` did not choose Opus.
+   * The first sample plays with the first frame, and each call continues where the last one ended.
+   * The rate and the channels may change. The samples are copied before this returns, and the
+   * promise resolves when there is room for more. An AudioData is left open; close it yourself. With
+   * `onData`, call this or `addAudioTrack` with a `bitrate` before the second group of pictures.
+   */
+  addAudio(source: AudioSource): Promise<void>;
+  /** Waits for all frames and sounds and returns the finished MP4. */
   finalize(): Promise<Uint8Array>;
   /** Stops the workers and frees all memory. Also call this to abandon a video halfway. */
   delete(): void;

@@ -126,8 +126,9 @@ const createParameterSets = (width: number, height: number, { colorSpace, frameR
   sps.ue(columns - 1);
   sps.ue(rows - 1);
   sps.put(2, 3); // Frame macroblocks only, direct_8x8_inference
-  const right = (columns * 16 - width) / 2;
-  const bottom = (rows * 16 - height) / 2;
+  // What to cut off, in pairs of pixels. The pixel that makes an odd size even stays.
+  const right = Math.floor((columns * 16 - width) / 2);
+  const bottom = Math.floor((rows * 16 - height) / 2);
   sps.put(1, right || bottom ? 1 : 0);
   if (right || bottom) [0, right, 0, bottom].forEach(sps.ue);
   sps.put(1, 1); // VUI
@@ -314,7 +315,7 @@ export const createShaderEncoder = async (shared: SharedDevice, width: number, h
     let to = 0;
     for (const plane of [0, 1, 2]) {
       const half = plane ? 2 : 1;
-      const [w, h, stride, lines] = [width / half, height / half, (columns * 16) / half, (rows * 16) / half];
+      const [w, h, stride, lines] = [Math.ceil(width / half), Math.ceil(height / half), (columns * 16) / half, (rows * 16) / half];
       const isPacked = plane > 0 && isInterleaved;
       if (stride === w && !isPacked) {
         write(to, pixels, from, w * h);
@@ -329,7 +330,7 @@ export const createShaderEncoder = async (shared: SharedDevice, width: number, h
           const at = y * stride;
           const row = Math.min(y, h - 1);
           if (isPacked) {
-            const start = width * height + row * width + plane - 1;
+            const start = width * height + row * w * 2 + plane - 1;
             for (let x = 0; x < w; ++x) scratch[at + x] = pixels[start + x * 2];
           } else {
             scratch.set(pixels.subarray(from + row * w, from + row * w + w), at);
@@ -343,6 +344,14 @@ export const createShaderEncoder = async (shared: SharedDevice, width: number, h
     }
   };
 
+  /** Pixels of 3 bytes, which textures do not have, in 4. */
+  let widened: Uint32Array<ArrayBuffer> | undefined;
+  const widen = (bytes: Uint8Array): Uint8Array<ArrayBuffer> => {
+    widened ??= new Uint32Array(width * height);
+    for (let i = 0, at = 0; i < widened.length; ++i, at += 3) widened[i] = bytes[at] | (bytes[at + 1] << 8) | (bytes[at + 2] << 16);
+    return new Uint8Array(widened.buffer);
+  };
+
   /** Returns the pass that makes YUV of it, if one is needed. */
   const capture = (picture: Picture): "convert" | "swapped" | undefined => {
     if (!("bytes" in picture)) {
@@ -352,8 +361,9 @@ export const createShaderEncoder = async (shared: SharedDevice, width: number, h
     }
     const { bytes, format } = picture;
     if (format === "i420" || format === "nv12") return void upload(bytes, format === "nv12");
-    device.queue.writeTexture({ texture }, bytes as Uint8Array<ArrayBuffer>, { bytesPerRow: width * 4 }, [width, height]);
-    return format === "bgra" ? "swapped" : "convert";
+    const pixels = format === "rgb" || format === "bgr" ? widen(bytes) : (bytes as Uint8Array<ArrayBuffer>);
+    device.queue.writeTexture({ texture }, pixels, { bytesPerRow: width * 4 }, [width, height]);
+    return format === "bgra" || format === "bgr" ? "swapped" : "convert";
   };
 
   const createHeader = (isKey: boolean, qp: number) => {

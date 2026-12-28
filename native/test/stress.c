@@ -1,113 +1,15 @@
 // Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
 //
 // Drives the encoder and muxer through the public API with hostile sizes, pixels and options.
-// Every allocation sits between guard zones and is filled with a known byte, and every clip is
-// encoded with two different fills, so overflows and reads of uninitialized memory both show up.
+// Every clip is encoded with two different fills of the heap (see guard.h), so overflows and reads of
+// uninitialized memory both show up.
 #define HME_NO_EXPORTS
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define GUARD 64
-#define GUARD_BYTE 0xCB
-
-static int heap_fill;
-static size_t live, allocations, fail_at; // fail_at counts from 1; 0 never fails.
-static int failures;
-
-// Reports the first failure of each check, with a number that helps to find the case.
-static void check(const char *name, int ok, long long detail)
-{
-  static const char *seen[64];
-  if (ok)
-  {
-    return;
-  }
-  ++failures;
-  for (size_t i = 0; i < sizeof(seen) / sizeof(*seen); ++i)
-  {
-    if (seen[i] && !strcmp(seen[i], name))
-    {
-      return;
-    }
-    if (!seen[i])
-    {
-      seen[i] = name;
-      printf("FAIL %s (%lld)\n", name, detail);
-      return;
-    }
-  }
-}
-
-// Layout: [real pointer, size] [guard] [block] [guard]
-static void *guarded(size_t align, size_t size)
-{
-  if (++allocations == fail_at || size > SIZE_MAX - align - 2 * GUARD - 2 * sizeof(size_t))
-  {
-    return NULL;
-  }
-  uint8_t *real = malloc(size + align + 2 * GUARD + 2 * sizeof(size_t));
-  if (!real)
-  {
-    return NULL;
-  }
-  uint8_t *block = (uint8_t *)(((uintptr_t)real + 2 * sizeof(size_t) + GUARD + align - 1) & ~(uintptr_t)(align - 1));
-  const size_t header[2] = {(size_t)(uintptr_t)real, size};
-  memcpy(block - GUARD - sizeof(header), header, sizeof(header));
-  memset(block - GUARD, GUARD_BYTE, GUARD);
-  memset(block, heap_fill, size);
-  memset(block + size, GUARD_BYTE, GUARD);
-  ++live;
-  return block;
-}
-
-static size_t guarded_size(const uint8_t *block)
-{
-  size_t header[2];
-  memcpy(header, block - GUARD - sizeof(header), sizeof(header));
-  for (size_t i = 0; i < GUARD; ++i)
-  {
-    check("guard zone", (block - GUARD)[i] == GUARD_BYTE && (block + header[1])[i] == GUARD_BYTE, (long long)header[1]);
-  }
-  return header[1];
-}
-
-static void guarded_free(void *pointer)
-{
-  if (pointer)
-  {
-    size_t real;
-    guarded_size(pointer);
-    memcpy(&real, (uint8_t *)pointer - GUARD - 2 * sizeof(size_t), sizeof(real));
-    --live;
-    free((void *)(uintptr_t)real);
-  }
-}
-
-static void *guarded_calloc(size_t count, size_t size)
-{
-  void *block = guarded(16, count * size);
-  return block ? memset(block, 0, count * size) : NULL;
-}
-
-static void *guarded_realloc(void *pointer, size_t size)
-{
-  void *block = guarded(16, size);
-  if (block && pointer)
-  {
-    const size_t old = guarded_size(pointer);
-    memcpy(block, pointer, old < size ? old : size);
-    guarded_free(pointer);
-  }
-  return block;
-}
-
-#define malloc(size) guarded(16, size)
-#define calloc guarded_calloc
-#define realloc guarded_realloc
-#define aligned_alloc guarded
-#define free guarded_free
+#include "guard.h"
 #include "../hme_encoder.c"
 #include "../hme_color.c"
 #include "../hme_muxer.c"
@@ -246,7 +148,7 @@ static uint64_t encode(const clip_t *c)
     {
       break;
     }
-    paint(input, hme_encoder_input_size(encoder, c->format), c->format <= HME_FORMAT_BGRA ? c->width * 4 : c->width, c->content, frame);
+    paint(input, hme_encoder_input_size(encoder, c->format), c->width * (hme_pixel_bytes(c->format) ? hme_pixel_bytes(c->format) : 1), c->content, frame);
     uint8_t *stored = c->stored ? hme_encoder_store(encoder, c->format) : NULL;
     const int32_t size = c->stored ? hme_encoder_encode_stored(encoder, stored) : hme_encoder_encode(encoder, c->format);
     hme_free(stored);
@@ -283,7 +185,7 @@ static uint64_t encode(const clip_t *c)
 
 static void check_encoder(void)
 {
-  static const uint32_t sizes[][2] = {{2, 2}, {2, 16}, {16, 2}, {18, 34}, {98, 66}, {48, 80}};
+  static const uint32_t sizes[][2] = {{2, 2}, {2, 16}, {16, 2}, {18, 34}, {98, 66}, {48, 80}, {1, 1}, {15, 33}, {64, 47}};
   static const uint32_t nalu_bytes[] = {0, 1, 100, 1500}, gops[] = {0, 1, 2, 20}, rates[] = {0, 0, 1, 800000};
   static const double fps[] = {0.1, 30, 1000, 1e-300, 1e300};
   uint32_t n = 0;
@@ -342,6 +244,71 @@ static void check_encoder(void)
     const uint64_t direct = encode(&stored);
     stored.stored = 1;
     check("stored frames", direct == encode(&stored), stored.format);
+  }
+}
+
+// The rows and columns of a plane, whose pixels have the given bytes, that an even picture has at the
+// place of (x, y): the last ones again at the edges of an odd one.
+static void extend(const uint8_t *in, uint32_t width, uint32_t height, uint8_t *out, uint32_t bytes)
+{
+  const uint32_t even = align_2(width);
+  for (uint32_t y = 0; y < align_2(height); ++y)
+  {
+    for (uint32_t x = 0; x < even; ++x)
+    {
+      const uint32_t from = (y < height ? y : height - 1) * width + (x < width ? x : width - 1);
+      memcpy(out + (size_t)(y * even + x) * bytes, in + (size_t)from * bytes, bytes);
+    }
+  }
+}
+
+// An odd frame must give the same as the even one in which the last column and row are repeated.
+static void check_odd_sizes(void)
+{
+  static const uint32_t sizes[][2] = {{1, 1}, {3, 2}, {2, 3}, {17, 33}, {31, 32}, {32, 31}, {63, 49}, {101, 77}};
+  for (uint32_t n = 0; n < sizeof(sizes) / sizeof(*sizes) * HME_FORMAT_COUNT * 4; ++n)
+  {
+    const uint32_t format = n % HME_FORMAT_COUNT, way = n / HME_FORMAT_COUNT % 4;
+    const uint32_t *size = sizes[n / HME_FORMAT_COUNT / 4], width = size[0], height = size[1];
+    const uint32_t denoise = way & 1, is_stored = way >> 1;
+    hme_encoder *odd = hme_encoder_create(width, height, 0, denoise, HME_MATRIX_BT709, 30, 0);
+    hme_encoder *even = hme_encoder_create(align_2(width), align_2(height), 0, denoise, HME_MATRIX_BT709, 30, 0);
+    for (uint32_t frame = 0; odd && even && frame < 3; ++frame)
+    {
+      uint8_t *in = hme_encoder_input(odd, format), *out = hme_encoder_input(even, format);
+      if (!in || !out)
+      {
+        check("odd input", 0, n);
+        break;
+      }
+      paint(in, hme_encoder_input_size(odd, format), width * 4, GRADIENT, frame);
+      if (hme_pixel_bytes(format))
+      {
+        extend(in, width, height, out, hme_pixel_bytes(format));
+      }
+      else
+      {
+        // The chroma of an odd size is already complete.
+        const size_t pixels = (size_t)align_2(width) * align_2(height);
+        extend(in, width, height, out, 1);
+        memcpy(out + pixels, in + (size_t)width * height, pixels / 2);
+      }
+      int32_t results[2];
+      for (int i = 0; i < 2; ++i)
+      {
+        hme_encoder *encoder = i ? even : odd;
+        hme_encoder_rate(encoder, 0, 14, 0, 30, 0);
+        uint8_t *stored = is_stored ? hme_encoder_store(encoder, format) : NULL;
+        results[i] = is_stored ? hme_encoder_encode_stored(encoder, stored) : hme_encoder_encode(encoder, format);
+        hme_free(stored);
+      }
+      check("odd frame", results[0] > 0 && results[0] == results[1] &&
+                             !memcmp(hme_encoder_output(odd), hme_encoder_output(even), (size_t)results[0]), n);
+      check("odd parameter sets", odd->sps_size == even->sps_size && !memcmp(odd->sps, even->sps, odd->sps_size), n);
+    }
+    check("create an odd size", odd && even, n);
+    hme_encoder_destroy(odd);
+    hme_encoder_destroy(even);
   }
 }
 
@@ -406,7 +373,7 @@ static void check_quality(void)
 static void check_limits(void)
 {
   check("oversized allocation", !hme_alloc(SIZE_MAX) && !hme_alloc(SIZE_MAX - 62), 0);
-  static const uint32_t refused[][2] = {{0, 16}, {16, 0}, {15, 16}, {16, 17}, {8178, 16}, {16, 8178}, {8176, 8176}, {UINT32_MAX - 1, 2}, {65536, 65536}};
+  static const uint32_t refused[][2] = {{0, 16}, {16, 0}, {8177, 16}, {16, 8177}, {8178, 16}, {16, 8178}, {8176, 8176}, {UINT32_MAX - 1, 2}, {65536, 65536}};
   for (size_t i = 0; i < sizeof(refused) / sizeof(*refused); ++i)
   {
     check("unsupported size", !hme_encoder_create(refused[i][0], refused[i][1], 1, 0, 0, 30, 0), (long long)i);
@@ -543,10 +510,10 @@ static void check_muxer(void)
   check("long duration", hme_muxer_sample(muxer, HME_TRACK_VIDEO, 10, 50000, 1) == HME_ERROR_ARGUMENT, 50000);
 
   uint8_t head[64] = "OpusHead\1\2";
-  check("OpusHead", hme_muxer_audio(muxer, HME_AUDIO_OPUS, 48000, 2, head, 19) == HME_OK, 0);
+  check("OpusHead", hme_muxer_audio(muxer, HME_AUDIO_OPUS, 48000, 2, 0, head, 19) == HME_OK, 0);
   head[9] = 8;
   head[18] = 1;
-  check("OpusHead without its mapping", hme_muxer_audio(muxer, HME_AUDIO_OPUS, 48000, 8, head, 19) == HME_ERROR_ARGUMENT, 0);
+  check("OpusHead without its mapping", hme_muxer_audio(muxer, HME_AUDIO_OPUS, 48000, 8, 0, head, 19) == HME_ERROR_ARGUMENT, 0);
   hme_muxer_destroy(muxer);
 }
 
@@ -587,6 +554,7 @@ static void check_exhaustion(void)
 int main(void)
 {
   check_encoder();
+  check_odd_sizes();
   check_quality();
   check_limits();
   check_muxer();

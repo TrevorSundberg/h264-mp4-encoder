@@ -1,4 +1,5 @@
 // Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+import type { Sound, SoundTrack } from "./audio.js";
 import type { Rate } from "./frames.js";
 import type { ColorSpace, PixelFormat, VideoSettings } from "./types.js";
 
@@ -46,7 +47,18 @@ export type Request =
       group?: number;
       rate: Rate;
       source: Captured;
-    };
+    }
+  /** Sent to a worker that only encodes audio, before anything else. */
+  | { type: "openSounds"; module: WebAssembly.Module; track: SoundTrack }
+  /** Both are answered with "sounds". */
+  | { type: "sound"; sound: Sound }
+  | { type: "finishSounds" };
+
+/** An encoded piece of audio. `duration` is in seconds. */
+export interface SoundPacket {
+  data: Uint8Array<ArrayBuffer>;
+  duration: number;
+}
 
 /** Sent by a worker. */
 export type Response =
@@ -66,6 +78,8 @@ export type Response =
       /** With key frames. */
       sets?: { sps: Uint8Array; pps: Uint8Array };
     }
+  /** `size` is that of the raw samples. */
+  | { type: "sounds"; packets: SoundPacket[]; size: number }
   | { type: "error"; error: Error };
 
 /** Sent to the worker that converts canvases for all encoders. It has the same script. */

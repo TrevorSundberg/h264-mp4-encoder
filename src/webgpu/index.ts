@@ -2,6 +2,7 @@
 //
 // The backend "webgpu", dist/h264-mp4-encoder.webgpu.min.js. Pages and apps load it next to the library.
 import type { Rate } from "../frames.js";
+import { evenSize } from "../settings.js";
 import type { VideoSettings } from "../types.js";
 import { openDevice } from "./device.js";
 import { createShaderEncoder, type EncodedFrame, type Picture } from "./encoder.js";
@@ -26,9 +27,10 @@ export const createWebGpuEncoder = async (
   onFailure: (error: Error) => void,
 ): Promise<WebGpuEncoder> => {
   const { width, height, groupOfPictures } = settings;
+  const video = evenSize(settings);
   const shared = await openDevice();
   const encoder = await createShaderEncoder(shared, width, height, settings);
-  const control = createRateControl(width * height, groupOfPictures, delay);
+  const control = createRateControl(video.width * video.height, groupOfPictures, delay);
   if (shared.lost) throw shared.lost;
   shared.listeners.add(onFailure);
 

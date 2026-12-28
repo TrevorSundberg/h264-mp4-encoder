@@ -53,6 +53,14 @@ export function yuvToRgb([y, u, v], matrix) {
   return [r, (luma - kr * r - kb * b) / kg, b].map(value => Math.min(255, Math.max(0, value)));
 }
 
+/** RGBA pixels as "rgba", "bgra", "rgb" or "bgr". */
+export function reorder(rgba, format) {
+  const order = [...format].map(channel => "rgba".indexOf(channel));
+  const result = new Uint8Array((rgba.length / 4) * order.length);
+  for (let from = 0, to = 0; from < rgba.length; from += 4) for (const channel of order) result[to++] = rgba[from + channel];
+  return result;
+}
+
 /** Vertical stripes of saturated colors. Each is wider than a macroblock at the sizes used. */
 export const COLORS = [
   [0xe4, 0x3e, 0x3e], [255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0], [0, 255, 255], [255, 0, 255], [255, 255, 255], [0, 0, 0], [128, 128, 128],
@@ -63,15 +71,12 @@ export const stripeAt = (x, width) => COLORS[Math.min(COLORS.length - 1, Math.fl
 
 /** The stripes in any pixel format, converted here in floating point and not by the library. */
 export function stripes(width, height, format, matrix = "bt709") {
-  if (format === "rgba" || format === "bgra") {
+  if (format !== "i420" && format !== "nv12") {
     const data = new Uint8Array(width * height * 4);
     for (let y = 0, at = 0; y < height; ++y) {
-      for (let x = 0; x < width; ++x, at += 4) {
-        const [r, g, b] = stripeAt(x, width);
-        data.set(format === "rgba" ? [r, g, b, 255] : [b, g, r, 255], at);
-      }
+      for (let x = 0; x < width; ++x, at += 4) data.set([...stripeAt(x, width), 255], at);
     }
-    return data;
+    return reorder(data, format);
   }
   const pixels = width * height;
   const data = new Uint8Array((pixels * 3) / 2);

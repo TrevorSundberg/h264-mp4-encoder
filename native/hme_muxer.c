@@ -6,6 +6,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+// Every user downloads this, and it is fast enough without unrolled loops and copies of functions.
+#pragma clang attribute push(__attribute__((minsize)), apply_to = function)
+
 #define MOVIE_TIMESCALE 1000
 #define VIDEO_TIMESCALE 90000
 #define MAX_CONFIG 256
@@ -58,7 +61,7 @@ struct hme_muxer
   uint8_t sps[MAX_CONFIG], pps[MAX_CONFIG];
   uint32_t sps_size, pps_size;
 
-  uint32_t audio_codec, sample_rate, channels;
+  uint32_t audio_codec, sample_rate, channels, audio_delay;
   uint8_t audio_config[MAX_CONFIG];
   uint32_t audio_config_size;
 };
@@ -186,8 +189,8 @@ int32_t hme_muxer_video(hme_muxer *m, uint32_t width, uint32_t height, uint32_t 
   {
     return HME_ERROR_ARGUMENT;
   }
-  m->width = width;
-  m->height = height;
+  m->width = width + (width & 1);
+  m->height = height + (height & 1);
   m->matrix = matrix;
   memcpy(m->sps, sps, sps_size);
   memcpy(m->pps, pps, pps_size);
@@ -201,7 +204,7 @@ int32_t hme_muxer_video(hme_muxer *m, uint32_t width, uint32_t height, uint32_t 
 }
 
 int32_t hme_muxer_audio(hme_muxer *m, uint32_t codec, uint32_t sample_rate, uint32_t channels,
-                        const uint8_t *config, uint32_t config_size)
+                        uint32_t delay, const uint8_t *config, uint32_t config_size)
 {
   // OpusHead: magic (8), version, channels, pre-skip (2), rate (4), gain (2), mapping family.
   const uint32_t least = codec == HME_AUDIO_OPUS ? 19 : 2;
@@ -219,6 +222,7 @@ int32_t hme_muxer_audio(hme_muxer *m, uint32_t codec, uint32_t sample_rate, uint
   m->audio_codec = codec;
   m->sample_rate = sample_rate;
   m->channels = channels;
+  m->audio_delay = codec == HME_AUDIO_OPUS ? config[10] | (uint32_t)config[11] << 8 : delay;
   memcpy(m->audio_config, config, config_size);
   m->audio_config_size = config_size;
   track_t *t = &m->tracks[HME_TRACK_AUDIO];
@@ -274,11 +278,14 @@ int32_t hme_muxer_sample(hme_muxer *m, uint32_t track, uint32_t size, double sec
     }
   }
   uint32_t *entry = push(m, &t->sizes, sizeof(uint32_t), 1);
+  if (entry)
+  {
+    *entry = size | (is_key ? 0 : 1u << 31);
+  }
   if (m->failed)
   {
     return HME_ERROR_MEMORY;
   }
-  *entry = size | (is_key ? 0 : 1u << 31);
   ++run->samples;
   ++((chunk_t *)t->chunks.data)[t->chunks.count - 1].samples;
   t->ticks = until;
@@ -301,15 +308,19 @@ static void put_matrix(hme_muxer *m)
 /** Ticks at the start of a track that only prime the decoder and must not be played. */
 static uint32_t pre_skip(const hme_muxer *m, const track_t *t)
 {
-  const int opus = t == &m->tracks[HME_TRACK_AUDIO] && m->audio_codec == HME_AUDIO_OPUS;
-  return opus ? m->audio_config[10] | (uint32_t)m->audio_config[11] << 8 : 0;
+  return t == &m->tracks[HME_TRACK_AUDIO] ? m->audio_delay : 0;
 }
 
 /** How long a track plays, in units of MOVIE_TIMESCALE. */
 static uint64_t movie_time(const hme_muxer *m, const track_t *t)
 {
   const uint32_t skip = pre_skip(m, t);
-  return t->ticks > skip ? (uint64_t)((double)(t->ticks - skip) * MOVIE_TIMESCALE / t->timescale + 0.5) : 0;
+  if (!skip)
+  {
+    return (uint64_t)((double)t->ticks * MOVIE_TIMESCALE / t->timescale + 0.5);
+  }
+  // Players stop there, so round up, or they would cut off the last sound.
+  return t->ticks > skip ? ((t->ticks - skip) * MOVIE_TIMESCALE + t->timescale - 1) / t->timescale : 0;
 }
 
 static void put_ftyp(hme_muxer *m, int fragmented)
@@ -489,6 +500,39 @@ static void put_sample_tables(hme_muxer *m, const track_t *t, int video, uint64_
   end(m, start);
 }
 
+/** Says that `count` samples are in the one group of the track. */
+static void put_group(hme_muxer *m, uint32_t count)
+{
+  const size_t start = full_box(m, "sbgp", 0, 0);
+  put_bytes(m, "roll", 4);
+  put_32(m, 1);
+  put_32(m, count);
+  put_32(m, 1);
+  end(m, start);
+}
+
+/** Opus needs 80 ms to sound right after a jump, which files have to say. Usual packets have 20 ms. */
+static void put_roll(hme_muxer *m, const track_t *t)
+{
+  const uint32_t ticks = t->durations.count ? ((const time_run_t *)t->durations.data)->ticks : 0;
+  const uint32_t packets = ticks ? (3840 + ticks - 1) / ticks : 4;
+  const size_t start = full_box(m, "sgpd", 1, 0);
+  put_bytes(m, "roll", 4);
+  put_32(m, 2); // Bytes in an entry
+  put_32(m, 1);
+  put_16(m, 0x10000 - packets);
+  end(m, start);
+  if (t->sample_count)
+  {
+    put_group(m, t->sample_count);
+  }
+}
+
+static int is_opus(const hme_muxer *m, const track_t *t)
+{
+  return t == &m->tracks[HME_TRACK_AUDIO] && m->audio_codec == HME_AUDIO_OPUS;
+}
+
 static void put_track(hme_muxer *m, int index, uint64_t media_start, int wide)
 {
   const track_t *t = &m->tracks[index];
@@ -564,6 +608,10 @@ static void put_track(hme_muxer *m, int index, uint64_t media_start, int wide)
   }
   end(m, start);
   put_sample_tables(m, t, video, media_start, wide);
+  if (is_opus(m, t))
+  {
+    put_roll(m, t);
+  }
   end(m, stbl);
   end(m, minf);
   end(m, mdia);
@@ -596,7 +644,8 @@ static void put_moov(hme_muxer *m, uint64_t media_start, int wide, int fragmente
 
   for (int i = 0; i < HME_TRACK_COUNT; ++i)
   {
-    if (m->tracks[i].enabled)
+    // Firefox cannot seek in a file with a track that is empty.
+    if (m->tracks[i].enabled && (fragmented || m->tracks[i].sample_count))
     {
       put_track(m, i, media_start, wide);
     }
@@ -746,6 +795,10 @@ int32_t hme_muxer_fragment(hme_muxer *m)
       put_32(m, sizes[s] >> 31 ? 0x1010000 : 0x2000000); // depends on others and not sync, or independent
     }
     end(m, start);
+    if (is_opus(m, t))
+    {
+      put_group(m, t->sample_count);
+    }
     end(m, traf);
   }
   end(m, moof);
@@ -771,3 +824,5 @@ int32_t hme_muxer_fragment(hme_muxer *m)
 }
 
 const uint8_t *hme_muxer_output(const hme_muxer *m) { return m->out.data; }
+
+#pragma clang attribute pop

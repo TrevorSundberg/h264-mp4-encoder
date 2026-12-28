@@ -23,7 +23,7 @@ Fixes:
 - The output buffer is sized for the true worst case. Upstream's 594 bytes per macroblock are not enough for noise at a low QP.
 - The PPS no longer depends on the QP, because an MP4 holds only the first one.
 - Flat blocks far from their prediction no longer overflow the 16-bit DC transform, which turned white areas black.
-- Deblocking no longer reads outside `qpy2qpc` at picture edges, or uninitialized flags if it starts on a P frame.
+- Deblocking no longer reads outside `qpy2qpc` or its own arrays at picture edges, or uninitialized flags if it starts on a P frame.
 - Exp-Golomb codes over 32 bits, which frames above 65536 macroblocks need, are written correctly.
 - Slices are never empty, and keep their pending skip run.
 - Rate control no longer overflows above 306 Mbit/s, and settles on the target bitrate faster, which matters for short videos and for workers.
@@ -33,4 +33,4 @@ Fixes:
 - Intra chroma prediction no longer calculates with the null pointers of missing neighbors. The output depended on what the compiler inlined.
 - The denoise filter leaves frames alone that are too small for it.
 
-To update: replace the file, reapply the changes (`git diff` against the commit above shows them), and run `npm test`, which compares the SIMD kernels and whole files with the plain C version, and feeds the encoder hostile input.
+To update: replace the file, reapply the changes (`git diff` against the commit above shows them), and run `npm test`, which compares the SIMD kernels and whole files with the plain C version, and feeds the encoder hostile input, and `scripts/sanitize.sh`.

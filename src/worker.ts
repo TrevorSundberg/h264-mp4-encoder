@@ -2,11 +2,12 @@
 //
 // The worker script. It takes frames in as soon as they arrive, so that their large buffers can
 // be reused, and encodes them while no message is waiting.
+import { createSoundEncoder, type SoundEncoder } from "./audio.js";
 import { readPixels } from "./canvas.js";
 import { createConverters } from "./converters.js";
 import { createFrameEncoder, type FrameEncoder } from "./frames.js";
 import { instantiate, toBytes, type Native } from "./native.js";
-import type { Captured, ConvertRequest, ConvertResponse, Request, Response, WorkerSettings } from "./protocol.js";
+import type { Captured, ConvertRequest, ConvertResponse, Request, Response, SoundPacket, WorkerSettings } from "./protocol.js";
 import type { ColorSpace, PixelFormat } from "./types.js";
 import { createBrowserEncoder, createTestFrames, findBrowserEncoder, timedSize, type BrowserEncoder, type StoredFrame } from "./webcodecs.js";
 
@@ -50,6 +51,7 @@ const run = (port: Port) => {
   let native: Native;
   let frames: FrameEncoder;
   let browser: BrowserEncoder | undefined;
+  let sounds: SoundEncoder;
   const queue: StoredFrame[] = [];
 
   // A message to ourselves runs after the ones already waiting, unlike a microtask, and without
@@ -132,6 +134,12 @@ const run = (port: Port) => {
     schedule();
   };
 
+  let soundPackets: SoundPacket[] = [];
+  const answerSounds = (size: number) => {
+    port.postMessage({ type: "sounds", packets: soundPackets, size }, soundPackets.map(({ data }) => data.buffer));
+    soundPackets = [];
+  };
+
   const convert = createConverters((message, transfer) => port.postMessage(message, transfer));
 
   // Reading a VideoFrame is asynchronous, so requests are chained to keep their order.
@@ -162,6 +170,15 @@ const run = (port: Port) => {
           return;
         case "finish":
           return browser?.finish();
+        case "openSounds":
+          sounds = createSoundEncoder(await instantiate(request.module), request.track, (data, duration) => soundPackets.push({ data, duration }));
+          return;
+        case "sound":
+          sounds.add(request.sound);
+          return answerSounds(request.sound.planes.reduce((size, plane) => size + plane.length, 0));
+        case "finishSounds":
+          sounds.finish();
+          return answerSounds(0);
       }
       const { index, group, rate, source } = request;
       const format = await take(source);

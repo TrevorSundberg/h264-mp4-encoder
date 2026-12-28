@@ -47,3 +47,9 @@ jobs:
             dist
             embuild
             build/demo
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: npm run test:sanitizers

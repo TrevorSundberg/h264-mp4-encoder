@@ -13,6 +13,8 @@ import { webCodecsTests } from "./webcodecs.mjs";
 import { webGpuTests } from "./webgpu.mjs";
 
 const CSP = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'";
+/** What is compared with raw data is compared at each of these. The last column or row of an odd size is repeated. */
+const SIZES = [[320, 180], [321, 180], [320, 181], [641, 361]];
 const COLORS = [[0xe4, 0x3e, 0x3e], [255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0], [0, 255, 255], [255, 0, 255], [255, 128, 0], [255, 255, 255], [0, 0, 0], [128, 128, 128], [40, 90, 200]];
 
 export async function runSuite(name) {
@@ -35,7 +37,7 @@ export async function runSuite(name) {
     },
   );
 
-  describe(`${name} ${browser.version()}`, { timeout: 600000 }, () => {
+  describe(`${name} ${browser.version()}`, { timeout: 1200000 }, () => {
     after(async () => {
       await browser.close();
       server.close();
@@ -62,11 +64,15 @@ export async function runSuite(name) {
         await page.close();
       }
     });
-    /** Runs `body` in the page. It returns { name: file }, and all files must equal the reference. */
+    /** Runs `body` in the page, once for each size. It returns { name: whether the file equals the reference }. */
     const sourceTest = (title, body, argument) => pageTest(title, async (page, t) => {
-      const result = await page.evaluate(body, argument);
-      if (result.skip) return t.skip(result.skip);
-      for (const [kind, isSame] of Object.entries(result)) assert.equal(isSame, true, `${kind} differs from the same pixels as raw data`);
+      for (const [width, height] of SIZES) {
+        // Half the frames suffice for a size that is only about the edges.
+        await page.evaluate(settings => Object.assign(scene, settings), { width, height, frames: width % 2 || height % 2 ? 4 : 8 });
+        const result = await page.evaluate(body, argument);
+        if (result.skip) return t.skip(result.skip);
+        for (const [kind, isSame] of Object.entries(result)) assert.equal(isSame, true, `${kind} at ${width}x${height} differs from the same pixels as raw data`);
+      }
     });
 
     for (const src of ["/package/dist/h264-mp4-encoder.min.js", "/package/embuild/dist/h264-mp4-encoder.web.js"]) {
@@ -156,18 +162,34 @@ export async function runSuite(name) {
     });
 
     sourceTest("ImageData and raw data", async () => {
+      const { toYuv } = await import("/page/gpu.js");
+      const { width, height } = scene;
       const wanted = await reference();
-      const swapped = i => {
-        const data = expected(i);
-        for (let at = 0; at < data.length; at += 4) [data[at], data[at + 2]] = [data[at + 2], data[at]];
-        return data;
+      const formats = {
+        rgba: expected,
+        bgra(i) {
+          const data = expected(i);
+          for (let at = 0; at < data.length; at += 4) [data[at], data[at + 2]] = [data[at + 2], data[at]];
+          return data;
+        },
+        rgb: i => expected(i).filter((_, at) => at % 4 < 3),
+        bgr: i => formats.bgra(i).filter((_, at) => at % 4 < 3),
+        i420: i => toYuv(expected(i), width, height),
+        nv12(i) {
+          const planar = formats.i420(i);
+          const [u, v] = [width * height, (width * height + planar.length) / 2];
+          return planar.map((value, at) => (at < u ? value : planar[((at - u) % 2 ? v : u) + ((at - u) >> 1)]));
+        },
       };
-      return {
-        ImageData: same(await encodeWorker((encoder, i) => encoder.addFrame(new ImageData(expected(i), scene.width, scene.height))), wanted),
-        rgba: same(await encodeWorker((encoder, i) => encoder.addFrame({ data: expected(i), format: "rgba" })), wanted),
+      const result = {
+        ImageData: same(await encodeWorker((encoder, i) => encoder.addFrame(new ImageData(expected(i), width, height))), wanted),
         "rgba, transferred": same(await encodeWorker((encoder, i) => encoder.addFrame({ data: expected(i), format: "rgba", transfer: true })), wanted),
-        bgra: same(await encodeWorker((encoder, i) => encoder.addFrame({ data: swapped(i), format: "bgra" })), wanted),
       };
+      for (const [format, create] of Object.entries(formats)) {
+        result[`${format}, sync`] = same(await encodeSync((encoder, i) => encoder.addFrame(create(i), format)), wanted);
+        result[`${format}, worker`] = same(await encodeWorker((encoder, i) => encoder.addFrame({ data: create(i), format })), wanted);
+      }
+      return result;
     });
 
     sourceTest("ImageBitmap, which stays open", async () => {
@@ -181,7 +203,22 @@ export async function runSuite(name) {
 
     sourceTest("VideoFrame, which stays open", async () => {
       if (typeof VideoFrame === "undefined") return { skip: "no VideoFrame" };
+      const { width, height } = scene;
       const { width: codedWidth, height: codedHeight } = scene;
+      /** The same frame with other pixels around it, which are not visible. `layout` says for each plane how many bytes a sample has, and how many pixels are between samples. */
+      const surround = (data, format, layout, options) => {
+        const [w, h] = [width, height].map(side => 2 * Math.ceil(side / 2) + 4);
+        const larger = new Uint8Array(layout.reduce((size, [bytes, step]) => size + (w * h * bytes) / step ** 2, 0)).fill(99);
+        let [from, start] = [0, 0];
+        for (const [bytes, step] of layout) {
+          const [length, stride] = [Math.ceil(width / step) * bytes, (w / step) * bytes];
+          for (let row = 0; row < Math.ceil(height / step); ++row, from += length) {
+            larger.set(data.subarray(from, from + length), start + (row + 2 / step) * stride + (2 / step) * bytes);
+          }
+          start += (h / step) * stride;
+        }
+        return new VideoFrame(larger, { format, codedWidth: w, codedHeight: h, visibleRect: { x: 2, y: 2, width, height }, timestamp: 0, ...options });
+      };
       const wanted = await reference();
       const canvas = createCanvas("dom");
       const context = canvas.getContext("2d");
@@ -197,25 +234,37 @@ export async function runSuite(name) {
           await encoder.addFrame(frame);
           frame.close();
         }), wanted),
+        "cropped, from RGBX data": same(await encodeWorker(async (encoder, i) => {
+          const frame = surround(expected(i), "RGBX", [[4, 1]]);
+          await encoder.addFrame(frame);
+          frame.close();
+        }), wanted),
       };
       frames.forEach(frame => frame.close());
 
       // YUV that is already as the file will be labeled must go through untouched.
-      const planar = i => Uint8Array.from({ length: (codedWidth * codedHeight * 3) / 2 }, (_, at) => 40 + ((at * 7 + i * 31 + (at >> 6)) % 160));
+      const length = width * height + 2 * Math.ceil(width / 2) * Math.ceil(height / 2);
+      const yuv = Array.from({ length: scene.frames }, (_, i) => Uint8Array.from({ length }, (_, at) => 40 + ((at * 7 + i * 31 + (at >> 6)) % 160)));
       const colorSpace = { matrix: "bt709", primaries: "bt709", transfer: "bt709", fullRange: false };
-      for (const [format, name] of [["i420", "I420"], ["nv12", "NV12"]]) {
-        const raw = await encodeSync((encoder, i) => encoder.addFrame(planar(i), format));
-        try {
-          new VideoFrame(planar(0), { format: name, codedWidth, codedHeight, timestamp: 0, colorSpace }).close();
-        } catch {
-          continue; // The browser cannot create this format.
+      for (const [format, name, layout] of [["i420", "I420", [[1, 1], [1, 2], [1, 2]]], ["nv12", "NV12", [[1, 1], [2, 2]]]]) {
+        const raw = await encodeSync((encoder, i) => encoder.addFrame(yuv[i], format));
+        const kinds = {
+          [`from ${name} data`]: i => new VideoFrame(yuv[i], { format: name, codedWidth, codedHeight, timestamp: i, colorSpace }),
+          [`cropped, from ${name} data`]: i => surround(yuv[i], name, layout, { colorSpace }),
+        };
+        for (const [kind, create] of Object.entries(kinds)) {
+          try {
+            create(0).close();
+          } catch {
+            continue; // The browser cannot create this format, or as in Firefox, not with an odd size.
+          }
+          const pending = [];
+          result[`${kind}, without waiting`] = same(await encodeWorker((encoder, i) => {
+            const frame = create(i);
+            pending.push(encoder.addFrame(frame));
+            frame.close();
+          }), raw);
         }
-        const pending = [];
-        result[`from ${name} data, without waiting`] = same(await encodeWorker((encoder, i) => {
-          const frame = new VideoFrame(planar(i), { format: name, codedWidth, codedHeight, timestamp: i, colorSpace });
-          pending.push(encoder.addFrame(frame));
-          frame.close();
-        }), raw);
       }
       return result;
     });
@@ -482,9 +531,16 @@ export async function runSuite(name) {
       assert.deepEqual(messages, wanted.slice(0, messages.length));
     });
 
-    for (const [width, height] of [[1280, 720], [640, 360]]) {
+    for (const [width, height] of [[1280, 720], [640, 360], [641, 361]]) {
       pageTest(`colors in a <video> at ${width}x${height} (issue #14)`, async (page, t) => {
-        const results = await page.evaluate(async ({ width, height, colors }) => {
+        // H.264 has only even sizes, so the last column and row may be there twice.
+        const video = { width: width + (width % 2), height: height + (height % 2) };
+        /** The middle of each rectangle, and the last pixels of the video next to it. */
+        const points = COLORS.flatMap((color, i) => {
+          const [x, y] = [((i % 4) + 0.5) * (width / 4), (Math.floor(i / 4) + 0.5) * (height / 3)];
+          return [[x, y], ...(i % 4 === 3 ? [[video.width - 2, y], [video.width - 1, y]] : []), ...(i >= 8 ? [[x, video.height - 2], [x, video.height - 1]] : [])].map(point => ({ point, color }));
+        });
+        const results = await page.evaluate(async ({ width, height, colors, video, points }) => {
           const canvas = createCanvas("dom", width, height);
           const context = canvas.getContext("2d");
           const [w, h] = [width / 4, height / 3];
@@ -492,21 +548,20 @@ export async function runSuite(name) {
             context.fillStyle = `rgb(${color})`;
             context.fillRect((i % 4) * w, Math.floor(i / 4) * h, w, h);
           });
-          const points = colors.map((_, i) => [(i % 4) * w + w / 2, Math.floor(i / 4) * h + h / 2]);
           const settings = { width, height, frames: 10, quantizationParameter: 20 };
-          const options = { width, height, time: 0.15, points };
+          const options = { ...video, time: 0.15, points: points.map(({ point }) => point) };
           return {
             sync: await playBack(await encodeSync(encoder => encoder.addFrameCanvas(canvas), settings), options),
             worker: await playBack(await encodeWorker(encoder => encoder.addFrame(canvas), settings), options),
           };
-        }, { width, height, colors: COLORS });
+        }, { width, height, colors: COLORS, video, points });
         for (const [kind, { error, size, duration, pixels }] of Object.entries(results)) {
           if (error) return t.skip(`${name} cannot play H.264 here (${error})`);
-          assert.deepEqual(size, [width, height]);
+          assert.deepEqual(size, [video.width, video.height]);
           assert.ok(Math.abs(duration - 10 / 30) < 0.01, `duration ${duration}`);
-          const errors = pixels.map((pixel, i) => Math.max(...pixel.map((value, channel) => Math.abs(value - COLORS[i][channel]))));
+          const errors = pixels.map((pixel, i) => Math.max(...pixel.map((value, channel) => Math.abs(value - points[i].color[channel]))));
           t.diagnostic(`${kind}: largest error ${Math.max(...errors)} of 255`);
-          assert.ok(errors.every((value, i) => value <= (i ? tolerance : 4)), `${kind}: ${pixels.map((pixel, i) => `${COLORS[i]} became ${pixel}`).join("; ")}`);
+          assert.ok(errors.every((value, i) => value <= (i ? tolerance : 4)), `${kind}: ${pixels.map((pixel, i) => `${points[i].color} became ${pixel} at ${points[i].point}`).join("; ")}`);
         }
       });
     }
@@ -597,6 +652,72 @@ export async function runSuite(name) {
         if (result.played.error) t.diagnostic(`playback: ${result.played.error}`);
         else assert.ok(Math.abs(result.played.duration - 1) < 0.1, `duration ${result.played.duration}`);
         if (hasFfmpeg) assert.equal(decode(save(file), 320, 180).length, 30);
+      });
+    }
+
+    for (const codec of ["aac", "opus"]) {
+      pageTest(`raw audio of every kind the browser has, as ${codec}`, async (page, t) => {
+        const result = await page.evaluate(async codec => {
+          if (typeof OfflineAudioContext === "undefined") return { skip: "no Web Audio" };
+          const context = new OfflineAudioContext(2, 44100, 44100);
+          for (const [channel, frequency] of [440, 1000].entries()) {
+            const oscillator = new OscillatorNode(context, { frequency });
+            const panner = new StereoPannerNode(context, { pan: channel ? 1 : -1 });
+            oscillator.connect(new GainNode(context, { gain: 0.5 })).connect(panner).connect(context.destination);
+            // It never repeats, so there is only one time at which it fits.
+            oscillator.frequency.linearRampToValueAtTime(frequency * 3, 1);
+            oscillator.start();
+          }
+          const buffer = await context.startRendering();
+          const channels = [buffer.getChannelData(0), buffer.getChannelData(1)];
+          const sources = { AudioBuffer: buffer, arrays: { data: channels, sampleRate: 44100 } };
+          if (typeof AudioData !== "undefined") {
+            const data = new Float32Array(2 * 44100);
+            channels.forEach((channel, i) => data.set(channel, i * 44100));
+            sources.AudioData = new AudioData({ format: "f32-planar", sampleRate: 44100, numberOfFrames: 44100, numberOfChannels: 2, timestamp: 0, data });
+          }
+          const track = { codec, sampleRate: 44100, numberOfChannels: 2, bitrate: 128000 };
+          const files = {};
+          for (const [name, source] of Object.entries(sources)) {
+            files[name] = await encodeWorker(async (encoder, i) => {
+              if (!i) {
+                encoder.addAudioTrack(track);
+                await encoder.addAudio(source);
+              }
+              await encoder.addFrame({ data: expected(i % 8), format: "rgba" });
+            }, { frames: 30 });
+          }
+          const played = await playBack(files.AudioBuffer, { width: scene.width, height: scene.height, time: 0.5, points: [[40, 30]] });
+          // The browser's own decoder must hear the same, at the same time.
+          const heard = await new OfflineAudioContext(2, 1, 44100).decodeAudioData(files.AudioBuffer.slice().buffer).then(decoded => {
+            const sound = decoded.getChannelData(0);
+            let best = { ratio: -Infinity };
+            for (let late = -3000; late <= 3000; ++late) {
+              let signal = 0;
+              let noise = 0;
+              for (let at = 5000; at < 39000; at += 7) {
+                signal += channels[0][at] ** 2;
+                noise += (channels[0][at] - sound[at + late]) ** 2;
+              }
+              const ratio = 10 * Math.log10(signal / noise);
+              if (ratio > best.ratio) best = { ratio, late };
+            }
+            return { ...best, length: decoded.length };
+          }, error => ({ error: String(error) }));
+          return { file: toBase64(files.AudioBuffer), same: Object.values(files).every(file => same(file, files.AudioBuffer)), played, heard };
+        }, codec);
+        if (result.skip) return t.skip(result.skip);
+        assert.ok(result.same, "The files differ");
+        const file = new Uint8Array(Buffer.from(result.file, "base64"));
+        assert.equal(videoTrack(file).samples.length, 30);
+        assert.ok(audioTrack(file).samples.length > 40);
+        t.diagnostic(`played: ${JSON.stringify(result.played)}, heard: ${JSON.stringify(result.heard)}`);
+        if (!result.played.error) assert.ok(Math.abs(result.played.duration - 1) < 0.1, `duration ${result.played.duration}`);
+        if (!result.heard.error) {
+          assert.ok(result.heard.ratio > 15, `${result.heard.ratio} dB`);
+          // decodeAudioData takes the pre-skip of Opus off twice, also in files from ffmpeg.
+          assert.ok(result.heard.late <= 1 && result.heard.late >= (codec === "opus" ? -290 : -1), `late by ${result.heard.late} samples`);
+        }
       });
     }
 

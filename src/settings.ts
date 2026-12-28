@@ -40,10 +40,8 @@ export const checkRate = (settings: VideoSettings): void => {
 };
 
 export const checkSettings = (settings: VideoSettings): void => {
-  for (const side of ["width", "height"] as const) {
-    integer(settings, side, 2, MAX_SIDE);
-    if (settings[side] % 2) throw new RangeError(`${side} must be a multiple of 2, not ${settings[side]}`);
-  }
+  integer(settings, "width", 1, MAX_SIDE);
+  integer(settings, "height", 1, MAX_SIDE);
   checkRate(settings);
   integer(settings, "groupOfPictures", 0, 0x7fffffff);
   integer(settings, "desiredNaluBytes", 0, 0x7fffffff);
@@ -55,5 +53,13 @@ export const checkSettings = (settings: VideoSettings): void => {
 export const checkDuration = (duration: number | undefined): void => {
   if (duration !== undefined) positive("duration", duration);
 };
+
+/**
+ * The size of the video for frames of any size. H.264 has one color for each 2x2 pixels, so its sizes
+ * are even. The last column or row of an odd frame is repeated.
+ */
+export const evenSize = <T extends Pick<VideoSettings, "width" | "height">>(settings: T): T => ({
+  ...settings, width: settings.width + (settings.width & 1), height: settings.height + (settings.height & 1),
+});
 
 export const matrixOf = (settings: VideoSettings): number => (settings.colorSpace === "bt601" ? 0 : 1);

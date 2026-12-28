@@ -156,10 +156,10 @@ const MATRICES = {
   bt601: [[8414, 16520, 3208], [-4857, -9535, 14392], [14392, -12052, -2340]],
   bt709: [[5983, 20127, 2032], [-3298, -11094, 14392], [14392, -13072, -1320]],
 };
-/** What native/hme_color.c makes of these RGBA pixels. */
+/** What native/hme_color.c makes of these RGBA pixels. The last column or row of an odd size counts twice. */
 export function toYuv(pixels, width, height, colorSpace = "bt709") {
   const [y, u, v] = MATRICES[colorSpace];
-  const yuv = new Uint8Array((width * height * 3) / 2);
+  const yuv = new Uint8Array(width * height + 2 * Math.ceil(width / 2) * Math.ceil(height / 2));
   for (let i = 0; i < width * height; ++i) {
     yuv[i] = (pixels[i * 4] * y[0] + pixels[i * 4 + 1] * y[1] + pixels[i * 4 + 2] * y[2] + (16 << 15) + (1 << 14)) >> 15;
   }
@@ -168,7 +168,8 @@ export function toYuv(pixels, width, height, colorSpace = "bt709") {
     for (let line = 0; line < height; line += 2) {
       for (let x = 0; x < width; x += 2) {
         let sum = (128 << 17) + (1 << 16);
-        for (const pixel of [0, 1, width, width + 1]) {
+        const [right, below] = [x + 1 < width ? 1 : 0, line + 1 < height ? width : 0];
+        for (const pixel of [0, right, below, below + right]) {
           const at = (line * width + x + pixel) * 4;
           sum += pixels[at] * row[0] + pixels[at + 1] * row[1] + pixels[at + 2] * row[2];
         }

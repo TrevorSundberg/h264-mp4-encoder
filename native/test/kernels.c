@@ -74,6 +74,13 @@ static void check(const char *name, int ok, int detail)
 #define SAME_OUTPUT(name, detail) check(name, !memcmp(out_c, out_v, SIZE), detail)
 #define RESET() (fill(out_c, SIZE), memcpy(out_v, out_c, SIZE))
 
+static void *zeros(int size)
+{
+  const size_t rounded = ((size_t)size + 63) & ~(size_t)63;
+  void *block = aligned_alloc(64, rounded);
+  return block ? memset(block, 0, rounded) : NULL;
+}
+
 // The motion search works on a whole encoder: 5x4 macroblocks with a random reference picture.
 static h264e_enc_t *inter_encoder(void)
 {
@@ -84,10 +91,9 @@ static h264e_enc_t *inter_encoder(void)
   param.height = 64;
   param.const_input_flag = 1;
   H264E_sizeof(&param, &persist, &scratch);
-  h264e_enc_t *enc = aligned_alloc(64, (size_t)(persist + 63) & ~(size_t)63);
+  h264e_enc_t *enc = zeros(persist);
   H264E_init(enc, &param);
-  enc_alloc_scratch(enc, &param, aligned_alloc(64, (size_t)(scratch + 63) & ~(size_t)63));
-  memset(enc->scratch, 0, sizeof(*enc->scratch));
+  enc_alloc_scratch(enc, &param, zeros(scratch));
   enc->run_param.qp_min = 10;
   enc->run_param.qp_max = 51;
   return enc;
@@ -469,6 +475,8 @@ int main(void)
       check("denoise", !memcmp(previous[0], previous[1], SIZE), 0);
     }
   }
+  free(inter->scratch); // The first thing in its block
+  free(inter);
   printf(failures ? "%d mismatches\n" : "all kernels match\n", failures);
   return !!failures;
 }

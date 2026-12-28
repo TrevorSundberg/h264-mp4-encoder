@@ -15,12 +15,10 @@ const LOCKED = ["width", "height", "groupOfPictures", "temporalDenoise", "desire
 
 /** Settings that both encoders must refuse, and what they must say. */
 const INVALID = [
-  [{ width: 63 }, "width must be a multiple of 2, not 63"],
-  [{ height: 63 }, "height must be a multiple of 2, not 63"],
-  [{ width: 0 }, "width must be an integer from 2 to 8176, not 0"],
-  [{ height: 8178 }, "height must be an integer from 2 to 8176, not 8178"],
-  [{ width: "64" }, "width must be an integer from 2 to 8176, not 64"],
-  [{ width: NaN }, "width must be an integer from 2 to 8176, not NaN"],
+  [{ width: 0 }, "width must be an integer from 1 to 8176, not 0"],
+  [{ height: 8177 }, "height must be an integer from 1 to 8176, not 8177"],
+  [{ width: "64" }, "width must be an integer from 1 to 8176, not 64"],
+  [{ width: NaN }, "width must be an integer from 1 to 8176, not NaN"],
   [{ speed: 11 }, "speed must be an integer from 0 to 10, not 11"],
   [{ speed: -1 }, "speed must be an integer from 0 to 10, not -1"],
   [{ quantizationParameter: 9 }, "quantizationParameter must be an integer from 10 to 51, not 9"],
@@ -150,7 +148,7 @@ describe("synchronous encoder", () => {
     assert.throws(() => encoder.addFrameRgba(new Uint8Array(0)), message("rgba", 12288, 0));
     assert.throws(() => encoder.addFrameYuv(new Uint8Array(12288)), message("i420", 4608, 12288));
     assert.throws(() => encoder.addFrame(new Uint8Array(1), "nv12"), message("nv12", 4608, 1));
-    assert.throws(() => encoder.addFrame(new Uint8Array(12288), "rgb"), { name: "RangeError", message: "Unknown pixel format: rgb" });
+    assert.throws(() => encoder.addFrame(new Uint8Array(12288), "argb"), { name: "RangeError", message: "Unknown pixel format: argb" });
     for (const duration of [0, -1, NaN, Infinity]) {
       assert.throws(() => encoder.addFrameRgba(pattern(64, 48, 0), { duration }), { name: "RangeError", message: `duration must be greater than 0, not ${duration}` });
     }
@@ -337,7 +335,7 @@ describe("worker encoder", () => {
   const open = settings => HME.createH264MP4WorkerEncoder({ width: 64, height: 48, workers: 1, ...settings });
 
   const FRACTIONS = [
-    [{ width: 64.5 }, "width must be an integer from 2 to 8176, not 64.5"],
+    [{ width: 64.5 }, "width must be an integer from 1 to 8176, not 64.5"],
     [{ speed: 1.5 }, "speed must be an integer from 0 to 10, not 1.5"],
   ];
   for (const [settings, message] of [...INVALID, ...FRACTIONS]) {
@@ -423,7 +421,7 @@ describe("worker encoder", () => {
     const encoder = await open();
     const frame = { data: pattern(64, 48, 0), format: "rgba" };
     await assert.rejects(encoder.addFrame({ data: new Uint8Array(5), format: "rgba" }), { name: "RangeError", message: "A 64x48 rgba frame has 12288 bytes, not 5" });
-    await assert.rejects(encoder.addFrame({ data: frame.data, format: "rgb" }), { name: "TypeError", message: "Unsupported frame source or pixel format" });
+    await assert.rejects(encoder.addFrame({ data: frame.data, format: "argb" }), { name: "TypeError", message: "Unsupported frame source or pixel format" });
     await assert.rejects(encoder.addFrame(frame.data), { name: "TypeError", message: "Unsupported frame source or pixel format" });
     await assert.rejects(encoder.addFrame(frame, { duration: 0 }), { name: "RangeError", message: "duration must be greater than 0, not 0" });
     for (const [name, value] of [["speed", 11], ["quantizationParameter", 9], ["kbps", 1.5], ["frameRate", -1]]) {

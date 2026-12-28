@@ -13,7 +13,7 @@
 import { keepSlices, labelSps, readDescription, type ParameterSets } from "./avc.js";
 import type { Rate } from "./frames.js";
 import type { BrowserChoice, ProbeResult, WorkerSettings } from "./protocol.js";
-import { MAX_KBPS } from "./settings.js";
+import { evenSize, MAX_KBPS } from "./settings.js";
 
 /** One frame in linear memory, as hme_encoder_store lays it out. */
 export interface StoredFrame {
@@ -138,7 +138,7 @@ const createReader = (settings: WorkerSettings) => {
 
 export const createBrowserEncoder = (
   choice: BrowserChoice,
-  settings: WorkerSettings,
+  sourceSettings: WorkerSettings,
   /** The memory of a stored frame. */
   view: (stored: number, size: number) => Uint8Array,
   free: (stored: number) => void,
@@ -148,6 +148,7 @@ export const createBrowserEncoder = (
   /** Keep every frame until it was put out, so that another encoder can take over. */
   keep: boolean,
 ): BrowserEncoder => {
+  const settings = evenSize(sourceSettings); // As stored frames are
   const { width, height, groupOfPictures } = settings;
   const stride = Math.ceil(width / 16) * 16;
   const pixels = stride * height;
@@ -287,7 +288,8 @@ const VARIANTS: Pick<BrowserChoice, "profile" | "scalabilityMode" | "latencyMode
 /** Larger videos are measured at a part of their size. The time is in proportion, but starting takes a second in 4K. */
 const MAX_TIMED_PIXELS = 1280 * 736;
 
-export const timedSize = ({ width, height }: WorkerSettings): { width: number; height: number } => {
+export const timedSize = (settings: WorkerSettings): { width: number; height: number } => {
+  let { width, height } = evenSize(settings);
   while (width * height > MAX_TIMED_PIXELS) [width, height] = [width, height].map(side => Math.ceil(side / 4) * 2);
   return { width, height };
 };
@@ -369,7 +371,8 @@ const tryChoice = async (choice: BrowserChoice, settings: WorkerSettings, isTime
  * Finds an encoder that works at this size. With `budget`, in milliseconds, it finds the fastest
  * one that can keep the settings; without, the first in the order of preference.
  */
-export const findBrowserEncoder = async (settings: WorkerSettings, budget?: number): Promise<ProbeResult> => {
+export const findBrowserEncoder = async (sourceSettings: WorkerSettings, budget?: number): Promise<ProbeResult> => {
+  const settings = evenSize(sourceSettings);
   const deadline = performance.now() + (budget ?? MAX_SEARCH);
   const isLate = () => performance.now() >= deadline;
   const result: ProbeResult = { milliseconds: Infinity, isLate: false };

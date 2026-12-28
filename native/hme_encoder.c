@@ -16,7 +16,7 @@
 
 struct hme_encoder
 {
-  uint32_t width, height;
+  uint32_t width, height; // Of the input.
   uint32_t gop, matrix, denoise;
   uint32_t speed, qp, kbps, nalu_bytes;
   double fps;
@@ -45,6 +45,7 @@ void *hme_alloc(size_t size) { return aligned(size); }
 void hme_free(void *pointer) { free(pointer); }
 
 static uint32_t align_16(uint32_t value) { return (value + 15) & ~15u; }
+static uint32_t align_2(uint32_t value) { return (value + 1) & ~1u; }
 
 static uint32_t clamp(uint32_t value, uint32_t low, uint32_t high)
 {
@@ -54,7 +55,7 @@ static uint32_t clamp(uint32_t value, uint32_t low, uint32_t high)
 hme_encoder *hme_encoder_create(uint32_t width, uint32_t height, uint32_t gop,
                                 uint32_t denoise, uint32_t matrix, double fps, uint32_t kbps)
 {
-  if (!width || !height || ((width | height) & 1) || width > MAX_SIDE || height > MAX_SIDE ||
+  if (!width || !height || width > MAX_SIDE || height > MAX_SIDE ||
       (align_16(width) / 16) * (align_16(height) / 16) > MAX_MACROBLOCKS || gop > INT32_MAX || !(fps > 0))
   {
     return NULL;
@@ -74,8 +75,8 @@ hme_encoder *hme_encoder_create(uint32_t width, uint32_t height, uint32_t gop,
 
   H264E_create_param_t param;
   memset(&param, 0, sizeof(param));
-  param.width = (int)width;
-  param.height = (int)height;
+  param.width = (int)align_2(width);
+  param.height = (int)align_2(height);
   param.gop = (int)gop;
   param.const_input_flag = 1;
   param.temporal_denoise_flag = (int)encoder->denoise;
@@ -123,7 +124,9 @@ void hme_encoder_rate(hme_encoder *encoder, uint32_t speed, uint32_t qp, uint32_
 size_t hme_encoder_input_size(const hme_encoder *encoder, uint32_t format)
 {
   const size_t pixels = (size_t)encoder->width * encoder->height;
-  return format <= HME_FORMAT_BGRA ? pixels * 4 : pixels * 3 / 2;
+  const size_t chroma = (size_t)(align_2(encoder->width) / 2) * (align_2(encoder->height) / 2);
+  const uint32_t bytes = hme_pixel_bytes(format);
+  return bytes ? pixels * bytes : pixels + 2 * chroma;
 }
 
 uint8_t *hme_encoder_input(hme_encoder *encoder, uint32_t format)
@@ -193,24 +196,36 @@ static size_t plane_size(const hme_encoder *encoder, uint32_t rows)
   return (size_t)align_16(encoder->width) * rows * 3 / 2;
 }
 
-// Converts rows of the input, of which first is even, to the start of the planes.
+// Converts rows of the input, of which first is even, to the start of the planes. The last column and
+// the last row of an odd size are repeated, as the planes of the encoder are always even.
 static void convert(const hme_encoder *encoder, uint32_t format, uint32_t first, uint32_t rows, const hme_planes *planes)
 {
-  const uint32_t width = encoder->width;
+  const uint32_t width = encoder->width, columns = align_2(width) / 2;
   const size_t pixels = (size_t)width * encoder->height, skipped = (size_t)width * first;
-  if (format <= HME_FORMAT_BGRA)
+  if (hme_pixel_bytes(format))
   {
-    hme_convert_rgb(encoder->input + skipped * 4, width, rows, format, encoder->matrix, planes);
+    hme_convert_rgb(encoder->input + skipped * hme_pixel_bytes(format), width, rows, format, encoder->matrix, planes);
     return;
   }
   copy_plane(planes->y, planes->y_stride, encoder->input + skipped, width, rows);
+  for (uint32_t row = 0; row < rows && width % 2; ++row)
+  {
+    uint8_t *end = planes->y + (size_t)row * planes->y_stride + width;
+    *end = end[-1];
+  }
+  if (rows % 2)
+  {
+    uint8_t *below = planes->y + (size_t)rows * planes->y_stride;
+    memcpy(below, below - planes->y_stride, align_2(width));
+  }
+  const size_t chroma = (size_t)columns * (align_2(encoder->height) / 2), before = (size_t)columns * (first / 2);
   if (format == HME_FORMAT_NV12)
   {
-    hme_split_nv12(encoder->input + pixels + skipped / 2, width, rows, planes);
+    hme_split_nv12(encoder->input + pixels + before * 2, width, rows, planes);
     return;
   }
-  copy_plane(planes->u, planes->uv_stride, encoder->input + pixels + skipped / 4, width / 2, rows / 2);
-  copy_plane(planes->v, planes->uv_stride, encoder->input + pixels * 5 / 4 + skipped / 4, width / 2, rows / 2);
+  copy_plane(planes->u, planes->uv_stride, encoder->input + pixels + before, columns, align_2(rows) / 2);
+  copy_plane(planes->v, planes->uv_stride, encoder->input + pixels + chroma + before, columns, align_2(rows) / 2);
 }
 
 // Converts a row of macroblocks right before it is encoded, always to the same place, which stays in the cache.
@@ -239,12 +254,12 @@ int32_t hme_encoder_encode(hme_encoder *encoder, uint32_t format)
   {
     return HME_ERROR_ARGUMENT;
   }
-  if (format == HME_FORMAT_I420 && encoder->width % 16 == 0)
+  if (format == HME_FORMAT_I420 && encoder->width % 16 == 0 && encoder->height % 2 == 0)
   {
     return encode_planes(encoder, planes_at(encoder, encoder->input, encoder->height), 0); // Already laid out as needed.
   }
   // The denoise filter needs the whole frame first.
-  const uint32_t rows = encoder->denoise ? encoder->height : 16;
+  const uint32_t rows = encoder->denoise ? align_2(encoder->height) : 16;
   if (!encoder->converted)
   {
     encoder->converted = aligned(plane_size(encoder, rows));
@@ -257,17 +272,18 @@ int32_t hme_encoder_encode(hme_encoder *encoder, uint32_t format)
   encoder->converted_format = format;
   if (encoder->denoise)
   {
-    convert(encoder, format, 0, rows, &planes);
+    convert(encoder, format, 0, encoder->height, &planes);
   }
   return encode_planes(encoder, planes, !encoder->denoise);
 }
 
 uint8_t *hme_encoder_store(hme_encoder *encoder, uint32_t format)
 {
-  uint8_t *stored = has_input(encoder, format) ? hme_alloc(plane_size(encoder, encoder->height)) : NULL;
+  const uint32_t rows = align_2(encoder->height);
+  uint8_t *stored = has_input(encoder, format) ? hme_alloc(plane_size(encoder, rows)) : NULL;
   if (stored)
   {
-    const hme_planes planes = planes_at(encoder, stored, encoder->height);
+    const hme_planes planes = planes_at(encoder, stored, rows);
     convert(encoder, format, 0, encoder->height, &planes);
   }
   return stored;
@@ -275,7 +291,7 @@ uint8_t *hme_encoder_store(hme_encoder *encoder, uint32_t format)
 
 int32_t hme_encoder_encode_stored(hme_encoder *encoder, const uint8_t *stored)
 {
-  return stored ? encode_planes(encoder, planes_at(encoder, (uint8_t *)stored, encoder->height), 0) : HME_ERROR_ARGUMENT;
+  return stored ? encode_planes(encoder, planes_at(encoder, (uint8_t *)stored, align_2(encoder->height)), 0) : HME_ERROR_ARGUMENT;
 }
 
 static int32_t encode_planes(hme_encoder *encoder, hme_planes planes, int by_row)

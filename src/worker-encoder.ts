@@ -3,6 +3,7 @@
 // Encodes groups of pictures in parallel. Each group starts with a key frame and refers to
 // nothing outside itself, so separate workers with separate memories can encode them. This needs
 // neither SharedArrayBuffer nor the cross-origin isolation headers that come with it.
+import { readSound } from "./audio.js";
 import { checkBackend, chooseBackend, distrust, type Ask } from "./backend.js";
 import { flatten, grabCanvas, readPixels } from "./canvas.js";
 import { createContainer, type Container } from "./container.js";
@@ -21,6 +22,8 @@ import { getWebGpu } from "./webgpu/registry.js";
 const MAX_QUEUED_BYTES = 512 * 1024 * 1024;
 /** Raw frames sent to a worker that is still busy with the previous one. */
 const MAX_UNREAD_BYTES = 128 * 1024 * 1024;
+/** Raw audio that may wait for its worker. */
+const MAX_UNHEARD_BYTES = 16 * 1024 * 1024;
 
 /** Frames that the backend "webgpu" works on at the same time. More of them take memory without being faster. */
 const MAX_ON_GPU = 3;
@@ -88,7 +91,8 @@ export const createH264MP4WorkerEncoder = async (options: WorkerEncoderOptions):
   let written = 0;
   /** Encoded frames waiting for an earlier one from another worker. */
   const packets = new Map<number, Extract<Response, { type: "packet" }>>();
-  const durations: (number | undefined)[] = [];
+  /** What is known about each frame before it is encoded. `sounds` is how many sounds a fragment must have before it ends here. */
+  const notes: { duration: number | undefined; sounds: number }[] = [];
   /** Buffers of raw frames, reused because allocating megabytes per frame is slow. */
   const pool: ArrayBuffer[] = [];
   const waiting: { until: () => boolean; resolve: () => void; reject: (error: Error) => void }[] = [];
@@ -97,6 +101,12 @@ export const createH264MP4WorkerEncoder = async (options: WorkerEncoderOptions):
   let choice: BrowserChoice | undefined;
   const answers: Response[] = [];
   let shaders: WebGpuEncoder | undefined;
+  /** Encodes audio. It starts with the first sound. */
+  let soundThread: Thread<Request> | undefined;
+  let soundsSent = 0;
+  let soundsDone = 0;
+  /** Bytes of raw audio that are not encoded yet. */
+  let unheard = 0;
 
   /** A reused buffer where possible. */
   const takeBuffer = (size: number): ArrayBuffer => {
@@ -109,6 +119,7 @@ export const createH264MP4WorkerEncoder = async (options: WorkerEncoderOptions):
     canvases?.destroy();
     shaders?.destroy();
     threads.forEach(thread => thread.terminate());
+    soundThread?.terminate();
     pool.length = 0;
     packets.clear();
   };
@@ -148,6 +159,16 @@ export const createH264MP4WorkerEncoder = async (options: WorkerEncoderOptions):
     return passed;
   };
 
+  /** Adds the frames that are complete to the video, in their order. */
+  const write = () => {
+    // A key frame ends a fragment, so it waits for the sound that was added before it.
+    for (let packet; (packet = packets.get(written)) && !(packet.isKey && notes[written].sounds > soundsDone); ++written) {
+      packets.delete(written);
+      if (packet.sets) container!.setVideo(packet.sets.sps, packet.sets.pps);
+      container!.addVideo(packet.data, packet.isKey, notes[written].duration);
+    }
+  };
+
   let ready = 0;
   const receive = (message: Response) => {
     if (failure) return;
@@ -160,22 +181,17 @@ export const createH264MP4WorkerEncoder = async (options: WorkerEncoderOptions):
         if (message.buffer) pool.push(message.buffer);
         if (message.copyTime) gpu.measured(message.copyTime, !finished && waiting.length > 0);
         break;
-      case "packet": {
+      case "packet":
         packets.set(message.index, message);
-        for (let packet; (packet = packets.get(written)); ++written) {
-          packets.delete(written);
-          try {
-            if (packet.sets) container!.setVideo(packet.sets.sps, packet.sets.pps);
-            container!.addVideo(packet.data, packet.isKey, durations[written]);
-          } catch (error) {
-            return fail(error as Error); // Thrown by the caller's onData, for example.
-          }
-        }
         break;
-      }
       case "measured":
       case "probed":
         answers.push(message);
+        break;
+      case "sounds":
+        ++soundsDone;
+        unheard -= message.size;
+        message.packets.forEach(({ data, duration }) => container!.addSound(data, duration));
         break;
       case "recovered":
         backend = "wasm";
@@ -183,6 +199,11 @@ export const createH264MP4WorkerEncoder = async (options: WorkerEncoderOptions):
         break;
       case "error":
         return fail(message.error);
+    }
+    try {
+      write();
+    } catch (error) {
+      return fail(error as Error); // Thrown by the caller's onData, for example.
     }
     wake();
   };
@@ -315,10 +336,11 @@ export const createH264MP4WorkerEncoder = async (options: WorkerEncoderOptions):
         kbps: settings.kbps,
         frameRate: settings.frameRate,
       };
+      const note = { duration: frameOptions?.duration, sounds: settings.onData ? soundsSent : 0 };
       if (shaders) {
         shaders.add(toPicture(source), rate);
         ++added;
-        durations.push(frameOptions?.duration);
+        notes.push(note);
         return wait(() => added - written <= maxQueued);
       }
       const captured = capture(source);
@@ -339,7 +361,7 @@ export const createH264MP4WorkerEncoder = async (options: WorkerEncoderOptions):
             throw error;
           }
           ++sent;
-          durations.push(frameOptions?.duration);
+          notes.push(note);
           wake();
         });
         // Until then, the canvas must not lose its context. The caller can only know from this.
@@ -365,16 +387,35 @@ export const createH264MP4WorkerEncoder = async (options: WorkerEncoderOptions):
       container!.addAudioChunk(chunk, duration);
     },
 
+    async addAudio(source) {
+      ensureOpen();
+      const sound = readSound(source);
+      const track = container!.useSoundTrack(sound);
+      if (!soundThread) {
+        soundThread = spawn<Request, Response>(options.worker, receive, fail);
+        soundThread.postMessage({ type: "openSounds", module, track }, []);
+      }
+      const planes = sound.planes.map(plane => plane.slice());
+      ++soundsSent;
+      unheard += planes.reduce((size, plane) => size + plane.length, 0); // Before they are gone
+      soundThread.postMessage({ type: "sound", sound: { ...sound, planes } }, planes.map(({ buffer }) => buffer));
+      await wait(() => unheard <= MAX_UNHEARD_BYTES);
+    },
+
     async finalize() {
       ensureOpen();
       checkRate(settings);
       const video = container!; // Still there if delete() is called while this waits.
       finished = true;
+      if (soundThread) {
+        soundThread.postMessage({ type: "finishSounds" }, []);
+        ++soundsSent;
+      }
       if (backend === "webcodecs") {
         await last; // Some frames may still be on their way to the worker.
         threads[0].postMessage({ type: "finish" }, []);
       }
-      await wait(() => written === added);
+      await wait(() => written === added && soundsDone === soundsSent);
       stop();
       checkRate(settings);
       container = undefined;

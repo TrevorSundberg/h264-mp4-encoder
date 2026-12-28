@@ -2,7 +2,7 @@
 // so these tests decode them with ffmpeg and look at the pictures.
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { decode, hasFfmpeg, pixelAt, probe, save } from "../support/ffmpeg.mjs";
+import { decode, hasFfmpeg, pixelAt, probe, psnr, save } from "../support/ffmpeg.mjs";
 import { COLORS, stripeAt, stripes, yuvToRgb } from "../support/frames.mjs";
 import { audioTrack, nalUnits, videoTrack } from "../support/mp4.mjs";
 
@@ -17,7 +17,7 @@ const definePage = () => {
   };
   window.numbered = (i, width = 320, height = 180) => {
     const pixels = width * height;
-    const data = new Uint8Array((pixels * 3) / 2).fill(128, pixels);
+    const data = new Uint8Array(pixels + 2 * Math.ceil(width / 2) * Math.ceil(height / 2)).fill(128, pixels);
     for (let y = 0; y < height; ++y) {
       for (let x = 0; x < width; ++x) data[y * width + x] = y < 32 ? ((i >> Math.min(7, Math.floor(x / (width / 8)))) & 1 ? 235 : 16) : 60 + (((x >> 3) + (y >> 3) + i) % 8) * 12;
     }
@@ -158,6 +158,29 @@ export function webCodecsTests(name, pageTest, isSoftware) {
           assert.deepEqual(wrong, []);
         }, only);
       }
+    }
+
+    for (const only of ["prefer-hardware", "prefer-software"]) {
+      encoderTest(`${only.slice(7)}: the last column and row of an odd size are repeated`, async (page, t) => {
+        for (const [width, height] of [[641, 361], [640, 361], [641, 360]]) {
+          const { file, luma, error } = await page.evaluate(async ({ worker, ...settings }) => ({
+            ...await encodeNumbered({ ...settings, worker, frames: 6, quantizationParameter: 20 }), luma: toBase64(numbered(5, settings.width, settings.height)),
+          }), { width, height, worker: `/page/broken-worker.js?only=${only}` });
+          assert.equal(error, undefined);
+          const [columns, rows] = [width + (width % 2), height + (height % 2)];
+          const path = save(bytes(file));
+          const [stream] = probe(path).streams;
+          assert.deepEqual([stream.width, stream.height], [columns, rows]);
+          const source = bytes(luma);
+          const expected = Uint8Array.from({ length: columns * rows }, (_, i) => source[Math.min(Math.floor(i / columns), height - 1) * width + Math.min(i % columns, width - 1)]);
+          const last = decode(path, columns, rows).at(-1).subarray(0, columns * rows);
+          // The edges alone, too, which are too small a part to change the first number.
+          const edgesOf = image => image.filter((_, i) => i % columns >= columns - 2 || i >= columns * (rows - 2));
+          const [all, edges] = [psnr(last, expected), psnr(edgesOf(last), edgesOf(expected))];
+          t.diagnostic(`${width}x${height}: ${all.toFixed(1)} dB, at the edges ${edges.toFixed(1)} dB`);
+          assert.ok(all > 30 && edges > 28, `${width}x${height}: ${all} dB, at the edges ${edges} dB`);
+        }
+      }, only);
     }
 
     encoderTest("frames keep their order, and sources are captured before addFrame returns", async page => {

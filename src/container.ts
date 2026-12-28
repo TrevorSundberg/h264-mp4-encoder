@@ -2,6 +2,7 @@
 //
 // Collects encoded samples and turns them into an MP4. The media bytes stay in JavaScript;
 // WebAssembly only builds the headers.
+import { completeTrack, headerOf, type Sound, type SoundTrack } from "./audio.js";
 import { joinBytes } from "./avc.js";
 import { outOfMemory, toBytes, type Native } from "./native.js";
 import { checkDuration, matrixOf } from "./settings.js";
@@ -24,6 +25,10 @@ export interface Container extends AudioInput {
   /** Must come before the first video sample, and before a key frame that needs other sets. */
   setVideo(sps: Uint8Array, pps: Uint8Array): void;
   addVideo(data: Uint8Array, isKey: boolean, duration: number | undefined): void;
+  /** Makes the track one that this library encodes, and by default one like the first sound. */
+  useSoundTrack(first: Sound): SoundTrack;
+  /** A packet of that track. `duration` is in seconds. */
+  addSound(data: Uint8Array, duration: number): void;
   /** Completes the file. The container is then of no further use. */
   finish(): Uint8Array;
   destroy(): void;
@@ -33,7 +38,7 @@ const describeAudio = (track: AudioTrack): Uint8Array => {
   if (track.description) return toBytes(track.description).slice();
   const { sampleRate, numberOfChannels: channels } = track;
   if (track.codec === "opus") {
-    if (channels > 2) throw new Error("Opus with more than 2 channels needs a description");
+    if (channels > 2) throw new Error("Opus with more than 2 channels needs a description, or a bitrate for addAudio");
     // "OpusHead", version 1, channels, 312 samples of pre-skip, input rate, no gain, mapping family 0
     const head = new Uint8Array([79, 112, 117, 115, 72, 101, 97, 100, 1, channels, 56, 1, 0, 0, 0, 0, 0, 0, 0]);
     new DataView(head.buffer).setUint32(12, sampleRate, true);
@@ -41,7 +46,7 @@ const describeAudio = (track: AudioTrack): Uint8Array => {
   }
   const rate = AAC_RATES.indexOf(sampleRate);
   const layout = channels === 8 ? 7 : channels; // 7 stands for 7.1, and nothing for 7 channels.
-  if (rate < 0 || channels === 7 || !(layout > 0 && layout < 8)) throw new Error(`AAC at ${sampleRate} Hz with ${channels} channels needs a description`);
+  if (rate < 0 || channels === 7 || !(layout > 0 && layout < 8)) throw new Error(`AAC at ${sampleRate} Hz with ${channels} channels needs a description, or a bitrate for addAudio`);
   // AudioSpecificConfig: object type 2 (low complexity), rate index, channel layout
   return new Uint8Array([(2 << 3) | (rate >> 1), ((rate & 1) << 7) | (layout << 3)]);
 };
@@ -67,11 +72,18 @@ export const createContainer = (native: Native, settings: VideoSettings): Contai
   let audioTrack: AudioTrack | undefined;
   /** Seconds in a packet, given what a chunk says about itself. */
   let audioDuration: (data: Uint8Array, own: number | null | undefined) => number;
+  /** Set if the header describes what our own encoder makes. */
+  let soundTrack: SoundTrack | undefined;
+  /** What was added so far. */
+  let kind: "sounds" | "chunks" | undefined;
   let hasVideo = false;
   /** The parameter sets in use, as they are stored in samples. */
   let sets = new Uint8Array(0);
   let setsInSamples = false;
   let started = false;
+  /** Seconds in the fragments so far. */
+  let videoTime = 0;
+  let audioTime = 0;
 
   const check = (result: number): number => {
     if (result < 0) throw result === -2 ? outOfMemory() : new Error("The video is too large, or its settings are not valid in an MP4");
@@ -109,18 +121,55 @@ export const createContainer = (native: Native, settings: VideoSettings): Contai
     return file;
   };
 
-  const flushFragment = (): void => {
+  /** The sound of a fragment ends with its pictures, except in the last one. */
+  const flushFragment = (isLast: boolean): void => {
     if (!hasVideo || !(video.length || audio.length)) return;
     if (!started) {
       started = true;
       settings.onData!(assemble(native.hme_muxer_init_segment, []));
     }
-    const samples = [...video, ...audio]; // The order hme_muxer_fragment prescribes.
+    for (const sample of video) videoTime += durationOf(sample);
+    let count = 0;
+    while (count < audio.length && (isLast || audioTime < videoTime)) audioTime += audio[count++].duration!;
+    const sounds = audio.splice(0, count);
+    const samples = [...video, ...sounds]; // The order hme_muxer_fragment prescribes.
     video.forEach(sample => record(VIDEO, sample));
-    audio.forEach(sample => record(AUDIO, sample));
+    sounds.forEach(sample => record(AUDIO, sample));
     video = [];
-    audio = [];
     settings.onData!(assemble(native.hme_muxer_fragment, samples.map(sample => sample.data)));
+  };
+
+  const setAudio = (track: AudioTrack, config: Uint8Array, delay: number): void =>
+    withBytes([config], at =>
+      native.hme_muxer_audio(muxer, track.codec === "aac" ? 0 : 1, track.sampleRate, track.numberOfChannels, delay, at, config.length),
+    );
+
+  const describeSounds = (track: AudioTrack): void => {
+    const complete = completeTrack(track);
+    const { config, delay, ...actual } = headerOf(native, complete);
+    setAudio({ ...track, ...actual }, config, delay);
+    soundTrack = complete;
+  };
+
+  const describeChunks = (track: AudioTrack): void => {
+    const config = describeAudio(track);
+    setAudio(track, config, 0);
+    // WebKit on Linux says that each packet lasts as long as all the sound it was given, so that
+    // is asked only where nothing else tells.
+    const standard = 1024 / track.sampleRate;
+    const isPlain = isPlainAac(config, track.sampleRate);
+    audioDuration = track.codec === "opus" ? opusDuration : (_, own) => (own && !isPlain ? own / 1e6 : standard);
+    soundTrack = undefined;
+  };
+
+  /** Until it is written, the header follows what really comes. */
+  const settle = (next: "sounds" | "chunks"): void => {
+    if (kind && kind !== next) throw new Error("A video can have audio from addAudio or from addAudioChunk, but not from both");
+    if (!!soundTrack !== (next === "sounds")) {
+      if (started) throw new Error("With onData, addAudioTrack needs a bitrate for addAudio, and none for addAudioChunk");
+      (next === "sounds" ? describeSounds : describeChunks)(audioTrack!);
+    }
+    kind = next;
   };
 
   return {
@@ -143,7 +192,7 @@ export const createContainer = (native: Native, settings: VideoSettings): Contai
     },
 
     addVideo(data, isKey, duration) {
-      if (isKey && settings.onData && video.length) flushFragment();
+      if (isKey && settings.onData && video.length) flushFragment(false);
       video.push({ data: isKey && setsInSamples ? joinBytes([sets, data]) : data, isKey, duration });
     },
 
@@ -151,21 +200,24 @@ export const createContainer = (native: Native, settings: VideoSettings): Contai
       if (audioTrack) throw new Error("There is already an audio track");
       if (started) throw new Error("Add the audio track before the second group of pictures when using onData");
       if (track.codec !== "aac" && track.codec !== "opus") throw new Error(`Unsupported audio codec: ${String(track.codec)}`);
-      const config = describeAudio(track);
-      withBytes([config], at =>
-        native.hme_muxer_audio(muxer, track.codec === "aac" ? 0 : 1, track.sampleRate, track.numberOfChannels, at, config.length),
-      );
+      (track.bitrate === undefined ? describeChunks : describeSounds)(track);
       audioTrack = { ...track };
-      // WebKit on Linux says that each packet lasts as long as all the sound it was given, so that
-      // is asked only where nothing else tells.
-      const standard = 1024 / track.sampleRate;
-      const isPlain = isPlainAac(config, track.sampleRate);
-      audioDuration = track.codec === "opus" ? opusDuration : (_, own) => (own && !isPlain ? own / 1e6 : standard);
+    },
+
+    useSoundTrack({ sampleRate, numberOfChannels }) {
+      if (!audioTrack) this.addAudioTrack(completeTrack({ codec: "aac", sampleRate, numberOfChannels }));
+      settle("sounds");
+      return soundTrack!;
+    },
+
+    addSound(data, duration) {
+      audio.push({ data, isKey: true, duration });
     },
 
     addAudioChunk(chunk, duration) {
       if (!audioTrack) throw new Error("Call addAudioTrack before addAudioChunk");
       checkDuration(duration);
+      settle("chunks");
       let data: Uint8Array;
       let own: number | null | undefined;
       if ("copyTo" in chunk) {
@@ -181,13 +233,11 @@ export const createContainer = (native: Native, settings: VideoSettings): Contai
     finish() {
       if (!hasVideo) throw new Error("No frames were added");
       if (settings.onData) {
-        flushFragment();
+        flushFragment(true);
         return new Uint8Array(0);
       }
       const media: Uint8Array[] = [];
       let nextAudio = 0;
-      let videoTime = 0;
-      let audioTime = 0;
       const addAudioUntil = (time: number): void => {
         while (nextAudio < audio.length && audioTime < time) {
           const sample = audio[nextAudio++];

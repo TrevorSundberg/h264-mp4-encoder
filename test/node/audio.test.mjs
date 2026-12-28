@@ -5,7 +5,7 @@ import { describe, test } from "node:test";
 import { fixture, readAdts, readOgg } from "../support/audio.mjs";
 import { decode, decodeAudio, hasFfmpeg, probe, save } from "../support/ffmpeg.mjs";
 import { patterns } from "../support/frames.mjs";
-import { audioTrack, videoTrack } from "../support/mp4.mjs";
+import { audioTrack, boxes, videoTrack } from "../support/mp4.mjs";
 import { HME } from "../support/package.mjs";
 
 const [width, height] = [64, 48];
@@ -26,6 +26,24 @@ const OPEN = {
   },
 };
 
+/** Opus in MP4 has to say that players must decode 80 ms before the sound is right again: 4 packets here. */
+function checkRoll(file) {
+  const groups = [];
+  let packets = 0;
+  const visit = list => list.forEach(({ type, body, children }) => {
+    const view = new DataView(file.buffer, file.byteOffset + body);
+    if (type === "sgpd") assert.deepEqual([view.getUint32(0) >>> 24, view.getUint32(8), view.getUint32(12), view.getInt16(16)], [1, 2, 1, -4]);
+    if (type === "sbgp") assert.deepEqual([view.getUint32(8), view.getUint32(16)], [1, 1]);
+    if (type === "sbgp") packets += view.getUint32(12);
+    if (/^s[gb][pg][dp]$/.test(type)) groups.push(type, String.fromCharCode(...file.subarray(body + 4, body + 8)));
+    visit(children);
+  });
+  visit(boxes(file));
+  assert.deepEqual(groups.slice(0, 2), ["sgpd", "roll"]);
+  assert.ok(groups.includes("sbgp"));
+  assert.equal(packets, OPUS.packets.length);
+}
+
 function check(file, audio) {
   const track = audioTrack(file);
   assert.equal(track.codec, audio.box);
@@ -35,6 +53,7 @@ function check(file, audio) {
   assert.equal(videoTrack(file).samples.length, 30);
   if (!hasFfmpeg) return;
   const path = save(file);
+  if (audio === OPUS) checkRoll(file);
   const { streams, packets } = probe(path);
   const stream = streams.find(({ codec_type }) => codec_type === "audio");
   assert.equal(stream.codec_name, audio.track.codec);
@@ -100,16 +119,17 @@ for (const [name, open] of Object.entries(OPEN)) {
       const { encoder, add } = await open();
       assert.throws(() => encoder.addAudioChunk(new Uint8Array(4)), { message: "Call addAudioTrack before addAudioChunk" });
       assert.throws(() => encoder.addAudioTrack({ codec: "mp3", sampleRate: 48000, numberOfChannels: 2 }), { message: "Unsupported audio codec: mp3" });
-      assert.throws(() => encoder.addAudioTrack({ codec: "aac", sampleRate: 12345, numberOfChannels: 2 }), { message: "AAC at 12345 Hz with 2 channels needs a description" });
+      assert.throws(() => encoder.addAudioTrack({ codec: "aac", sampleRate: 12345, numberOfChannels: 2 }), { message: "AAC at 12345 Hz with 2 channels needs a description, or a bitrate for addAudio" });
       for (const numberOfChannels of [0, 7, 9]) {
-        assert.throws(() => encoder.addAudioTrack({ codec: "aac", sampleRate: 48000, numberOfChannels }), { message: `AAC at 48000 Hz with ${numberOfChannels} channels needs a description` });
+        assert.throws(() => encoder.addAudioTrack({ codec: "aac", sampleRate: 48000, numberOfChannels }), { message: `AAC at 48000 Hz with ${numberOfChannels} channels needs a description, or a bitrate for addAudio` });
       }
-      assert.throws(() => encoder.addAudioTrack({ codec: "opus", sampleRate: 48000, numberOfChannels: 6 }), { message: "Opus with more than 2 channels needs a description" });
+      assert.throws(() => encoder.addAudioTrack({ codec: "opus", sampleRate: 48000, numberOfChannels: 6 }), { message: "Opus with more than 2 channels needs a description, or a bitrate for addAudio" });
       encoder.addAudioTrack(AAC.track); // The failed attempts do not count.
       assert.throws(() => encoder.addAudioTrack(AAC.track), { message: "There is already an audio track" });
       assert.throws(() => encoder.addAudioChunk(AAC.packets[0], -1), { message: "duration must be greater than 0, not -1" });
       await add(frames[0]);
-      assert.equal(audioTrack(await encoder.finalize()).samples.length, 0);
+      // Firefox cannot seek in a file with a track that is empty, so there is none.
+      assert.equal(audioTrack(await encoder.finalize()), undefined);
       encoder.delete();
     });
   });
@@ -118,11 +138,13 @@ for (const [name, open] of Object.entries(OPEN)) {
 test("the channel layout that is derived for AAC", async t => {
   if (!hasFfmpeg) return t.skip("ffmpeg and ffprobe are not on the PATH");
   for (const [numberOfChannels, layout] of [[1, "mono"], [2, "stereo"], [6, "5.1"], [8, "7.1"]]) {
-    const { encoder, add } = await OPEN.sync();
+    const pieces = []; // Only a fragmented file has a track without samples.
+    const { encoder, add } = await OPEN.sync({ onData: piece => pieces.push(piece) });
     encoder.addAudioTrack({ codec: "aac", sampleRate: 44100, numberOfChannels });
     add(frames[0]);
-    const path = save(encoder.finalize());
+    encoder.finalize();
     encoder.delete();
+    const path = save(Buffer.concat(pieces));
     const stream = probe(path).streams.find(({ codec_type }) => codec_type === "audio");
     assert.deepEqual([stream.channels, stream.channel_layout], [numberOfChannels, layout]);
   }

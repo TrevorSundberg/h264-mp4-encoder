@@ -1,6 +1,6 @@
 // The backend "webgpu", for the suite that every browser runs. shaders.test.mjs compares its pixels.
 import assert from "node:assert/strict";
-import { decode, hasFfmpeg, probe, psnr, save } from "../support/ffmpeg.mjs";
+import { decode, hasFfmpeg, pixelAt, probe, psnr, save } from "../support/ffmpeg.mjs";
 import { audioTrack, nalUnits, videoTrack } from "../support/mp4.mjs";
 
 const bytes = base64 => new Uint8Array(Buffer.from(base64, "base64"));
@@ -64,6 +64,8 @@ export function webGpuTests(pageTest) {
         for (let at = 0; at < data.length; at += 4) [data[at], data[at + 2]] = [data[at + 2], data[at]];
         return { data, format: "bgra" };
       },
+      rgb: i => ({ data: expected(i).filter((_, at) => at % 4 < 3), format: "rgb" }),
+      bgr: i => ({ data: sources.bgra(i).data.filter((_, at) => at % 4 < 3), format: "bgr" }),
       i420: i => ({ data: i420(i), format: "i420" }),
       nv12: i => {
         const planes = i420(i);
@@ -84,7 +86,7 @@ export function webGpuTests(pageTest) {
     return { ...result, file: toBase64(wanted) };
   }, ({ file, ...result }) => {
     assert.deepEqual(result, Object.fromEntries(Object.keys(result).map(name => [name, true])));
-    assert.equal(Object.keys(result).length, 10);
+    assert.equal(Object.keys(result).length, 12);
     if (hasFfmpeg) assert.equal(decode(save(bytes(file)), 320, 180).length, 8);
   });
 
@@ -143,6 +145,87 @@ export function webGpuTests(pageTest) {
       assert.deepEqual([stream.width, stream.height, stream.nb_frames], [width, height, "7"]);
       const quality = psnr(decode(path, width, height)[6], Buffer.from(source, "base64"));
       assert.ok(quality > 34, `${width}x${height}: ${quality.toFixed(1)} dB`);
+    }
+  });
+
+  gpuTest("an odd frame gives the file of the even one that repeats its last column and row", async () => {
+    const { toYuv } = await import("/page/gpu.js");
+    const result = [];
+    // Also widths and heights of which only the luma or only the chroma has whole macroblocks.
+    for (const [width, height] of [[1, 1], [15, 16], [17, 33], [32, 33], [99, 51]]) {
+      const even = { width: width + (width % 2), height: height + (height % 2) };
+      /** The last column and row stand out, so that nothing else can pass for them. */
+      const draw = (i, w, h) => Uint8ClampedArray.from({ length: w * h * 4 }, (_, at) => {
+        const [x, y, channel] = [Math.min((at >> 2) % w, width - 1), Math.min(Math.floor(at / 4 / w), height - 1), at & 3];
+        const edge = (x === width - 1 && channel === 0 ? 70 : 0) - (y === height - 1 && channel === 2 ? 70 : 0);
+        return channel === 3 ? 255 : 128 + 55 * Math.sin((x + i * 3) / 9 + channel) * Math.cos((y - i * 2) / 7) + edge;
+      });
+      const frames = [0, 1, 2, 3].map(i => {
+        const padded = draw(i, even.width, even.height);
+        const planes = toYuv(padded, even.width, even.height);
+        const luma = planes.subarray(0, even.width * even.height).filter((_, at) => at % even.width < width).subarray(0, width * height);
+        return { rgba: draw(i, width, height), padded, planes, luma, chroma: planes.subarray(even.width * even.height) };
+      });
+      const canvas = createCanvas("dom", width, height);
+      const context = canvas.getContext("2d");
+      const gl = createCanvas("offscreen", width, height).getContext("webgl2", { antialias: false });
+      const texture = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, gl.createFramebuffer());
+      const imageOf = i => new ImageData(frames[i].rgba, width, height);
+      const planar = i => new Uint8Array([...frames[i].luma, ...frames[i].chroma]);
+      const sources = {
+        rgba: i => ({ data: frames[i].rgba, format: "rgba" }),
+        bgra: i => ({ data: frames[i].rgba.map((_, at, all) => all[at % 4 < 3 ? at + 2 - (at % 4) * 2 : at]), format: "bgra" }),
+        rgb: i => ({ data: frames[i].rgba.filter((_, at) => at % 4 < 3), format: "rgb" }),
+        bgr: i => ({ data: sources.bgra(i).data.filter((_, at) => at % 4 < 3), format: "bgr" }),
+        i420: i => ({ data: planar(i), format: "i420" }),
+        nv12: i => {
+          const { luma, chroma } = frames[i];
+          return { data: new Uint8Array([...luma, ...chroma.map((_, at) => chroma[(at >> 1) + (at % 2 ? chroma.length / 2 : 0)])]), format: "nv12" };
+        },
+        ImageData: imageOf,
+        ImageBitmap: i => createImageBitmap(imageOf(i)),
+        "2D canvas": i => (context.putImageData(imageOf(i), 0, 0), canvas),
+        "offscreen WebGL canvas": i => {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(frames[i].rgba));
+          gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+          gl.blitFramebuffer(0, 0, width, height, 0, height, width, 0, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+          return gl.canvas;
+        },
+        VideoFrame: i => new VideoFrame(sources["2D canvas"](i), { timestamp: 0 }),
+      };
+      const settings = { frames: frames.length, groupOfPictures: 3, quantizationParameter: 10 };
+      const padded = i => ({ data: frames[i].padded, format: "rgba" });
+      const wanted = await encode(padded, { ...even, ...settings });
+      const isSame = { "even planes": same(await encode(i => ({ data: frames[i].planes, format: "i420" }), { ...even, ...settings }), wanted) };
+      for (const [name, make] of Object.entries(sources)) isSame[name] = same(await encode(make, { width, height, ...settings }), wanted);
+      // The first guess of the rate control depends on the size.
+      isSame["with a bitrate"] = same(await encode(sources.rgba, { width, height, ...settings, kbps: 100 }), await encode(padded, { ...even, ...settings, kbps: 100 }));
+      const files = { raw: toBase64(await encode(sources.nv12, { width, height, ...settings })) };
+      // The browser makes RGB of this one, so that its colors are not quite the same.
+      if (width > 90) files.VideoFrame = toBase64(await encode(i => new VideoFrame(planar(i), { format: "I420", codedWidth: width, codedHeight: height, timestamp: 0 }), { width, height, ...settings }));
+      result.push({ width, height, isSame, files, source: toBase64(frames[3].planes) });
+    }
+    return result;
+  }, result => {
+    for (const { width, height, isSame, files, source } of result) {
+      assert.deepEqual(Object.entries(isSame).filter(([, value]) => !value), [], `${width}x${height}`);
+      assert.equal(Object.keys(isSame).length, 13);
+      if (!hasFfmpeg) continue;
+      const [w, h] = [width + (width % 2), height + (height % 2)];
+      const wanted = Buffer.from(source, "base64");
+      const edge = [...Array.from({ length: h }, (_, y) => [w - 1, y]), ...Array.from({ length: w }, (_, x) => [x, h - 1])];
+      for (const [name, file] of Object.entries(files)) {
+        const path = save(bytes(file));
+        const [stream] = probe(path).streams;
+        assert.deepEqual([stream.width, stream.height, stream.nb_frames], [w, h, "4"]);
+        const last = decode(path, w, h)[3];
+        for (const [x, y] of edge) {
+          const [actual, expected] = [last, wanted].map(frame => pixelAt(frame, w, h, x, y));
+          assert.ok(actual.every((value, i) => Math.abs(value - expected[i]) <= (name === "raw" ? 4 : 12)), `${name}, ${width}x${height}: ${actual} instead of ${expected} at ${x}, ${y}`);
+        }
+      }
     }
   });
 

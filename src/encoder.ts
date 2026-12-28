@@ -1,4 +1,5 @@
 // Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+import { createSoundEncoder, readSound, type SoundEncoder } from "./audio.js";
 import { grabCanvas } from "./canvas.js";
 import { createContainer, type Container } from "./container.js";
 import { fileSystem } from "./file-system.js";
@@ -26,7 +27,7 @@ export const createH264MP4Encoder = async (options: ModuleOptions = {}): Promise
   // All state lives in this closure and none on the returned object. The object therefore keeps
   // working behind a Proxy, which is how Vue and MobX wrap whatever is stored in their state.
   const properties: Properties = { ...DEFAULTS, outputFilename: "output.mp4", debug: false };
-  let video: { frames: FrameEncoder; container: Container; count: number } | undefined;
+  let video: { frames: FrameEncoder; container: Container; count: number; sounds?: SoundEncoder } | undefined;
 
   const current = () => {
     if (!native) throw new Error("The encoder was deleted");
@@ -74,10 +75,20 @@ export const createH264MP4Encoder = async (options: ModuleOptions = {}): Promise
     },
     addAudioTrack: track => current().container.addAudioTrack(track),
     addAudioChunk: (chunk, duration) => current().container.addAudioChunk(chunk, duration),
+    addAudio(source) {
+      const state = current();
+      const sound = readSound(source);
+      const track = state.container.useSoundTrack(sound);
+      state.sounds ??= createSoundEncoder(native!, track, state.container.addSound);
+      state.sounds.add(sound);
+    },
     finalize() {
-      const { frames, container } = current();
+      const { frames, container, count, sounds } = current();
       checkRate(properties);
-      const file = container.finish();
+      if (!count) throw new Error("No frames were added"); // More can follow.
+      sounds?.finish();
+      const file = container.finish(); // If onData throws, finalize may be called again.
+      sounds?.destroy();
       container.destroy();
       frames.destroy();
       video = undefined;

@@ -1,25 +1,30 @@
 // Runs in the page. A scene of flat rectangles can be drawn exactly by every kind of canvas and
 // also computed, so files made from any source can be compared byte for byte.
+/** Tests may change the size before they use anything else in here. */
 export const scene = { width: 320, height: 180, frames: 8 };
 
 /** [x, y, width, height, [r, g, b]] with the origin at the top left. */
 const rectangles = i => [
-  [0, 0, 320, 180, [20, 40, 60]],
+  [0, 0, scene.width, scene.height, [20, 40, 60]],
   [0, 0, 80, 60, [0xe4, 0x3e, 0x3e]],
   [80, 0, 80, 60, [0, 255, 0]],
   [160, 0, 80, 60, [0, 0, 255]],
   [240, 0, 80, 60, [255, 255, 0]],
   [10 + i * 20, 70 + i * 6, 64, 48, [255, 255 - i * 20, i * 30]],
+  // Unlike what is next to them, as these are repeated if the size is odd.
+  [scene.width - 1, 0, 1, scene.height, [i * 30, 220, 90]],
+  [0, scene.height - 1, scene.width, 1, [240, 90, 255 - i * 30]],
 ];
 
 /** The scene as raw RGBA. */
 export function expected(i) {
   const { width, height } = scene;
-  const data = new Uint8ClampedArray(width * height * 4);
+  const pixels = new Uint32Array(width * height);
   for (const [left, top, w, h, color] of rectangles(i)) {
-    for (let y = top; y < top + h; ++y) for (let x = left; x < left + w; ++x) data.set([...color, 255], (y * width + x) * 4);
+    const [pixel] = new Uint32Array(Uint8Array.of(...color, 255).buffer);
+    for (let y = top; y < top + h; ++y) pixels.fill(pixel, y * width + left, y * width + left + w);
   }
-  return data;
+  return new Uint8ClampedArray(pixels.buffer);
 }
 
 export const paint = {
@@ -68,8 +73,19 @@ export async function encodeWorker(addFrame, { frames = scene.frames, ...setting
 
 export const same = (a, b) => a.length === b.length && a.every((value, i) => value === b[i]);
 
-/** The file that raw pixels give, which every other source must match. */
-export const reference = settings => encodeSync((encoder, i) => encoder.addFrameRgba(expected(i)), settings);
+/** The file that raw pixels give, which every other source must match. An odd size is made even here, and not by the library. */
+export function reference(settings) {
+  const [width, height] = [scene.width + (scene.width % 2), scene.height + (scene.height % 2)];
+  return encodeSync((encoder, i) => {
+    const pixels = new Uint32Array(expected(i).buffer);
+    const repeated = new Uint32Array(width * height);
+    for (let y = 0; y < height; ++y) {
+      const row = pixels.subarray(Math.min(y, scene.height - 1) * scene.width).subarray(0, scene.width);
+      repeated.fill(row.at(-1), y * width, (y + 1) * width).set(row, y * width);
+    }
+    encoder.addFrameRgba(repeated.buffer);
+  }, { width, height, ...settings });
+}
 
 /** Binary data for page.evaluate, which only returns JSON. */
 export function toBase64(bytes) {

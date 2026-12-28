@@ -4,6 +4,7 @@ Encode H.264 MP4 files directly in the browser or in Node. Made for recording a 
 
 - **Pure WebAssembly.** Built with [wasi-sdk](https://github.com/WebAssembly/wasi-sdk) and clang, using SIMD. No Emscripten and no npm dependencies. The H.264 encoder is [minih264](https://github.com/lieff/minih264), compiled in.
 - **Parallel.** An optional worker encoder spreads the work over all cores and keeps your page responsive. It needs no `SharedArrayBuffer` and no special HTTP headers.
+- **With sound.** Raw audio of any kind becomes AAC or Opus, with encoders written for this library.
 - **Works everywhere.** npm, unpkg, a plain `<script>`, Vite, webpack, Rollup, esbuild and Node, with nothing to configure.
 - **MIT licensed.**
 
@@ -19,7 +20,7 @@ npm install h264-mp4-encoder
 import { createH264MP4WorkerEncoder } from "h264-mp4-encoder";
 
 const encoder = await createH264MP4WorkerEncoder({
-  width: canvas.width, // Must be a multiple of 2.
+  width: canvas.width,
   height: canvas.height,
   frameRate: 60,
 });
@@ -35,7 +36,7 @@ encoder.delete();
 video.src = URL.createObjectURL(new Blob([file], { type: "video/mp4" }));
 ```
 
-`addFrame` also takes an `OffscreenCanvas`, `ImageBitmap`, `VideoFrame`, `ImageData`, or raw pixels as `{ data, format: "rgba" | "bgra" | "i420" | "nv12" }`. Await it: that is what limits how many frames wait in memory.
+`addFrame` also takes an `OffscreenCanvas`, `ImageBitmap`, `VideoFrame`, `ImageData`, or raw pixels as `{ data, format: "rgba" | "bgra" | "rgb" | "bgr" | "i420" | "nv12" }`. Await it: that is what limits how many frames wait in memory.
 
 Draw and add a WebGL or WebGPU canvas in the same task, or its content may already be cleared.
 
@@ -113,6 +114,8 @@ The WebAssembly is embedded in the JavaScript, so there is no second file to hos
 | `backend` | `"wasm"` | Worker encoder only. Or [`"webcodecs"`, `"auto"`](#the-browsers-own-encoder) or [`"webgpu"`](#encoding-on-the-graphics-card). |
 | `gpu` | `true` | Worker encoder only. Converts canvases to YUV on the graphics card where that is faster: in Chromium with WebGL2 or WebGPU in a worker, in Firefox inside the context of a WebGL2 canvas, whose state is put back. The file stays the same, and `false` turns it off. |
 
+The width and height can be any size up to 8176. H.264 only has even sizes, so if one is odd, the last column or row of pixels is repeated, and the video is one pixel larger.
+
 Everything else is documented in [the type definitions](src/types.ts).
 
 ### The browser's own encoder
@@ -126,7 +129,7 @@ console.log(encoder.backend); // What it chose: "wasm" or "webcodecs".
 
 ### Encoding on the graphics card
 
-**Experimental.** `backend: "webgpu"` is an H.264 encoder in compute shaders. It was only tested in Chrome and Edge on Windows, with one NVIDIA and one AMD graphics card, and its output may still change in minor versions. It is a separate file of 92 KB (30 KB compressed), so that only those who use it load it:
+**Experimental.** `backend: "webgpu"` is an H.264 encoder in compute shaders. It was only tested in Chrome and Edge on Windows, with one NVIDIA and one AMD graphics card, and its output may still change in minor versions. It is a separate file of 78 KB (27 KB compressed), so that only those who use it load it:
 
 ```js
 import { createH264MP4WorkerEncoder } from "h264-mp4-encoder";
@@ -186,7 +189,29 @@ await encoder.addFrame(canvas, { duration: 0.5 }); // Seconds.
 
 ### Audio
 
-The library does not encode audio, but it stores AAC or Opus that is already encoded. Browsers can encode it for you (with `onData`, call `addAudioTrack` before the first frame instead):
+`addAudio` takes raw audio of any kind and encodes it as AAC or Opus:
+
+```js
+await encoder.addAudio(await audioContext.decodeAudioData(mp3));                         // An AudioBuffer
+await encoder.addAudio(audioData);                                                       // A WebCodecs AudioData
+await encoder.addAudio({ data: wavFile, format: "wav" });                                // A WAV file
+await encoder.addAudio({ data: [left, right], sampleRate: 44100 });                      // An array for each channel
+await encoder.addAudio({ data: bytes, format: "s16", sampleRate: 48000, numberOfChannels: 2 }); // Raw samples
+```
+
+The first sample plays with the first frame, and every call continues where the last one ended. Raw samples can be `u8`, `s8`, `s16`, `s24`, `s32`, `f32`, `f64`, `alaw` or `ulaw`, big-endian with `be` (`s16be`), and channel by channel with `-planar` (`f32-planar`), at 1 to 1000 kHz with 1 to 8 channels.
+
+The default is AAC, which plays everywhere, at 64 kbps for each channel. To choose, call `addAudioTrack` first. All audio is converted to its rate and channels, even if they change on the way:
+
+```js
+encoder.addAudioTrack({ codec: "opus", sampleRate: 48000, numberOfChannels: 2, bitrate: 96000 });
+```
+
+- The worker encoder does this in a thread of its own. The other one does it before `addAudio` returns.
+- AAC has 8 to 48 kHz here, and no layout for 4 and 7 channels, which become 5 and 8. Opus always has 48 kHz.
+- With `onData`, call `addAudio`, or `addAudioTrack` with a `bitrate`, before the second group of pictures.
+
+AAC or Opus that is already encoded, for example by the browser's `AudioEncoder`, goes in with `addAudioChunk`:
 
 ```js
 let hasTrack = false;
@@ -240,11 +265,13 @@ npm test
 
 `npm run test:bundlers` builds and runs small apps with Vite, webpack, Rollup, esbuild and TypeScript.
 
+`npm run test:sanitizers` runs the C code, both plain and SIMD, under clang's address, undefined behavior, memory and thread sanitizers. It needs clang 19 or newer (`CLANG=clang-19`) on Linux or macOS, or WSL on Windows.
+
 | | |
 |---|---|
 | `src/` | The TypeScript API, workers and canvas capture |
 | `src/webgpu/` | The H.264 encoder in WebGPU compute shaders |
-| `native/` | The C code: encoder glue, color conversion and MP4 muxer |
+| `native/` | The C code: AAC and Opus encoders, MP4 muxer, color conversion and the glue around minih264 |
 | `native/third_party/minih264/` | The H.264 encoder, with our changes |
 | `demo/` | The demo page. The build puts a ready-to-host copy in `build/demo` |
 | `bench/` | Browser benchmarks. Open `bench/browser.html` after a build, or run `node bench/browser.mjs` |
@@ -257,4 +284,4 @@ wasmtime --dir . build/cli.wasm --width 1920 --height 1080 --speed 5 input.yuv o
 
 ## License
 
-[MIT](LICENSE.md). The H.264 encoder is [minih264](https://github.com/lieff/minih264), which is in the public domain. [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) lists everything compiled in, all of it public domain or MIT, and has a note on H.264 patents.
+[MIT](LICENSE.md). The H.264 encoder is [minih264](https://github.com/lieff/minih264), which is in the public domain. [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) lists everything compiled in, all of it public domain, MIT or BSD, and has a note on H.264 and AAC patents.

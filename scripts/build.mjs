@@ -32,14 +32,62 @@ for (const directory of [dist, legacy]) {
 const common = { bundle: true, absWorkingDir: root, target: ["es2022", "chrome91", "firefox113", "safari16.4", "node20"], logLevel: "warning", legalComments: "none", define: { VERSION: JSON.stringify(version) } };
 const wasm = gzipSync(readFileSync(join(root, "build", "simd.wasm")), { level: 9 }).toString("base64");
 
-/** Shaders are text, which esbuild does not shorten. Neither they nor TypeScript need comments or indentation. */
+/**
+ * The text of a shader without comments and without the spaces that separate nothing. Those next to a value that
+ * is filled in stay, as do those between two operators: "a - -b" is not "a--b". So do the lines of GLSL's "#".
+ */
+const shortenShader = text => {
+  const lines = text.replaceAll("\r", "").replace(/(^|\s)\/\/.*$/gm, "").replace(/\s*\n\s*/g, "\n");
+  const spaces = lines.includes("#") ? /[ \t]+/g : /\s+/g;
+  return lines.replace(spaces, (space, at) => {
+    const [before, after] = [lines[at - 1], lines[at + space.length]];
+    if (!before || !after) return space;
+    const isNeeded = /[\w#.]/.test(before) ? /[\w#.]/.test(after) : /[-+*/%&|^!<>=]/.test(before) && /[-+*/%&|^!<>=]/.test(after);
+    return isNeeded ? space : "";
+  });
+};
+
+/** Shortens the templates with several lines in the source of a module, which are its shaders. */
+const shortenShaders = source => {
+  const token = /\/\/.*|\/\*[^]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^]/y;
+  const text = /(?:\\[^]|\$(?!\{)|[^`\\$])*/y;
+  let at = 0;
+  const read = pattern => {
+    pattern.lastIndex = at;
+    const [found] = pattern.exec(source);
+    at += found.length;
+    return found;
+  };
+  const readTemplate = () => {
+    const [texts, values] = [[read(text)], []];
+    while (source.startsWith("${", at)) {
+      at += 2;
+      values.push(readCode());
+      texts.push(read(text));
+    }
+    ++at;
+    const isShader = texts.some(part => part.includes("\n"));
+    return `\`${texts.map((part, i) => (isShader ? shortenShader(part) : part) + (i < values.length ? `\${${values[i]}}` : "")).join("")}\``;
+  };
+  /** Until the end of the file or of a value in a template. */
+  const readCode = () => {
+    let [code, depth] = ["", 0];
+    while (at < source.length) {
+      const found = read(token);
+      if (found === "}" && --depth < 0) break;
+      if (found === "{") ++depth;
+      code += found === "`" ? readTemplate() : found;
+    }
+    return code;
+  };
+  return readCode();
+};
+
+/** Shaders are text, which esbuild does not shorten. */
 const shaderPlugin = {
   name: "shaders",
   setup(build) {
-    build.onLoad({ filter: /[\\/](webgpu[\\/]shaders|webgl|converters)\.ts$/ }, ({ path }) => ({
-      contents: readFileSync(path, "utf8").replaceAll("\r", "").replace(/^\s+|(^|\s)\/\/.*$/gm, ""),
-      loader: "ts",
-    }));
+    build.onLoad({ filter: /[\\/](webgpu[\\/]shaders|webgl|converters)\.ts$/ }, ({ path }) => ({ contents: shortenShaders(readFileSync(path, "utf8")), loader: "ts" }));
   },
 };
 
