@@ -14,12 +14,13 @@
 </head>
 <body>
   <h1>h264-mp4-encoder</h1>
-  <p>Records the canvas below into an H.264 MP4, entirely in your browser.
-    <a href="https://github.com/TrevorSundberg/h264-mp4-encoder/blob/master/demo/index.html">See the source</a></p>
+  <p>Records the canvas below and a melody into an H.264 MP4, entirely in your browser.
+    <a href="https://github.com/TrevorSundberg/h264-mp4-encoder/tree/master/demo">See the source</a></p>
   <fieldset>
     <legend>Settings</legend>
     <label>Size <select id="size"><option>1280x720</option><option>1920x1080</option><option>800x600</option></select></label>
     <label>Speed <select id="speed"><option>0</option><option selected>5</option><option>10</option></select></label>
+    <label>Sound <select id="sound"><option value="">None</option><option value="aac" selected>AAC</option><option value="opus">Opus</option></select></label>
     <label><input type="checkbox" id="workers" checked> Use workers</label>
     <button id="record">Record 5 seconds</button>
   </fieldset>
@@ -30,71 +31,7 @@
 
   <!-- For your own page: <script src="https://unpkg.com/h264-mp4-encoder@2"></script> -->
   <script src="h264-mp4-encoder.min.js"></script>
-  <script>
-    const $ = id => document.getElementById(id);
-    const canvas = $("canvas");
-    const context = canvas.getContext("2d");
-    const FRAME_RATE = 60;
-    const FRAMES = FRAME_RATE * 5;
-
-    const draw = time => {
-      const { width, height } = canvas;
-      const sky = context.createLinearGradient(0, 0, 0, height);
-      sky.addColorStop(0, "#0b1d51");
-      sky.addColorStop(1, "#e43e3e");
-      context.fillStyle = sky;
-      context.fillRect(0, 0, width, height);
-      for (let i = 0; i < 40; ++i) {
-        const angle = time * (0.3 + i * 0.02) + i;
-        context.fillStyle = `hsl(${i * 9} 90% 60%)`;
-        context.beginPath();
-        context.arc(width * (0.5 + 0.4 * Math.sin(angle)), height * (0.5 + 0.4 * Math.cos(angle * 1.3)), height * 0.03, 0, 7);
-        context.fill();
-      }
-    };
-    draw(0);
-
-    $("record").onclick = async () => {
-      const [width, height] = $("size").value.split("x").map(Number);
-      Object.assign(canvas, { width, height });
-      const settings = { width, height, frameRate: FRAME_RATE, speed: Number($("speed").value) };
-      $("record").disabled = true;
-      let encoder;
-      try {
-        const start = performance.now();
-        let file;
-        if ($("workers").checked) {
-          encoder = await HME.createH264MP4WorkerEncoder(settings);
-          for (let i = 0; i < FRAMES; ++i) {
-            draw(i / FRAME_RATE);
-            await encoder.addFrame(canvas);
-            $("status").textContent = `Frame ${i + 1} of ${FRAMES}`;
-          }
-          file = await encoder.finalize();
-        } else {
-          encoder = await HME.createH264MP4Encoder();
-          Object.assign(encoder, settings);
-          encoder.initialize();
-          for (let i = 0; i < FRAMES; ++i) {
-            draw(i / FRAME_RATE);
-            encoder.addFrameCanvas(canvas);
-            $("status").textContent = `Frame ${i + 1} of ${FRAMES}`;
-            await new Promise(requestAnimationFrame); // Let the page update.
-          }
-          file = encoder.finalize();
-        }
-        const seconds = (performance.now() - start) / 1000;
-        $("status").textContent = `${FRAMES} frames in ${seconds.toFixed(1)} s (${Math.round(FRAMES / seconds)} per second), ${(file.length / 1e6).toFixed(1)} MB`;
-        const url = URL.createObjectURL(new Blob([file], { type: "video/mp4" }));
-        Object.assign($("video"), { src: url, hidden: false });
-        Object.assign($("download"), { href: url, hidden: false });
-      } catch (error) {
-        $("status").textContent = error.message;
-      } finally {
-        encoder?.delete();
-        $("record").disabled = false;
-      }
-    };
-  </script>
+  <!-- The program of this page is demo.tower; the build puts it in demo.js. -->
+  <script src="demo.js"></script>
 </body>
 </html>
