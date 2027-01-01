@@ -38,6 +38,8 @@ The width and height can be any size up to 8176. H.264 only has even sizes, so i
 
 Draw and add a WebGL or WebGPU canvas in the same task, or its content may already be cleared.
 
+When constructing a `VideoFrame` from a padded buffer, use each plane's `layout` offset and stride for a crop. WebKit 27.2 on Linux can discard the origin of a `visibleRect` crop during construction, before the encoder receives the frame.
+
 Transparent parts of a canvas, `ImageBitmap` or `VideoFrame` are normally blended with black. Raw pixels and `ImageData` ignore alpha. So do `VideoFrame` objects made from RGBA bytes in Firefox and `ImageBitmap` objects without premultiplied alpha in WebKit.
 
 ## Encode on the current thread

@@ -37,13 +37,16 @@ fn surround(data: JsValue, format: JsValue, layout: Plane*, planes: i32, options
     data.bytes_into(&source);
     var from = 0;
     var start = 0;
+    var offsets = js_array();
     for (var p = 0; p < planes; p++) {
         var bytes = layout[p].bytes;
         var step = layout[p].step;
         var length = ceil_divide(width, step) * bytes;
         var stride = (w / step) * bytes;
+        var first = start + (2 / step) * (stride + bytes);
+        offsets.push(js_object().with("offset", js_int(first)).with("stride", js_int(stride)));
         for (var row = 0; row < ceil_divide(height, step); row++) {
-            var to = start + (row + 2 / step) * stride + (2 / step) * bytes;
+            var to = first + row * stride;
             var available = convert(i32, source.length) - from;
             var count = length < available ? length : available;
             if count > 0 { copy(larger + convert(usize, to), source.data + convert(usize, from), convert(usize, count)); }
@@ -56,7 +59,20 @@ fn surround(data: JsValue, format: JsValue, layout: Plane*, planes: i32, options
     var described = js_object().with("format", format).with_number("codedWidth", convert(f64, w)).with_number("codedHeight", convert(f64, h))
         .with("visibleRect", visible).with_number("timestamp", 0.0);
     if !options.is_undefined() { described.assign(options); }
-    return js_new2("VideoFrame", js_typed_copy(JsArray.Uint8, larger, convert(usize, size)), described);
+    var pixels = js_typed_copy(JsArray.Uint8, larger, convert(usize, size));
+    var frame = js_new2("VideoFrame", pixels, described);
+    if frame.failed() { return frame; }
+    // A browser may crop the buffer immediately. Linux WebKit does that but reads from (0, 0),
+    // losing the requested origin before addFrame sees it. Express the same crop with plane
+    // offsets and padded row strides in that case. The expected pixels stay identical.
+    if frame.get_i32("codedWidth") == width && frame.get_i32("codedHeight") == height {
+        frame.call0("close");
+        var cropped = js_object().with("format", format).with("codedWidth", js_int(width)).with("codedHeight", js_int(height))
+            .with("layout", offsets).with("timestamp", js_int(0));
+        if !options.is_undefined() { cropped.assign(options); }
+        return js_new2("VideoFrame", pixels, cropped).must();
+    }
+    return frame;
 }
 
 fn rgbx_layout(): Plane { return {bytes: 4, step: 1}; }
