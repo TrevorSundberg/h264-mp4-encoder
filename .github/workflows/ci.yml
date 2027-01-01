@@ -10,7 +10,44 @@ permissions:
   contents: read
 
 jobs:
+  # The package is built once, on Linux, in the pinned container of scripts/build/Dockerfile, so that every test and
+  # the release use the very same files. The native builds must produce the same files.
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: npm
+      # Cache the container with the pinned Tower release and wasi-sdk.
+      - uses: actions/cache@v6
+        id: image
+        with:
+          path: .toolchain/image.tar
+          key: build-image-${{ hashFiles('scripts/build/Dockerfile', 'scripts/build/tower/**', 'scripts/build.mjs') }}
+      - if: steps.image.outputs.cache-hit == 'true'
+        run: docker load --input .toolchain/image.tar
+      - run: npm ci
+      - run: npm audit
+      - run: npm run build
+        env:
+          H264_BUILD_ENVIRONMENT: container
+      - if: steps.image.outputs.cache-hit != 'true'
+        run: mkdir -p .toolchain && docker save --output .toolchain/image.tar $(docker images --format '{{.Repository}}:{{.Tag}}' h264-mp4-encoder-build | head -n 1)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package
+          path: |
+            dist
+            embuild
+            build/bench
+            build/demo
+            build/*.wasm
+            build/test
+
   test:
+    needs: build
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -22,13 +59,10 @@ jobs:
         with:
           node-version: lts/*
           cache: npm
-      - uses: actions/cache@v6
-        with:
-          path: .toolchain
-          key: toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/toolchain.mjs') }}
       - run: npm ci
-      - run: npm audit
-      - run: npm run build
+      - uses: actions/download-artifact@v8
+        with:
+          name: package
       # The tests decode their output with ffmpeg where there is one.
       - if: matrix.os == 'ubuntu-latest'
         run: sudo apt-get update && sudo apt-get install --yes ffmpeg
@@ -39,17 +73,79 @@ jobs:
         run: npx playwright-core install --with-deps firefox webkit
       - if: matrix.os == 'ubuntu-latest'
         run: npm run test:browser
-      - uses: actions/upload-artifact@v7
-        if: matrix.os == 'ubuntu-latest'
+
+  # Each host uses its own release of Tower and wasi-sdk. Compare all
+  # generated outputs against Linux, including those used by the tests.
+  native-build:
+    needs: build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, arch: x64 }
+          - { os: macos-latest, arch: arm64 }
+          - { os: macos-26-intel, arch: x64 }
+          - { os: ubuntu-24.04-arm, arch: arm64 }
+    env:
+      H264_BUILD_ENVIRONMENT: native
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: npm
+      - uses: actions/cache@v6
+        with:
+          path: .toolchain
+          key: ${{ matrix.os }}-toolchain-${{ hashFiles('scripts/build/tower/MANIFEST', 'scripts/build.mjs', 'scripts/build/sdk.tower') }}
+      - run: npm ci
+      - run: npm run build -- --expect-arch ${{ matrix.arch }}
+      - uses: actions/download-artifact@v8
         with:
           name: package
-          path: |
-            dist
-            embuild
-            build/demo
+          path: linux
+      - run: ./build/tools/build --verify linux
 
+  # On the oldest supported Node versions, the generated build/test/run.mjs
+  # selects build/test/**/*.asyncify.wasm without JavaScript Promise Integration.
+  older-node:
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20.16.0, 22.3.0]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - uses: actions/download-artifact@v8
+        with:
+          name: package
+      - run: sudo apt-get update && sudo apt-get install --yes ffmpeg
+      - run: npm test
+
+  # The native tests with clang's address, memory and thread sanitizers (scripts/sanitize.tower), in the build
+  # container, whose image the build job has cached.
   sanitizers:
+    needs: build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+      - uses: actions/cache/restore@v6
+        id: image
+        with:
+          path: .toolchain/image.tar
+          key: build-image-${{ hashFiles('scripts/build/Dockerfile', 'scripts/build/tower/**', 'scripts/build.mjs') }}
+      - if: steps.image.outputs.cache-hit == 'true'
+        run: docker load --input .toolchain/image.tar
       - run: npm run test:sanitizers
+        env:
+          H264_BUILD_ENVIRONMENT: container

@@ -1,0 +1,385 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Helpers for code that works with JavaScript values through the bridge (library/js.tower) and must do what the same
+// code in JavaScript does: messages built the way template literals build them, class names that also fit objects of an
+// iframe, optional chaining, Number.isInteger, the Math functions with JavaScript's rounding and NaN rules, and
+// promises that settle in the same turns as those of async functions.
+import tower;
+import {text_length} from library.byte_span;
+import library.js;
+import library.bytes;
+import library.bytes_types;
+import nullish_errors;
+import library.decimal_text;
+import library.float_math;
+
+// ---------------------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------------------
+
+// A message under construction, as a template literal makes one: literal parts, numbers and String()
+// of values. If String() of a value throws, its exception stays pending, `failed` is set, and `error`
+// returns a failed value, so that the caller throws that exception, as the template literal would.
+struct Text {
+    buffer: ByteBuffer;
+    failed: bool;
+}
+
+fn Text_add(text: Text*, literal: u8*): void {
+    if !bytes_append(&text.buffer, literal, text_length(literal)) { text.failed = true; }
+}
+
+// String(value), as `${value}` writes it.
+fn Text_add_value(text: Text*, value: JsValue): void {
+    if text.failed { return; }
+    // Converted once: a caller's toString may answer differently the second time, and utf8 asks again when the buffer
+    // is too small.
+    var converted = value.to_string();
+    if converted.failed() || !converted.utf8(&text.buffer) { text.failed = true; }
+    converted.release();
+}
+
+// An integer, which JavaScript writes the same way.
+fn Text_add_integer(text: Text*, value: i64): void {
+    var digits: u8[24] = default;
+    var length = decimal_signed(&digits[0], value);
+    if !bytes_append(&text.buffer, &digits[0], length) { text.failed = true; }
+}
+
+// Any number, written by JavaScript.
+fn Text_add_number(text: Text*, value: f64): void {
+    if value == f64_trunc(value) && value >= -9007199254740991.0 && value <= 9007199254740991.0 && bits(u64, value) != 0x8000000000000000 {
+        text.add_integer(convert(i64, value));
+        return;
+    }
+    text.add_value(js_number(value));
+}
+
+fn Text_string(text: Text*): JsValue {
+    if text.failed { return js_failed(); }
+    return js_string(text.buffer.data, text.buffer.length);
+}
+
+// new Error(message), with the class of `kind`.
+fn Text_error(text: Text*, kind: JsErrorKind): JsValue {
+    if text.failed { return js_failed(); }
+    return js_error_text(kind, text.buffer.data, text.buffer.length, js_undefined());
+}
+
+fn Text_dispose(text: Text*): void {
+    bytes_dispose(&text.buffer);
+}
+
+// Throws `new Error(first + String(value) + last)` of the class of `kind` into JavaScript: returns the
+// failed value that an export or callback returns.
+fn throw_with_value(kind: JsErrorKind, first: u8*, value: JsValue, last: u8*): JsValue {
+    var text: Text = default;
+    defer text.dispose();
+    text.add(first);
+    text.add_value(value);
+    text.add(last);
+    return js_throw(text.error(kind));
+}
+
+// ---------------------------------------------------------------------------------------
+// Values
+// ---------------------------------------------------------------------------------------
+
+struct HelperState {
+    // Object.prototype.toString, looked up once.
+    to_string: JsValue;
+}
+
+fn new_helper_state(): HelperState* {
+    var state = alloc(HelperState, 1);
+    *state = default;
+    return state;
+}
+
+fn helper_state(): HelperState* { return comptime(new_helper_state()); }
+
+// Object.prototype.toString.call(value), which is "[object " + the class name + "]". Unlike instanceof, it also
+// recognizes objects of another realm, such as the canvases of an iframe. value.brand() gives the name alone.
+fn class_of(value: JsValue): JsValue {
+    var state = helper_state();
+    if state.to_string.failed() {
+        var found = js_global("Object").get("prototype").get("toString");
+        if found.failed() { return found; }
+        state.to_string = found.permanent();
+    }
+    return state.to_string.invoke_with(value, null, 0);
+}
+
+// `value?.[name]`: undefined, and no exception, if the value is null or undefined.
+fn get_optional(value: JsValue, name: u8*): JsValue {
+    if value.is_nullish() { return js_undefined(); }
+    return value.get(name);
+}
+
+// Number.isInteger(value): a finite number without a fraction, and nothing that only converts to one.
+fn is_integer(value: JsValue): bool {
+    if value.small() { return true; }
+    if value.type() != JsType.Number { return false; }
+    var number = value.number();
+    return number - number == 0.0 && number == f64_trunc(number);
+}
+
+// `error instanceof Error ? error : new Error(String(error))`.
+fn as_error(value: JsValue): JsValue {
+    if value.instanceof("Error") { return value; }
+    var text: Text = default;
+    defer text.dispose();
+    text.add_value(value);
+    return text.error(JsErrorKind.Error);
+}
+
+// An object with a `type`, which is how the threads talk to each other.
+fn js_message(type: u8*): JsValue {
+    var message = js_object();
+    message.set_literal("type", type);
+    return message;
+}
+
+// Object.defineProperty(object, name, {get, set, enumerable: true, configurable: true}), which is how an
+// object literal declares `get name() {}` and `set name(value) {}`. `set` may be undefined.
+fn define_accessor(object: JsValue, name: u8*, get: JsValue, set: JsValue): bool {
+    var descriptor = js_object();
+    descriptor.set("get", get);
+    if !set.is_undefined() { descriptor.set("set", set); }
+    descriptor.set_bool("enumerable", true);
+    descriptor.set_bool("configurable", true);
+    return js_global("Object").call3("defineProperty", object, js_literal(name), descriptor).ok();
+}
+
+// ---------------------------------------------------------------------------------------
+// Numbers, as JavaScript computes them
+// ---------------------------------------------------------------------------------------
+
+fn js_nan(): f64 { return 0.0 / 0.0; }
+fn js_infinity(): f64 { return 1.0 / 0.0; }
+
+// Math.max(a, b): NaN if either is NaN, and +0 rather than -0.
+fn js_max(a: f64, b: f64): f64 {
+    if a != a || b != b { return js_nan(); }
+    if a == b { return bits(u64, a) == 0 ? a : b; }
+    return a > b ? a : b;
+}
+
+// Math.min(a, b): NaN if either is NaN, and -0 rather than +0.
+fn js_min(a: f64, b: f64): f64 {
+    if a != a || b != b { return js_nan(); }
+    if a == b { return bits(u64, a) == 0 ? b : a; }
+    return a < b ? a : b;
+}
+
+fn js_floor(value: f64): f64 { return f64_floor(value); }
+fn js_ceil(value: f64): f64 { return f64_ceil(value); }
+fn js_trunc(value: f64): f64 { return f64_trunc(value); }
+
+// Math.round: the nearest integer, and of two equally near ones the larger; -0 for -0.5 <= x <= -0.
+fn js_round(value: f64): f64 {
+    var floor = f64_floor(value);
+    var result = value - floor >= 0.5 ? floor + 1.0 : floor;
+    if result == 0.0 && (value < 0.0 || bits(u64, value) == 0x8000000000000000) { return -0.0; }
+    return result;
+}
+
+// a ** b and Math.pow, computed by JavaScript itself so that the last bit agrees with the engine.
+fn js_pow(base: f64, exponent: f64): f64 {
+    var arguments: JsValue[2] = {js_number(base), js_number(exponent)};
+    return js_global("Math").call_number("pow", &arguments[0], 2);
+}
+
+// A JavaScript number that is an integer: the i32 if it is one, as a wasm i32 parameter would get it.
+fn to_i32(value: f64): i32 { return i32_trunc_sat_f64(value); }
+
+// ---------------------------------------------------------------------------------------
+// Promises
+// ---------------------------------------------------------------------------------------
+
+// Promise.reject(error), or with the pending exception if `error` is failed.
+fn js_rejected(error: JsValue): JsValue {
+    return js_global("Promise").call1("reject", error.failed() ? js_exception() : error);
+}
+
+// Promise.resolve(value)
+fn js_resolved(value: JsValue): JsValue {
+    return js_global("Promise").call1("resolve", value);
+}
+
+// The promise that an async function returns when its body ends with `return value`, or throws if
+// `value` is failed. A promise or other thenable is adopted in the same steps as there.
+fn async_return(value: JsValue): JsValue {
+    if value.failed() { return js_rejected(js_exception()); }
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var promise = js_promise(&resolve, &reject);
+    resolve.invoke1(value);
+    return promise;
+}
+
+// promise.catch(() => {}): marks a rejection as handled, for promises whose failure is dealt with
+// elsewhere, maybe not at once.
+fn ignore_rejection(promise: JsValue): void {
+    promise.then(null, ignore_callback, 0);
+}
+
+fn ignore_callback(context: usize, value: JsValue): JsValue { return js_undefined(); }
+
+// ---------------------------------------------------------------------------------------
+// Conversions that JavaScript makes implicitly
+// ---------------------------------------------------------------------------------------
+
+// ToInt32 of ECMAScript: what a wasm i32 parameter receives from a JavaScript number, and what `x | 0`
+// and `x << n` compute with. NaN and the infinities become 0; everything else is truncated and taken
+// modulo 2^32. Each step is exact in f64, also beyond 2^53.
+fn js_to_int32(value: f64): i32 {
+    // Within the range the truncation is the answer.
+    if value > -2147483649.0 && value < 2147483648.0 { return convert(i32, f64_trunc(value)); }
+    if !(value - value == 0.0) { return 0; }
+    var whole = f64_trunc(value);
+    var modulus = 4294967296.0;
+    var low = whole - modulus * f64_floor(whole / modulus);
+    if low >= 2147483648.0 { low -= modulus; }
+    return convert(i32, low);
+}
+
+// ToUint32: the same bits, read as unsigned, as a wasm u32 parameter receives them.
+fn js_to_uint32(value: f64): u32 { return bits(u32, js_to_int32(value)); }
+
+// ToUint8: what storing a number into a Uint8Array keeps.
+fn js_to_uint8(value: f64): u8 { return convert(u8, js_to_int32(value) & 255); }
+
+// ToNumber, as arithmetic, wasm parameters and typed arrays convert values: false if it threw, which leaves
+// the exception pending. Unlike Number(value), it throws for a BigInt; Math.abs applies the same ToNumber, so
+// the engine throws its own TypeError.
+fn js_to_number(value: JsValue, out: f64*): bool {
+    // A small integer is in the handle itself: nothing to convert, nothing that can throw.
+    if value.small() {
+        *out = value.number();
+        return true;
+    }
+    if value.type() == JsType.BigInt {
+        js_global("Math").call1("abs", value);
+        return false;
+    }
+    *out = value.number();
+    return !js_pending();
+}
+
+// The number that a relational comparison (`value > 0`) compares: a BigInt compares by its value there, and
+// only a Symbol throws.
+fn js_relational_number(value: JsValue, out: f64*): bool {
+    *out = value.number();
+    return value.small() || !js_pending();
+}
+
+// ToIntegerOrInfinity, as typed array methods and Array.from treat a length or an index.
+fn js_integer_or_infinity(value: f64): f64 {
+    if value != value { return 0.0; }
+    var whole = f64_trunc(value);
+    return whole == 0.0 ? 0.0 : whole;
+}
+
+// x % m for an integer-valued x and a small positive integer m, as JavaScript computes it on numbers:
+// the sign of x, -0 for a negative x that divides evenly, NaN for infinities and NaN.
+fn js_remainder_integer(x: f64, m: i64): f64 {
+    if !(x - x == 0.0) { return js_nan(); }
+    var result: f64 = 0.0;
+    if f64_abs(x) < 9223372036854775808.0 {
+        result = convert(f64, convert(i64, x) % m);
+    }
+    // Beyond 2^63 every double is a multiple of 2^11, and m divides it here.
+    if result == 0.0 && (x < 0.0 || bits(u64, x) == 9223372036854775808) { return -0.0; }
+    return result;
+}
+
+// ---------------------------------------------------------------------------------------
+// Template literals
+// ---------------------------------------------------------------------------------------
+
+// `${value}` of a template literal: ToString, which throws a TypeError for a Symbol where String(value)
+// names it. "".concat(value) applies the same ToString, so the engine throws its own exception.
+fn Text_add_template(text: Text*, value: JsValue): void {
+    if text.failed { return; }
+    if value.type() == JsType.Symbol {
+        var empty = js_literal("");
+        var arguments: JsValue[1] = {value};
+        empty.get("concat").invoke_with(empty, &arguments[0], 1);
+        text.failed = true;
+        return;
+    }
+    text.add_value(value);
+}
+
+// ---------------------------------------------------------------------------------------
+// Objects that the realm builds
+// ---------------------------------------------------------------------------------------
+
+// Populate fields without invoking inherited setters or hitting read-only properties.
+// Restore Object.prototype on objects exposed to callers, as for an object literal.
+fn js_dictionary(): JsValue { return js_global("Object").call1("create", js_null()); }
+
+fn with_object_prototype(value: JsValue): JsValue {
+    var object = js_global("Object");
+    return object.call2("setPrototypeOf", value, object.get("prototype"));
+}
+
+// Object.defineProperty(object, name, {value}): changes the value of an existing property and keeps its
+// other attributes, as for the name and the length of a function.
+fn define_value(object: JsValue, name: u8*, value: JsValue): bool {
+    var descriptor = js_object();
+    descriptor.set("value", value);
+    return js_global("Object").call3("defineProperty", object, js_literal(name), descriptor).ok();
+}
+
+// A JavaScript function that calls `callback(context, a, b, c)` here with its first three arguments
+// (undefined where missing), with the name and the length of the function that it stands for.
+fn make_function3(name: u8*, length: i32, callback: function(JsValue, usize, JsValue, JsValue, JsValue), context: usize): JsValue {
+    return named_function(js_function3(callback, context), name, length);
+}
+
+// A getter for own[key]. Binding the receiver too keeps an extracted getter independent of its arguments
+// and of this, even when onData later installs its own accessor on the settings. Like js_bound_method, the
+// getter holds the settings for its own lifetime and needs no permanent handle in this instance.
+fn bound_getter(name: u8*, own: JsValue, key: u8*): JsValue {
+    var read = js_global("Reflect").get("get");
+    return named_function(read.call4("bind", js_undefined(), own, js_literal(key), own), name, 0);
+}
+
+// The same for a function of more than two parameters: `callback` gets [own, ...arguments].
+fn make_bound(name: u8*, length: i32, callback: function(JsValue, usize, JsValue), context: usize, own: JsValue): JsValue {
+    return named_function(js_function_arguments(callback, context).call2("bind", js_undefined(), own), name, length);
+}
+
+// A JavaScript function that calls `callback(context, [...arguments])` here, with the name and the length
+// of the function that it stands for (for objects without per-object state, such as `FS`).
+fn make_function(name: u8*, length: i32, callback: function(JsValue, usize, JsValue), context: usize): JsValue {
+    return named_function(js_function_arguments(callback, context), name, length);
+}
+
+fn named_function(result: JsValue, name: u8*, length: i32): JsValue {
+    if result.failed() { return result; }
+    define_value(result, "name", js_literal(name));
+    define_value(result, "length", js_int(length));
+    return result;
+}
+
+// Whether a value leads to no other, so that no caller's code runs when it is converted, and a handle on it keeps
+// nothing else.
+fn is_primitive(value: JsValue): bool {
+    var type = value.type();
+    return type != JsType.Object && type != JsType.Function;
+}
+
+// `"key" in variable`, where `variable` holds `value`: true or false, or a failed value. The operator throws a
+// TypeError for anything but an object, in the words of the engine that runs (JavaScriptCore quotes the variable);
+// the bridge's has() would look into a wrapper object instead.
+fn js_in_named(value: JsValue, key: u8*, variable: u8*): JsValue {
+    var type = value.type();
+    if type == JsType.Failed { return value; }
+    if type != JsType.Object && type != JsType.Function { return js_throw(in_operand_error(key, variable, value, null)); }
+    var found = value.has(key);
+    if js_pending() { return js_failed(); }
+    return js_bool(found);
+}

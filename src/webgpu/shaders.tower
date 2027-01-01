@@ -1,0 +1,25 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Emit two entry points per WGSL module with one reflection table for all passes.
+//   tower src/webgpu/shaders.tower --project-root . --emit wgsl-module --entries-per-module 2 -o src/generated/webgpu_shaders.tower
+// passes.tower reads the generated entries, bindings and pipeline constants.
+import shader_convert;
+import shader_intra;
+import shader_shrink;
+import shader_still;
+import shader_coarse;
+import shader_spread;
+import shader_search;
+import shader_refine;
+import shader_settle;
+import shader_pick;
+import shader_luma;
+import shader_chroma;
+import shader_decide;
+import shader_finish;
+import shader_deblock;
+import shader_pad;
+import shader_measure;
+import shader_write;
+import shader_runs;
+import shader_starts;

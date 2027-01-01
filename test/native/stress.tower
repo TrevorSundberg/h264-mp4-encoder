@@ -1,0 +1,613 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Drives the encoder and muxer through the public API with hostile sizes, pixels and options.
+// Every clip is encoded with two different fills of the heap (see guard.tower), so overflows and reads of
+// uninitialized memory both show up.
+//
+// Link it with the guard's --wrap options (see guard.tower). It prints "stress passed", or the first failure of
+// each check and "N stress failures".
+//
+// This module imports the encoder's glue and reaches into it (encoder.persist, align_16, MAX_SIDE); check_limits
+// also calls the bit writer and H264E_sizeof directly.
+import tower;
+import {bytes_equal} from library.byte_span;
+import guard;
+import ..src.module.hme;
+import ..src.module.memory;
+import ..src.mp4.muxer;
+import ..src.color.color;
+import library.big_endian;
+import library.float_math;
+import {swap32} from library.c_integers;
+import ..src.module.encoder;
+import ..src.h264.types;
+import ..src.h264.encoder;
+import ..src.h264.bitstream;
+
+extern fn guest_exit(status: i32): void;
+
+fn mix(value: u32): u32 {
+    var x = value;
+    x = (x ^ x >> 16) * 0x45D9F3B;
+    x = (x ^ x >> 16) * 0x45D9F3B;
+    return x ^ x >> 16;
+}
+
+enum Content: u32 {
+    Noise,
+    CheckerPixel,
+    CheckerMacroblock,
+    Flash,
+    Gradient,
+    Mixed, // Per macroblock: flat, still, noise or moving, so skipped and coded ones alternate.
+    Count
+}
+
+// The caller only sees bytes, so the same pattern serves every pixel format.
+fn paint(out: u8*, size: usize, width: u32, content: u32, frame: u32): void {
+    for (var i: usize = 0; i < size; i++) {
+        var x = low_32(i % width);
+        var y = low_32(i / width);
+        var noise = mix(low_32(i) * 31 + frame * 0x9E3779B1);
+        var still = mix(low_32(i) * 31);
+        var kind = mix(x / 16 * 7 + y / 16 * 1009 + frame / 2 * 13) & 3;
+        var value: u32 = 0;
+        if content == Content.Noise {
+            value = noise;
+        } else if content == Content.CheckerPixel {
+            value = ((x + y + frame) & 1) != 0 ? 255 : 0;
+        } else if content == Content.CheckerMacroblock {
+            value = ((x / 16 + y / 16 + frame) & 1) != 0 ? 255 : 0;
+        } else if content == Content.Flash {
+            value = (frame & 1) != 0 ? 255 : 0;
+        } else if content == Content.Gradient {
+            value = x * 2 + y + frame * 5 + (noise & 7);
+        } else {
+            value = kind == 0 ? 128 : kind == 1 ? still : kind == 2 ? noise : x * 5 + y * 3 + frame * 4;
+        }
+        out[i] = convert(u8, value & 0xFF);
+    }
+}
+
+fn read_32(p: u8*): u32 {
+    return load_be32(p);
+}
+
+fn read_64(p: u8*): u64 {
+    return load_be64(p);
+}
+
+fn hash_bytes(hash: u64, p: u8*, size: usize): u64 {
+    var h = hash;
+    for (var i: usize = 0; i < size; i++) {
+        h = (h ^ p[i]) * 1099511628211;
+    }
+    return h;
+}
+
+// The rows and columns of a plane, whose pixels have the given bytes, that an even picture has at the
+// place of (x, y): the last ones again at the edges of an odd one.
+fn extend(input: u8*, width: u32, height: u32, out: u8*, bytes: u32): void {
+    var even = align_2(width);
+    for (var y: u32 = 0; y < align_2(height); y++) {
+        for (var x: u32 = 0; x < even; x++) {
+            var from = (y < height ? y : height - 1) * width + (x < width ? x : width - 1);
+            copy(out + convert(usize, y * even + x) * bytes, input + convert(usize, from) * bytes, bytes);
+        }
+    }
+}
+
+fn find(muxer: Muxer*, size: i32, name: u8*): u8* {
+    var out = hme_muxer_output(muxer);
+    for (var i: i32 = 0; i + 4 <= size; i++) {
+        var at = out + convert(usize, i);
+        if at[0] == name[0] && at[1] == name[1] && at[2] == name[2] && at[3] == name[3] {
+            return at + 4;
+        }
+    }
+    return null;
+}
+
+fn open_muxer(): Muxer* {
+    var sps: u8[5] = {0x67, 0x42, 0xC0, 0x1E, 0x95};
+    var pps: u8[2] = {0x68, 0xCE};
+    var muxer = hme_muxer_create();
+    if muxer != null {
+        hme_muxer_video(muxer, 64, 64, Matrix.Bt709, &sps[0], 5, &pps[0], 2);
+    }
+    return muxer;
+}
+
+fn check_muxer(): void {
+    // Chunk offsets around the point where 32 bits stop being enough. The media is imaginary.
+    for (var delta: i64 = -1500; delta <= 1500; delta += 100) {
+        var muxer = open_muxer();
+        var u32_max: i64 = 4294967295;
+        var second = convert(u32, u32_max - (1 << 20) + delta - 2147483647);
+        hme_muxer_sample(muxer, Track.Video, 0x7FFFFFFF, 1.0, 1);
+        hme_muxer_sample(muxer, Track.Video, second, 1.0, 0);
+        hme_muxer_sample(muxer, Track.Video, 5, 1.0, 0);
+        var size = hme_muxer_faststart(muxer);
+        var narrow = find(muxer, size, "stco");
+        var wide = find(muxer, size, "co64");
+        check("one offset table", (narrow == null) != (wide == null), delta);
+        var last: u64 = narrow != null ? read_32(narrow + 16) : wide != null ? read_64(wide + 24) : 0;
+        check("chunk offset", last == bits(u64, convert(i64, size)) + 0x7FFFFFFF + second, delta);
+        hme_muxer_destroy(muxer);
+    }
+
+    // Rounded durations must add up, and a fragment must continue where the last one ended.
+    var muxer = open_muxer();
+    for (var fragment: i32 = 0; fragment < 3; fragment++) {
+        for (var i: i32 = 0; i < 100; i++) {
+            hme_muxer_sample(muxer, Track.Video, 10, 1.0 / 23.976, i == 0 ? 1 : 0);
+        }
+        var size = hme_muxer_fragment(muxer);
+        var tfdt = find(muxer, size, "tfdt");
+        var trun = find(muxer, size, "trun");
+        check("fragment start", tfdt != null && read_64(tfdt + 4) == u64_trunc_sat_f64(convert(f64, fragment * 100) / 23.976 * 90000.0 + 0.5), fragment);
+        check("fragment offset", trun != null && read_32(trun + 8) == bits(u32, size), fragment);
+    }
+    hme_muxer_destroy(muxer);
+
+    // A duration that does not fit its 32-bit field is refused instead of being truncated.
+    muxer = open_muxer();
+    check("long duration", hme_muxer_sample(muxer, Track.Video, 10, 50000.0, 1) == Status.ErrorArgument, 50000);
+
+    var head: u8[64] = default;
+    var magic: u8* = "OpusHead";
+    copy(&head[0], magic, 8);
+    head[8] = 1;
+    head[9] = 2;
+    check("OpusHead", hme_muxer_audio(muxer, AudioCodec.Opus, 48000, 2, 0, &head[0], 19) == Status.Ok, 0);
+    head[9] = 8;
+    head[18] = 1;
+    check("OpusHead without its mapping", hme_muxer_audio(muxer, AudioCodec.Opus, 48000, 8, 0, &head[0], 19) == Status.ErrorArgument, 0);
+    hme_muxer_destroy(muxer);
+}
+
+// Lets each allocation fail in turn. Every call must report it, and nothing may leak.
+fn check_exhaustion(): void {
+    var before = live;
+    for (var k: usize = 1; k <= 24; k++) {
+        allocations = 0;
+        fail_at = k;
+        var encoder = hme_encoder_create(32, 32, 2, 1, Matrix.Bt601, 30.0, 0);
+        if encoder != null {
+            var has_input = hme_encoder_input(encoder, Format.Rgba) != null;
+            var size = hme_encoder_encode(encoder, Format.Rgba);
+            check("encode without memory", has_input || size < 0, size);
+            hme_encoder_destroy(encoder);
+        }
+        var muxer = open_muxer();
+        if muxer != null {
+            var worst: i32 = Status.Ok;
+            for (var i: i32 = 0; i < 200; i++) {
+                var result = hme_muxer_sample(muxer, Track.Video, 10, convert(f64, 1 + i % 2), 1);
+                worst = result < worst ? result : worst;
+            }
+            var size = hme_muxer_faststart(muxer);
+            check("mux without memory", worst == Status.Ok || size == Status.ErrorMemory, size);
+            hme_muxer_destroy(muxer);
+        }
+    }
+    fail_at = 0;
+    check("leak", live == before, convert(i64, live));
+}
+
+// The checks of the encoder.
+struct Clip {
+    width: u32;
+    height: u32;
+    format: u32;
+    gop: u32;
+    denoise: u32;
+    kbps: u32;
+    speed: u32;
+    qp: u32;
+    nalu_bytes: u32;
+    frames: u32;
+    content: u32;
+    first_speed: u32; // Speed of frame 0.
+    vary: u32;        // Changes speed and qp on every frame.
+    split: u32;       // Encodes every group with its own encoder object.
+    stored: u32;      // Goes through hme_encoder_store.
+    fps: f64;
+}
+
+// first_mb_in_slice is the Exp-Golomb code right after the NAL header.
+fn first_macroblock(nal: u8*): u32 {
+    var zeros: u32 = 0;
+    var value: u32 = 0;
+    while (nal[1 + zeros / 8] >> (7 - zeros % 8) & 1) == 0 {
+        zeros += 1;
+    }
+    for (var bit = zeros; bit <= 2 * zeros; bit++) {
+        value = value << 1 | (nal[1 + bit / 8] >> (7 - bit % 8) & 1);
+    }
+    return value - 1;
+}
+
+// Walks one length-prefixed access unit.
+fn check_access_unit(p: u8*, size: usize, macroblocks: u32, is_key: u32): void {
+    var previous: i64 = -1;
+    for (var at: usize = 0; at < size;) {
+        var length: u32 = size - at >= 4 ? read_32(p + at) : 0;
+        at += 4;
+        if length < 2 || convert(usize, length) > size - at {
+            check("NAL length", false, length);
+            return;
+        }
+        var nal = p + at;
+        check("NAL type", (nal[0] & 31) == (is_key != 0 ? 5 : 1), nal[0]);
+        // A slice that starts where the last one did means that one held no macroblock.
+        var first = first_macroblock(nal);
+        check("slice order", previous < 0 ? first == 0 : first > previous && first < macroblocks, first);
+        previous = first;
+        for (var i: u32 = 2; i < length; i++) {
+            check("emulation prevention", nal[i - 2] != 0 || nal[i - 1] != 0 || nal[i] > 2, i);
+        }
+        at += length;
+    }
+}
+
+fn open_clip(c: Clip*): hme_encoder* {
+    return hme_encoder_create(c.width, c.height, c.gop, c.denoise, Matrix.Bt709, c.fps, c.kbps);
+}
+
+fn input_width(c: Clip*): u32 {
+    return c.width * (pixel_bytes(c.format) != 0 ? pixel_bytes(c.format) : 1);
+}
+
+// Encodes a clip and returns a hash of the bitstream and of the pictures it should decode to.
+fn encode(c: Clip*): u64 {
+    var hash: u64 = 14695981039346656037;
+    var sps: u8[64];
+    var pps: u8[64];
+    var group: u32 = 0;
+    var encoder = open_clip(c);
+    for (var frame: u32 = 0; encoder != null && frame < c.frames; frame++) {
+        if c.split != 0 && frame != 0 && frame % c.gop == 0 {
+            hme_encoder_destroy(encoder);
+            encoder = open_clip(c);
+            if encoder == null {
+                break;
+            }
+            group += 1;
+            hme_encoder_begin_group(encoder, group);
+        }
+        var speed = c.vary != 0 ? mix(frame + 1) % 11 : frame != 0 ? c.speed : c.first_speed;
+        hme_encoder_rate(encoder, speed, c.vary != 0 ? 10 + mix(frame + 99) % 42 : c.qp, c.kbps, c.fps, c.nalu_bytes);
+        var input = hme_encoder_input(encoder, c.format);
+        if input == null {
+            break;
+        }
+        paint(input, hme_encoder_input_size(encoder, c.format), input_width(c), c.content, frame);
+        var stored: u8* = c.stored != 0 ? hme_encoder_store(encoder, c.format) : null;
+        var size = c.stored != 0 ? hme_encoder_encode_stored(encoder, stored) : hme_encoder_encode(encoder, c.format);
+        hme_free(stored);
+        check("encode", size > 0, size);
+        if size <= 0 {
+            break;
+        }
+        var macroblocks = align_16(c.width) / 16 * (align_16(c.height) / 16);
+        check_access_unit(hme_encoder_output(encoder), convert(usize, size), macroblocks, hme_encoder_is_key(encoder));
+        hash = hash_bytes(hash, hme_encoder_output(encoder), convert(usize, size));
+        // The reference picture too: it can go wrong without changing the bitstream.
+        for (var plane = 0 .. 3) {
+            for (var y: u32 = 0; y < (plane != 0 ? c.height / 2 : c.height); y++) {
+                hash = hash_bytes(hash, encoder.persist.ref.yuv[plane] + convert(i32, y) * encoder.persist.ref.stride[plane],
+                                  plane != 0 ? c.width / 2 : c.width);
+            }
+        }
+
+        // An MP4 stores the parameter sets once, so no later key frame may need different ones.
+        if frame == 0 {
+            copy(&sps[0], hme_encoder_sps(encoder), hme_encoder_sps_size(encoder));
+            copy(&pps[0], hme_encoder_pps(encoder), hme_encoder_pps_size(encoder));
+        }
+        check("constant SPS", bytes_equal(&sps[0], hme_encoder_sps(encoder), hme_encoder_sps_size(encoder)), frame);
+        check("constant PPS", bytes_equal(&pps[0], hme_encoder_pps(encoder), hme_encoder_pps_size(encoder)), frame);
+    }
+    check("create", encoder != null, c.width);
+    hme_encoder_destroy(encoder);
+    return hash;
+}
+
+fn check_encoder(): void {
+    var sizes: u32[18] = {2, 2, 2, 16, 16, 2, 18, 34, 98, 66, 48, 80, 1, 1, 15, 33, 64, 47};
+    var nalu_bytes: u32[4] = {0, 1, 100, 1500};
+    var gops: u32[4] = {0, 1, 2, 20};
+    var rates: u32[4] = {0, 0, 1, 800000};
+    var fps: f64[5] = {0.1, 30.0, 1000.0, 1e-300, 1e300};
+    var n: u32 = 0;
+    for (var s: u32 = 0; s < 9; s++) {
+        for (var content: u32 = 0; content < Content.Count; content++) {
+            for (var qp: u32 = 10; qp <= 51; qp += 41) {
+                for (var option: u32 = 0; option < 4; option++) {
+                    var c: Clip = {width: sizes[s * 2], height: sizes[s * 2 + 1], format: n % Format.Count, qp: qp,
+                                   frames: 5, content: content, ..default};
+                    c.speed = mix(n) % 11;
+                    c.first_speed = c.speed;
+                    c.gop = gops[mix(n + 1000) % 4];
+                    c.nalu_bytes = nalu_bytes[option];
+                    c.kbps = rates[mix(n + 2000) % 4];
+                    c.fps = fps[mix(n + 3000) % 5];
+                    c.denoise = mix(n + 4000) & 1;
+                    c.vary = mix(n + 5000) & 1;
+                    heap_fill = 0;
+                    var zeros = encode(&c);
+                    heap_fill = 0xFF;
+                    check("independent of heap contents", zeros == encode(&c), n);
+                    n += 1;
+                }
+            }
+        }
+    }
+
+    // Deblocking first runs after a frame that skipped it.
+    var late: Clip = {width: 64, height: 64, format: Format.I420, qp: 24, frames: 4, first_speed: 10, fps: 30.0, ..default};
+    for (late.content = 0; late.content < Content.Count; late.content++) {
+        heap_fill = 0;
+        var zeros = encode(&late);
+        heap_fill = 0xFF;
+        check("late deblocking", zeros == encode(&late), late.content);
+    }
+
+    // Separate objects must produce the same groups as a single one at a constant quantizer.
+    var groups: Clip = {width: 64, height: 48, format: Format.I420, gop: 3, qp: 24, frames: 9, content: Content.Gradient,
+                        fps: 30.0, ..default};
+    for (var option: u32 = 0; option < 8; option++) {
+        groups.denoise = option & 1;
+        groups.speed = option >> 1 & 1;
+        groups.first_speed = groups.speed;
+        groups.content = (option & 4) != 0 ? Content.Gradient : Content.Mixed;
+        groups.split = 0;
+        var together = encode(&groups);
+        groups.split = 1;
+        check("independent groups", together == encode(&groups), option);
+    }
+
+    var stored: Clip = {width: 34, height: 18, gop: 2, qp: 20, frames: 4, content: Content.Mixed, fps: 30.0, ..default};
+    for (stored.format = 0; stored.format < Format.Count; stored.format++) {
+        stored.stored = 0;
+        var direct = encode(&stored);
+        stored.stored = 1;
+        check("stored frames", direct == encode(&stored), stored.format);
+    }
+}
+
+// An odd frame must give the same as the even one in which the last column and row are repeated.
+fn check_odd_sizes(): void {
+    var sizes: u32[16] = {1, 1, 3, 2, 2, 3, 17, 33, 31, 32, 32, 31, 63, 49, 101, 77};
+    for (var n: u32 = 0; n < 8 * Format.Count * 4; n++) {
+        var format = n % Format.Count;
+        var way = n / Format.Count % 4;
+        var width = sizes[n / Format.Count / 4 * 2];
+        var height = sizes[n / Format.Count / 4 * 2 + 1];
+        var denoise = way & 1;
+        var is_stored = way >> 1;
+        var odd = hme_encoder_create(width, height, 0, denoise, Matrix.Bt709, 30.0, 0);
+        var even = hme_encoder_create(align_2(width), align_2(height), 0, denoise, Matrix.Bt709, 30.0, 0);
+        for (var frame: u32 = 0; odd != null && even != null && frame < 3; frame++) {
+            var input = hme_encoder_input(odd, format);
+            var out = hme_encoder_input(even, format);
+            if input == null || out == null {
+                check("odd input", false, n);
+                break;
+            }
+            paint(input, hme_encoder_input_size(odd, format), width * 4, Content.Gradient, frame);
+            if pixel_bytes(format) != 0 {
+                extend(input, width, height, out, pixel_bytes(format));
+            } else {
+                // The chroma of an odd size is already complete.
+                var pixels = convert(usize, align_2(width)) * align_2(height);
+                extend(input, width, height, out, 1);
+                copy(out + pixels, input + convert(usize, width) * height, pixels / 2);
+            }
+            var results: i32[2];
+            for (var i = 0 .. 2) {
+                var encoder = i != 0 ? even : odd;
+                hme_encoder_rate(encoder, 0, 14, 0, 30.0, 0);
+                var stored: u8* = is_stored != 0 ? hme_encoder_store(encoder, format) : null;
+                results[i] = is_stored != 0 ? hme_encoder_encode_stored(encoder, stored) : hme_encoder_encode(encoder, format);
+                hme_free(stored);
+            }
+            check("odd frame", results[0] > 0 && results[0] == results[1] &&
+                               bytes_equal(hme_encoder_output(odd), hme_encoder_output(even), convert(usize, results[0])), n);
+            check("odd parameter sets", odd.sps_size == even.sps_size && bytes_equal(&odd.sps[0], &even.sps[0], odd.sps_size), n);
+        }
+        check("create an odd size", odd != null && even != null, n);
+        hme_encoder_destroy(odd);
+        hme_encoder_destroy(even);
+    }
+}
+
+// Encodes flat luma boxes on a background and returns the largest reconstruction error.
+fn box_error(width: u32, height: u32, speed: u32, denoise: u32): i32 {
+    var encoder = hme_encoder_create(width, height, 0, denoise, Matrix.Bt709, 30.0, 0);
+    if encoder == null {
+        return -1;
+    }
+    hme_encoder_rate(encoder, speed, 12, 0, 30.0, 0);
+    var worst: i32 = 0;
+    for (var frame: u32 = 0; frame < 2; frame++) {
+        var input = hme_encoder_input(encoder, Format.I420);
+        if input == null {
+            break;
+        }
+        var pixels = convert(usize, width) * height;
+        fill(input + pixels, 128, pixels / 2);
+        for (var i: usize = 0; i < pixels; i++) {
+            input[i] = frame == 0 ? 16 : i % width / 16 % 3 == 1 && i / width / 16 % 3 == 1 ? 235 : 20;
+        }
+        if hme_encoder_encode(encoder, Format.I420) <= 0 {
+            break;
+        }
+        for (var plane: u32 = 0; plane < 3; plane++) {
+            var w = plane != 0 ? width / 2 : width;
+            var h = plane != 0 ? height / 2 : height;
+            var source = input + (plane != 0 ? pixels + convert(usize, plane - 1) * (pixels / 4) : 0);
+            for (var i: u32 = 0; i < w * h; i++) {
+                var error = convert(i32, encoder.persist.ref.yuv[plane][i / w * bits(u32, encoder.persist.ref.stride[plane]) + i % w]) - convert(i32, source[i]);
+                var magnitude = error < 0 ? -error : error;
+                worst = magnitude > worst ? magnitude : worst;
+            }
+        }
+    }
+    hme_encoder_destroy(encoder);
+    return worst;
+}
+
+fn check_quality(): void {
+    // The DC of a whole macroblock must not wrap when a bright box appears on a dark background.
+    for (var speed: u32 = 0; speed <= 10; speed++) {
+        var error = box_error(96, 96, speed, 0);
+        check("macroblock DC overflow", error >= 0 && error < 16, speed * 1000 + error);
+    }
+    // Planes too small for the denoiser must still reach the encoder.
+    for (var side: u32 = 2; side <= 12; side += 2) {
+        var error = box_error(side, side, 0, 1);
+        check("denoise a small frame", error >= 0 && error < 16, side * 1000 + error);
+    }
+}
+
+// Check codes against their mathematical value at each possible bit offset,
+// including an exactly full word followed by another 32-bit write.
+fn check_bit_writer(): void {
+    var inputs: u32[11] = {0, 1, 2, 65534, 65535, 0x3FFFFFFF, 0x40000000, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFE, 0xFFFFFFFF};
+    for (var offset: u32 = 0; offset <= 32; offset++) {
+        for (var i: usize = 0; i < countof(inputs) * 2; i++) {
+            var words: u32[5] = default;
+            var stream: BitStream;
+            bs_init_bits(&stream, &words[0]);
+            bs_put_bits(&stream, 32, 0x01020304);
+            bs_put_bits(&stream, offset, 0);
+            var input = inputs[i / 2];
+            var code = convert(u64, input) + 1;
+            if (i & 1) == 0 {
+                bs_put_golomb(&stream, input);
+            } else {
+                var value = bits(i32, input);
+                var wide = convert(i64, value);
+                code = convert(u64, wide > 0 ? wide * 2 : 1 - wide * 2);
+                bs_put_sgolomb(&stream, value);
+            }
+            bs_flush(&stream);
+            var bytes = bits(u8*, &words[0]);
+            var start = 32 + offset;
+            var end = bs_get_pos_bits(&stream);
+            var width: u32 = 0;
+            for (var n = code; n != 0; n >>= 1) { width++; }
+            var valid = end == start + width * 2 - 1 && swap32(words[0]) == 0x01020304;
+            for (var j: u32 = 32; valid && j < end; j++) {
+                var bit = (bytes[j / 8] >> (7 - j % 8)) & 1;
+                var want: u64 = j < end - width ? 0 : (code >> (end - j - 1)) & 1;
+                valid = convert(u64, bit) == want;
+            }
+            check("Exp-Golomb bits", valid, convert(i64, i) * 100 + offset);
+        }
+    }
+    var data: u32[3] = default;
+    var writer: BitStream;
+    bs_init_bits(&writer, &data[0]);
+    bs_put_bits(&writer, 32, 0x00FF00FF);
+    bs_put_bits(&writer, 32, 0xFF00FF00);
+    bs_flush(&writer);
+    check("two full bit words", swap32(data[0]) == 0x00FF00FF && swap32(data[1]) == 0xFF00FF00, 0);
+}
+
+fn check_limits(): void {
+    check_bit_writer();
+    check("oversized allocation", hme_alloc(maxof(usize)) == null && hme_alloc(maxof(usize) - 62) == null, 0);
+    var refused: u32[18] = {0, 16, 16, 0, 8177, 16, 16, 8177, 8178, 16, 16, 8178, 8176, 8176, 4294967294, 2, 65536, 65536};
+    for (var i: u32 = 0; i < 9; i++) {
+        check("unsupported size", hme_encoder_create(refused[i * 2], refused[i * 2 + 1], 1, 0, 0, 30.0, 0) == null, i);
+    }
+    var nan = bits(f64, 0x7FF8000000000000);
+    check("unsupported rate", hme_encoder_create(16, 16, 1, 0, 0, 0.0, 0) == null && hme_encoder_create(16, 16, 1, 0, 0, nan, 0) == null, 0);
+
+    // The largest frame must fit the 32-bit sizes that the encoder uses.
+    var largest: CreateParams = default;
+    largest.width = bits(i32, MAX_SIDE);
+    largest.height = bits(i32, MAX_MACROBLOCKS / (MAX_SIDE / 16) * 16);
+    largest.const_input_flag = 1;
+    largest.temporal_denoise_flag = 1;
+    var persist: i32 = 0;
+    var scratch: i32 = 0;
+    check("largest frame", H264E_sizeof(&largest, &persist, &scratch) == H264E_STATUS_SUCCESS && persist > 0 &&
+                           scratch / 1024 >= largest.width / 16 * (largest.height / 16) / 1024 * (27 * 67 + 32) * 3 / 2, scratch);
+
+    // Skip runs and slice addresses of frames over 65536 macroblocks need codes longer than 32 bits.
+    var values: u32[6] = {0, 65534, 65535, 100000, 131071, MAX_MACROBLOCKS};
+    for (var i: u32 = 0; i < 6 * 32; i++) {
+        var words: u32[4] = default;
+        var position: u32 = i % 32 > 1 ? i % 32 : 1;
+        var zeros: u32 = 0;
+        var value: u32 = 0;
+        var bytes = bits(u8*, &words[0]);
+        var stream: BitStream;
+        bs_init_bits(&stream, &words[0]);
+        bs_put_bits(&stream, position, 0);
+        bs_put_golomb(&stream, values[i / 32]);
+        bs_flush(&stream);
+        while position < 128 && (bytes[position / 8] >> (7 - position % 8) & 1) == 0 {
+            zeros += 1;
+            position += 1;
+        }
+        var end = position + zeros;
+        for (; position <= end && position < 128; position++) {
+            value = value << 1 | (bytes[position / 8] >> (7 - position % 8) & 1);
+        }
+        check("long Golomb code", zeros < 32 && value - 1 == values[i / 32], i);
+    }
+
+    // Table A-1: the bitrate must not exceed MaxBR of the chosen level.
+    var rates: u32[25] = {176, 144, 15, 170, 11, 320, 240, 30, 1500, 20, 1280, 720, 30, 14000, 31,
+                          1920, 1080, 30, 24000, 41, 1920, 1080, 60, 55000, 50};
+    for (var i: u32 = 0; i < 5; i++) {
+        var c: Clip = {width: rates[i * 5], height: rates[i * 5 + 1], fps: convert(f64, rates[i * 5 + 2]), kbps: rates[i * 5 + 3], ..default};
+        var encoder = open_clip(&c);
+        var input: u8* = encoder != null ? hme_encoder_input(encoder, Format.I420) : null;
+        if input != null {
+            fill(input, 128, hme_encoder_input_size(encoder, Format.I420));
+            hme_encoder_rate(encoder, 10, 33, c.kbps, c.fps, 0);
+            check("encode", hme_encoder_encode(encoder, Format.I420) > 0, i);
+            check("level for the bitrate", hme_encoder_sps(encoder)[3] >= rates[i * 5 + 4], hme_encoder_sps(encoder)[3]);
+        }
+        hme_encoder_destroy(encoder);
+    }
+
+    // More bandwidth never means a smaller budget for the first key frame.
+    var previous: i32 = 0;
+    for (var kbps: u32 = 100000; kbps <= 800000; kbps += 50000) {
+        var c: Clip = {width: 16, height: 16, fps: 30.0, kbps: kbps, ..default};
+        var encoder = open_clip(&c);
+        var input: u8* = encoder != null ? hme_encoder_input(encoder, Format.I420) : null;
+        if input != null {
+            fill(input, 128, hme_encoder_input_size(encoder, Format.I420));
+            hme_encoder_encode(encoder, Format.I420);
+            check("key frame budget", encoder.persist.rc.bit_budget >= previous, kbps);
+            previous = encoder.persist.rc.bit_budget;
+        }
+        hme_encoder_destroy(encoder);
+    }
+}
+
+fn run_checks(): void {
+    check_encoder();
+    check_odd_sizes();
+    check_quality();
+    check_limits();
+    check_muxer();
+    check_exhaustion();
+    check("leak", live == 0, convert(i64, live));
+}
+
+run_checks();
+if failures != 0 {
+    write_signed(failures);
+    write_text(" stress failures\n");
+    guest_exit(1);
+}
+write_text("stress passed\n");

@@ -1,0 +1,13 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The WebGPU driver's module, build/webgpu.wasm. dist/h264-mp4-encoder.webgpu.min.js carries it (DEFLATE in
+// base91), and the library's main program instantiates it with its own bridge when the backend "webgpu" is asked
+// for (src/webgpu/registry.tower, docs/architecture.md).
+import tower;
+import library.js;
+import index;
+
+/** create_webgpu_encoder for JavaScript, with handles of the bridge: a promise of { add, destroy }. */
+export fn hme_webgpu_create(settings: u32, delay: u32, on_frame: u32, on_failure: u32): u32 {
+    return create_webgpu_encoder(js_value(settings), js_value(delay).number(), js_value(on_frame), js_value(on_failure)).handle;
+}

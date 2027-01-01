@@ -1,0 +1,29 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import library.js.node;
+import library.js.test_server;
+import library.js.values;
+import library.js.testing;
+
+// Starts the browsers. Chrome and Edge are the installed ones; Firefox and WebKit are Playwright's
+// own builds, from `npx playwright-core install firefox webkit` (PLAYWRIGHT_BROWSERS_PATH works).
+// With HME_TEST_NO_GPU=1, all but WebKit do as on a machine without a graphics card.
+
+fn launch(checkout: JsValue, name: u8*): JsValue {
+    return launch_playwright(checkout, name, js_process_env("HME_TEST_NO_GPU").truthy());
+}
+
+// Whether the browser draws without a graphics card, as on the machines that run GitHub's workflows.
+// It asks the tests' page module on the empty page of a test server at `origin`.
+fn draws_in_software(browser: JsValue, origin: JsValue): bool {
+    var page = wait(browser.call0("newPage"));
+    var result = settle(page.call1("goto", fmt("{}/page/empty.html").v(origin).js()));
+    if result.ok() { result = settle(page.call1("waitForFunction", js_literal("window.ready"))); }
+    if result.ok() { result = settle(page.call1("evaluate", js_literal("tower.draws_in_software()"))); }
+    var failure = result.failed() ? js_exception() : js_undefined();
+    settle(page.call0("close"));
+    if !failure.is_undefined() { js_throw(failure).must(); }
+    return result.truthy();
+}

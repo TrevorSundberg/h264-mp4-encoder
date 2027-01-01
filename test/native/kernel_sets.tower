@@ -1,0 +1,123 @@
+// The kernels of the H.264 encoder as a table of function values, for the kernel test only.
+//
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The encoder itself calls the kernels directly (src/h264/kernels.tower). The fields have the names of the functions
+// without their h264e_ prefix.
+import tower;
+import ..src.h264.types;
+import ..src.h264.plain.qpel as plain_qpel;
+import ..src.h264.plain.deblock as plain_deblock;
+import ..src.h264.plain.intra as plain_intra;
+import ..src.h264.bitstream as writer;
+import ..src.h264.plain.cavlc as plain_cavlc;
+import ..src.h264.plain.sad as plain_sad;
+import ..src.h264.plain.transform as plain_transform;
+import ..src.h264.plain.denoise as plain_denoise;
+import ..src.h264.simd.qpel as simd_qpel;
+import ..src.h264.simd.deblock as simd_deblock;
+import ..src.h264.simd.intra as simd_intra;
+import ..src.h264.simd.cavlc as simd_cavlc;
+import ..src.h264.simd.sad as simd_sad;
+import ..src.h264.simd.transform as simd_transform;
+import ..src.h264.simd.denoise as simd_denoise;
+
+struct kernel_set {
+    // Interpolation at quarter pixels
+    qpel_interpolate_chroma: function(void, u8*, i32, u8*, Point, Point);
+    qpel_interpolate_luma: function(void, u8*, i32, u8*, Point, Point);
+    qpel_average_wh_align: function(void, u8*, u8*, u8*, Point);
+    // Deblocking
+    deblock_chroma: function(void, u8*, i32, DeblockParams*);
+    deblock_luma: function(void, u8*, i32, DeblockParams*);
+    // Intra prediction
+    intra_predict_chroma: function(void, Pixel*, Pixel*, Pixel*, i32);
+    intra_predict_16x16: function(void, Pixel*, Pixel*, Pixel*, i32);
+    intra_choose_4x4: function(i32, Pixel*, Pixel*, i32, Pixel*, i32, i32);
+    // Bits and CAVLC
+    bs_put_bits: function(void, BitStream*, u32, u32);
+    bs_flush: function(void, BitStream*);
+    bs_get_pos_bits: function(u32, BitStream*);
+    bs_byte_align: function(u32, BitStream*);
+    bs_put_golomb: function(void, BitStream*, u32);
+    bs_put_sgolomb: function(void, BitStream*, i32);
+    bs_init_bits: function(void, BitStream*, void*);
+    vlc_encode: function(void, BitStream*, i16*, i32, u8*);
+    // Differences and copies
+    sad_mb_8x8: function(i32, Pixel*, i32, Pixel*, i32*);
+    sad_mb_wh: function(i32, Pixel*, i32, Pixel*, Point);
+    copy_8x8: function(void, Pixel*, i32, Pixel*);
+    copy_16x16: function(void, Pixel*, i32, Pixel*, i32);
+    copy_borders: function(void, u8*, i32, i32, i32);
+    // Transform and quantization
+    transform_add: function(void, Pixel*, i32, Pixel*, QuantizedBlock*, i32, i32);
+    transform_sub_quant_dequant: function(i32, Pixel*, Pixel*, i32, i32, QuantizedBlock*, u16*);
+    quant_luma_dc: function(void, QuantizedBlock*, i16*, u16*);
+    quant_chroma_dc: function(i32, QuantizedBlock*, i16*, u16*);
+    // Denoise filter
+    denoise_run: function(void, u8*, u8*, i32, i32, i32, i32);
+}
+
+// The plain kernels of src/h264/plain
+fn plain_kernel_set(): kernel_set {
+    return {
+        qpel_interpolate_chroma: plain_qpel.qpel_interpolate_chroma,
+        qpel_interpolate_luma: plain_qpel.qpel_interpolate_luma,
+        qpel_average_wh_align: plain_qpel.qpel_average_wh_align,
+        deblock_chroma: plain_deblock.deblock_chroma,
+        deblock_luma: plain_deblock.deblock_luma,
+        intra_predict_chroma: plain_intra.intra_predict_chroma,
+        intra_predict_16x16: plain_intra.intra_predict_16x16,
+        intra_choose_4x4: plain_intra.intra_choose_4x4_mode,
+        bs_put_bits: writer.bs_put_bits,
+        bs_flush: writer.bs_flush,
+        bs_get_pos_bits: writer.bs_get_pos_bits,
+        bs_byte_align: writer.bs_byte_align,
+        bs_put_golomb: writer.bs_put_golomb,
+        bs_put_sgolomb: writer.bs_put_sgolomb,
+        bs_init_bits: writer.bs_init_bits,
+        vlc_encode: plain_cavlc.vlc_encode,
+        sad_mb_8x8: plain_sad.sad_mb_8x8,
+        sad_mb_wh: plain_sad.sad_mb_wh,
+        copy_8x8: plain_sad.copy_8x8,
+        copy_16x16: plain_sad.copy_16x16,
+        copy_borders: plain_sad.copy_borders,
+        transform_add: plain_transform.transform_add,
+        transform_sub_quant_dequant: plain_transform.transform_sub_quant_dequant,
+        quant_luma_dc: plain_transform.quant_luma_dc,
+        quant_chroma_dc: plain_transform.quant_chroma_dc,
+        denoise_run: plain_denoise.denoise_run,
+    };
+}
+
+// The SIMD kernels of src/h264/simd
+fn simd_kernel_set(): kernel_set {
+    return {
+        qpel_interpolate_chroma: simd_qpel.qpel_interpolate_chroma,
+        qpel_interpolate_luma: simd_qpel.qpel_interpolate_luma,
+        qpel_average_wh_align: simd_qpel.qpel_average_wh_align,
+        deblock_chroma: simd_deblock.deblock_chroma,
+        deblock_luma: simd_deblock.deblock_luma,
+        intra_predict_chroma: simd_intra.intra_predict_chroma,
+        intra_predict_16x16: simd_intra.intra_predict_16x16,
+        intra_choose_4x4: simd_intra.intra_choose_4x4_mode,
+        bs_put_bits: writer.bs_put_bits,
+        bs_flush: writer.bs_flush,
+        bs_get_pos_bits: writer.bs_get_pos_bits,
+        bs_byte_align: writer.bs_byte_align,
+        bs_put_golomb: writer.bs_put_golomb,
+        bs_put_sgolomb: writer.bs_put_sgolomb,
+        bs_init_bits: writer.bs_init_bits,
+        vlc_encode: simd_cavlc.vlc_encode,
+        sad_mb_8x8: simd_sad.sad_mb_8x8,
+        sad_mb_wh: simd_sad.sad_mb_wh,
+        copy_8x8: simd_sad.copy_8x8,
+        copy_16x16: simd_sad.copy_16x16,
+        copy_borders: simd_sad.copy_borders,
+        transform_add: simd_transform.transform_add,
+        transform_sub_quant_dequant: simd_transform.transform_sub_quant_dequant,
+        quant_luma_dc: simd_transform.quant_luma_dc,
+        quant_chroma_dc: simd_transform.quant_chroma_dc,
+        denoise_run: simd_denoise.denoise_run,
+    };
+}

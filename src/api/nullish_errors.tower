@@ -1,0 +1,294 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The TypeErrors that JavaScript engines throw where code meets undefined, null or another primitive instead of an
+// object. Tower code that reads the caller's objects throws the same ones. Each engine words them its own way, and some
+// quote the expression, so the words follow the engine that runs, which shows in how it words the bridge's own read of
+// a property of undefined. Measured in V8 (Chrome 159, Node), SpiderMonkey (Firefox 162) and JavaScriptCore (WebKit
+// 27.2). It imports nothing of the project, so that js_helpers can use it.
+import tower;
+import {text_length} from library.byte_span;
+import library.js;
+import library.bytes;
+
+enum JsEngine: u32 { V8, SpiderMonkey, JavaScriptCore }
+
+struct NullishErrors {
+    known: bool;
+    engine: JsEngine;
+}
+
+fn new_nullish_errors(): NullishErrors* {
+    var state = alloc(NullishErrors, 1);
+    *state = default;
+    return state;
+}
+
+fn nullish_errors(): NullishErrors* { return comptime(new_nullish_errors()); }
+
+/** The engine, by its message for undefined.x: V8 "Cannot read properties of ...", SpiderMonkey "can't access ...". */
+fn js_engine(): JsEngine {
+    var state = nullish_errors();
+    if !state.known {
+        js_undefined().get("x");
+        var message = js_exception().get("message");
+        state.engine = message.call1("startsWith", js_literal("can't access")).truthy() ? JsEngine.SpiderMonkey
+            : message.call1("includes", js_literal("is not an object")).truthy() ? JsEngine.JavaScriptCore : JsEngine.V8;
+        js_exception();
+        state.known = true;
+    }
+    return state.engine;
+}
+
+fn add(message: ByteBuffer*, literal: u8*): void {
+    bytes_append(message, literal, text_length(literal));
+}
+
+fn add_nullish(message: ByteBuffer*, is_null: bool): void {
+    add(message, is_null ? "null" : "undefined");
+}
+
+/** A TypeError with the message, which it lets go of. */
+fn type_error(message: ByteBuffer*): JsValue {
+    var error = js_error_text(JsErrorKind.TypeError, message.data, message.length, js_undefined());
+    bytes_dispose(message);
+    return error;
+}
+
+/** What `const { property } = name` throws for undefined or null; `name` is null for a destructured parameter. */
+fn nullish_destructure_error(name: u8*, property: u8*, is_null: bool): JsValue {
+    var message: ByteBuffer = default;
+    var engine = js_engine();
+    if engine == JsEngine.SpiderMonkey {
+        add(&message, name != null ? name : "(destructured parameter)");
+        add(&message, " is ");
+        add_nullish(&message, is_null);
+    } else {
+        add(&message, "Cannot destructure property '");
+        add(&message, property);
+        if engine == JsEngine.JavaScriptCore {
+            add(&message, "' from null or undefined value");
+        } else {
+            add(&message, "' of '");
+            add(&message, name != null ? name : is_null ? "object null" : "undefined");
+            add(&message, "' as it is ");
+            add_nullish(&message, is_null);
+            add(&message, ".");
+        }
+    }
+    return type_error(&message);
+}
+
+/** What reading `name.property`, or calling it, throws when `name` is undefined or null. */
+fn nullish_read_error(name: u8*, property: u8*, is_null: bool): JsValue {
+    var message: ByteBuffer = default;
+    var engine = js_engine();
+    if engine == JsEngine.SpiderMonkey {
+        add(&message, "can't access property \"");
+        add(&message, property);
+        add(&message, "\", ");
+        add(&message, name);
+        add(&message, " is ");
+        add_nullish(&message, is_null);
+    } else if engine == JsEngine.JavaScriptCore {
+        add_nullish(&message, is_null);
+        add(&message, " is not an object (evaluating '");
+        add(&message, name);
+        add(&message, ".");
+        add(&message, property);
+        add(&message, "')");
+    } else {
+        add(&message, "Cannot read properties of ");
+        add_nullish(&message, is_null);
+        add(&message, " (reading '");
+        add(&message, property);
+        add(&message, "')");
+    }
+    return type_error(&message);
+}
+
+fn add_hex(message: ByteBuffer*, value: u32, digits: u32): void {
+    var hex: u8* = "0123456789ABCDEF";
+    var shift = digits * 4;
+    while shift > 0 {
+        shift -= 4;
+        bytes_push(message, hex[convert(usize, (value >> shift) & 15)]);
+    }
+}
+
+/** One UTF-16 unit as SpiderMonkey quotes it: printable ASCII as it is, escapes otherwise. */
+fn add_unit(message: ByteBuffer*, unit: u32): void {
+    if unit == 0x22 || unit == 0x5C {
+        bytes_push(message, b'\\');
+        bytes_push(message, convert(u8, unit));
+    } else if unit >= 0x20 && unit <= 0x7E {
+        bytes_push(message, convert(u8, unit));
+    } else if unit >= 8 && unit <= 13 {
+        var letters: u8* = "btnvfr";
+        bytes_push(message, b'\\');
+        bytes_push(message, letters[convert(usize, unit - 8)]);
+    } else if unit < 0x100 {
+        add(message, "\\x");
+        add_hex(message, unit, 2);
+    } else {
+        add(message, "\\u");
+        add_hex(message, unit, 4);
+    }
+}
+
+/** A string (UTF-8) as SpiderMonkey's messages quote it: in double quotes, its first 16 UTF-16 units, then "...". */
+fn add_quoted(message: ByteBuffer*, text: u8*, length: usize): void {
+    bytes_push(message, b'"');
+    var units: u32 = 0;
+    var at: usize = 0;
+    while at < length {
+        var c = convert(u32, text[at]);
+        var size: usize = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+        if at + size > length { size = 1; }
+        if size > 1 {
+            c = c & (0x7F >> convert(u32, size));
+            for (var i: usize = 1; i < size; i++) { c = (c << 6) | (convert(u32, text[at + i]) & 0x3F); }
+        }
+        at += size;
+        var pair: u32[2] = {c, 0};
+        var count: u32 = 1;
+        if c >= 0x10000 {
+            pair[0] = 0xD800 + ((c - 0x10000) >> 10);
+            pair[1] = 0xDC00 + ((c - 0x10000) & 0x3FF);
+            count = 2;
+        }
+        for (var i: u32 = 0; i < count; i++) {
+            if units == 16 {
+                add(message, "...\"");
+                return;
+            }
+            add_unit(message, pair[i]);
+            units++;
+        }
+    }
+    bytes_push(message, b'"');
+}
+
+fn add_quoted_value(message: ByteBuffer*, value: JsValue): void {
+    var text: ByteBuffer = default;
+    defer bytes_dispose(&text);
+    value.utf8(&text);
+    add_quoted(message, text.data, text.length);
+}
+
+fn add_quoted_literal(message: ByteBuffer*, literal: u8*): void {
+    var length: usize = 0;
+    while literal[length] != 0 { length++; }
+    add_quoted(message, literal, length);
+}
+
+fn type_name(value: JsValue): u8* {
+    match value.type() {
+        JsType.Null => { return "null"; }
+        JsType.Boolean => { return "boolean"; }
+        JsType.Number => { return "number"; }
+        JsType.BigInt => { return "bigint"; }
+        JsType.String => { return "string"; }
+        JsType.Symbol => { return "symbol"; }
+        _ => { return "undefined"; }
+    }
+}
+
+/**
+ * What `"key" in name` throws when `name` holds `value`, which is not an object. JavaScriptCore quotes the source text:
+ * `expression`, or `"key" in name` if that is null.
+ */
+fn in_operand_error(key: u8*, name: u8*, value: JsValue, expression: u8*): JsValue {
+    var message: ByteBuffer = default;
+    var engine = js_engine();
+    if engine == JsEngine.SpiderMonkey {
+        if value.is_string() {
+            add(&message, "cannot use 'in' operator to search for ");
+            add_quoted_literal(&message, key);
+            add(&message, " in ");
+            add_quoted_value(&message, value);
+        } else {
+            add(&message, "right-hand side of 'in' should be an object, got ");
+            add(&message, type_name(value));
+        }
+    } else if engine == JsEngine.JavaScriptCore {
+        add(&message, name);
+        add(&message, " is not an Object. (evaluating '");
+        if expression != null {
+            add(&message, expression);
+        } else {
+            add(&message, "\"");
+            add(&message, key);
+            add(&message, "\" in ");
+            add(&message, name);
+        }
+        add(&message, "')");
+    } else {
+        add(&message, "Cannot use 'in' operator to search for '");
+        add(&message, key);
+        add(&message, "' in ");
+        value.utf8(&message);
+    }
+    return type_error(&message);
+}
+
+/** How JavaScriptCore describes a value in its messages: "abc" in quotes, an instance of Array, a Symbol, 5, null. */
+fn add_described(message: ByteBuffer*, value: JsValue): void {
+    var type = value.type();
+    if type == JsType.String {
+        add(message, "\"");
+        value.utf8(message);
+        add(message, "\"");
+    } else if type == JsType.Symbol {
+        add(message, "a Symbol");
+    } else if type == JsType.Object || type == JsType.Function {
+        add(message, "an instance of ");
+        var name = get_optional_name(value);
+        if name.is_string() { name.utf8(message); } else { add(message, "Object"); }
+    } else {
+        value.utf8(message);
+    }
+}
+
+/** value.constructor?.name, or undefined if it cannot be read. */
+fn get_optional_name(value: JsValue): JsValue {
+    var constructor = value.get("constructor");
+    var name = constructor.is_nullish() || constructor.failed() ? js_undefined() : constructor.get("name");
+    js_exception();
+    return name.failed() ? js_undefined() : name;
+}
+
+/**
+ * What calling `callee(...)` throws when `callee` holds `value`, which is not a function: "settings.onData is not a
+ * function". JavaScriptCore adds the source text of the call (`expression`) and describes the value.
+ */
+fn not_function_error(callee: u8*, value: JsValue, expression: u8*): JsValue {
+    var message: ByteBuffer = default;
+    add(&message, callee);
+    add(&message, " is not a function");
+    if js_engine() == JsEngine.JavaScriptCore {
+        add(&message, ". (In '");
+        add(&message, expression);
+        add(&message, "', '");
+        add(&message, callee);
+        add(&message, "' is ");
+        add_described(&message, value);
+        add(&message, ")");
+    }
+    return type_error(&message);
+}
+
+/** What an operator throws for a BigInt beside a Number; JavaScriptCore names the operation, such as "left shift". */
+fn bigint_mix_error(operation: u8*): JsValue {
+    var message: ByteBuffer = default;
+    var engine = js_engine();
+    if engine == JsEngine.SpiderMonkey {
+        add(&message, "can't convert BigInt to number");
+    } else if engine == JsEngine.JavaScriptCore {
+        add(&message, "Invalid mix of BigInt and other type in ");
+        add(&message, operation);
+        add(&message, " operation.");
+    } else {
+        add(&message, "Cannot mix BigInt and other types, use explicit conversions");
+    }
+    return type_error(&message);
+}

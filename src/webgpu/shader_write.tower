@@ -1,0 +1,28 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// write: every unit of every macroblock into `coded`, at the place that `measure` and `starts` found.
+import tower;
+import library.float_vectors;
+import library.vector_lanes;
+import library.vector_bits;
+import library.graphics.shader_modules;
+import shader_common;
+import shader_coder;
+
+/// Bits that `coded` holds.
+[override] var BITS_LIMIT: u32;
+
+[compute(64, 1, 1)]
+fn write(invocation: ComputeInvocation): void {
+    var id = invocation.global_id;
+    var mb = id.x / 32;
+    var unit = id.x % 32;
+    if mb >= COUNT || unit >= 28 { return; }
+    var at = mb * LEVELS + NOTES;
+    var start = blocks[mb * BLOCK + START];
+    position = start;
+    if unit > 0 { position += levels[at + unit - 1]; }
+    if start + levels[at + 27] > BITS_LIMIT { return; }
+    put_unit(Writing, mb, unit);
+    if word != 0 { flush(word); }
+}

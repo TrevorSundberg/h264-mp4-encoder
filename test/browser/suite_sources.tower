@@ -1,0 +1,381 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import library.js_async;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.ffmpeg;
+import .support.frames;
+import .support.mp4;
+import harness;
+
+// The tests of test/browser/suite.tower about sources of frames and sound: every kind of canvas,
+// ImageData, raw data, ImageBitmap, VideoFrame, workers, <video> playback, audio, and a strict
+// Content-Security-Policy. Their page functions are in page/suite_*_page.tower.
+
+// What is compared with raw data is compared at each of these. The suite's own colors.
+fn suite_colors(): JsValue {
+    return js_parse("[[228, 62, 62], [255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0], [0, 255, 255], [255, 0, 255], [255, 128, 0], [255, 255, 255], [0, 0, 0], [128, 128, 128], [40, 90, 200]]");
+}
+
+
+fn absolute(value: f64): f64 { return value < 0.0 ? -value : value; }
+
+// ---------------------------------------------------------------- canvases, before gpu_tests()
+
+fn suite_canvas_tests(): void {
+    var kinds: u8*[2] = {"dom", "offscreen"};
+    var types: u8*[3] = {"2d", "webgl", "webgl2"};
+    for (var k = 0; k < 2; k++) {
+        for (var j = 0; j < 3; j++) {
+            var title = fmt("{} canvas with {}, also redrawn right after addFrame").s(kinds[k]).s(types[j]).text();
+            source_test(title, "suite_canvas", js_array2(js_literal(kinds[k]), js_literal(types[j])));
+        }
+    }
+}
+
+// ---------------------------------------------------------------- after gpu_tests()
+
+fn yuv_labels(t: Test*, page: Page*, context: usize): void {
+    if !has_ffmpeg() {
+        t.skip_with("ffmpeg and ffprobe are not on the PATH");
+        return;
+    }
+    var matrices: u8*[4] = {"bt709", "bt709", "smpte170m", "smpte170m"};
+    var full: bool[4] = {false, true, false, true};
+    var color = suite_colors().at(0);
+    var round = js_global("Math").get("round");
+    // The same color in each kind of YUV.
+    var cases = js_array();
+    for (var k = 0; k < 4; k++) {
+        var yuv = rgb_to_yuv(color, text_equal(matrices[k], "bt709") ? "bt709" : "bt601");
+        var values = yuv;
+        if full[k] {
+            // ((value - zero) * 255) / range
+            var y = yuv.at(0).number();
+            var u = yuv.at(1).number();
+            var v = yuv.at(2).number();
+            values = js_array3(js_number(((y - 16.0) * 255.0) / 219.0), js_number(128.0 + ((u - 128.0) * 255.0) / 224.0),
+                js_number(128.0 + ((v - 128.0) * 255.0) / 224.0));
+        }
+        cases.push(js_object().with("matrix", js_literal(matrices[k])).with("fullRange", js_bool(full[k])).with("yuv", values.call1("map", round)));
+    }
+    var files = Page_run(page, "suite_yuv_labels", cases);
+    if files.is_string() {
+        t.skip_with(js_copy_text(files));
+        return;
+    }
+    var wrong = js_array();
+    for (var i: u32 = 0; i < files.length(); i++) {
+        var item = cases.at(i >> 1);
+        var color_space = i % 2 != 0 ? "bt601" : "bt709";
+        var frame = decode(save(bytes_from_base64(files.at(i)), "mp4"), 320, 180).at(0);
+        var actual = yuv_to_rgb(pixel_at(frame, 320, 180, 160, 90), color_space).call1("map", round);
+        var off = false;
+        for (var channel: u32 = 0; channel < 3; channel++) {
+            if absolute(actual.at(channel).number() - color.at(channel).number()) > 4.0 { off = true; }
+        }
+        if off {
+            wrong.push(fmt("{}, full range {}, into {}: {} became {}").v(item.get("matrix")).v(item.get("fullRange")).s(color_space).v(color).v(actual).js());
+        }
+    }
+    assert_deep_equal(wrong, js_array(), js_undefined());
+}
+
+fn other_origin(t: Test*, page: Page*, context: usize): void {
+    var result = Page_run(page, "suite_other_origin", js_undefined());
+    // WebKit also logs each refusal.
+    Page_forget_errors(page, "tainted by cross-origin data", "");
+    var wanted = js_parse('["SecurityError", true]');
+    assert_deep_equal(result, js_object().with("canvas, sync", wanted).with("canvas, worker", wanted).with("ImageBitmap, worker", wanted), js_undefined());
+}
+
+fn worker_canvas(t: Test*, page: Page*, context: usize): void {
+    var result = Page_run(page, "suite_worker_canvas", js_undefined());
+    if result.is_undefined() {
+        t.skip_with("no transferControlToOffscreen");
+        return;
+    }
+    assert_equal(result, js_bool(true), js_undefined());
+}
+
+fn turned_frames(t: Test*, page: Page*, context: usize): void {
+    var result = Page_run(page, "suite_turned_frames", js_undefined());
+    if !result.truthy() {
+        t.skip_with(fmt("{} has no VideoFrame that can be turned").s(suite.name).text());
+        return;
+    }
+    assert_deep_equal(result, js_parse('{ "rotation 90": true, "rotation 180": true, "rotation 270": true, flip: true }'), js_undefined());
+}
+
+fn transparent_parts(t: Test*, page: Page*, context: usize): void {
+    if !has_ffmpeg() {
+        t.skip_with("ffmpeg and ffprobe are not on the PATH");
+        return;
+    }
+    var alphas = js_parse("[0, 0.02, 0.25, 0.5, 0.75, 0.98, 1]");
+    var colors = js_parse("[[228, 62, 62], [30, 200, 255]]");
+    var files = Page_run(page, "suite_transparent", js_object().with("alphas", alphas).with("colors", colors));
+    // These browsers ignore the alpha of these sources, or get it wrong, whenever they draw them.
+    var known: u8* = null;
+    if suite_is("firefox") { known = "VideoFrame of RGBA"; }
+    else if suite_is("webkit") { known = "ImageBitmap, not premultiplied"; }
+    else if suite.is_software { known = "VideoFrame of a canvas"; }
+    var wrong = js_array();
+    var largest = 0.0;
+    var titles = js_global("Object").call1("keys", files);
+    for (var k: u32 = 0; k < titles.length(); k++) {
+        var title = titles.at(k);
+        var frame = decode(save(bytes_from_base64(files.get_key(title)), "mp4"), 320, 180).at(1);
+        var errors: f64[14] = default;
+        var count = 0;
+        var most = 0.0;
+        var too_large = false;
+        for (var i: u32 = 0; i < alphas.length(); i++) {
+            var alpha = alphas.at(i).number();
+            for (var row: u32 = 0; row < colors.length(); row++) {
+                var color = colors.at(row);
+                var scaled = js_array3(js_number(color.at(0).number() * alpha), js_number(color.at(1).number() * alpha), js_number(color.at(2).number() * alpha));
+                var wanted = rgb_to_yuv(scaled, "bt709");
+                var pixel = pixel_at(frame, 320, 180, convert(i32, i) * 40 + 20, convert(i32, row) * 90 + 45);
+                var error = 0.0;
+                for (var plane: u32 = 0; plane < 3; plane++) {
+                    var difference = absolute(pixel.at(plane).number() - wanted.at(plane).number());
+                    if difference > error { error = difference; }
+                }
+                errors[count] = error;
+                count++;
+                if error > most { most = error; }
+                if error > 2.5 { too_large = true; }
+            }
+        }
+        if known != null && js_text_equals(title, known) {
+            t.diagnostic(fmt("{}: off by up to {}, which is how {} draws it").v(title).fixed(most, 0).s(suite.name).js());
+        } else {
+            if most > largest { largest = most; }
+            if too_large {
+                var line = fmt("{}: off by ").v(title).text();
+                var message = fmt("{}{}").s(line);
+                var list = fmt("{}").fixed(errors[0], 1).text();
+                for (var e = 1; e < count; e++) { list = fmt("{},{}").s(list).fixed(errors[e], 1).text(); }
+                wrong.push(message.s(list).js());
+            }
+        }
+    }
+    t.diagnostic(fmt("{} sources, largest error {} of 255").u(convert(u64, titles.length())).fixed(largest, 1).js());
+    assert_deep_equal(wrong, js_array(), js_undefined());
+}
+
+fn wrong_sizes(t: Test*, page: Page*, context: usize): void {
+    var messages = Page_run(page, "suite_wrong_sizes", js_undefined());
+    var wanted = js_array();
+    var whats: u8*[5] = {"canvas", "canvas", "ImageBitmap", "ImageData", "VideoFrame"};
+    var sizes: u8*[5] = {"300x180", "300x180", "300x180", "320x182", "300x180"};
+    for (var k = 0; k < 5; k++) { wanted.push(fmt("RangeError: The {} is {}, but the video is 320x180").s(whats[k]).s(sizes[k]).js()); }
+    assert_deep_equal(messages, wanted.call2("slice", js_int(0), messages.get("length")), js_undefined());
+}
+
+// Colors in a <video>: the sizes, and their index as the context of each test.
+fn video_size(index: usize, width: i32*, height: i32*): void {
+    var widths: i32[3] = {1280, 640, 641};
+    var heights: i32[3] = {720, 360, 361};
+    *width = widths[index];
+    *height = heights[index];
+}
+
+fn video_colors(t: Test*, page: Page*, context: usize): void {
+    var width = 0;
+    var height = 0;
+    video_size(context, &width, &height);
+    // H.264 has only even sizes, so the last column and row may be there twice.
+    var video_width = width + width % 2;
+    var video_height = height + height % 2;
+    var colors = suite_colors();
+    // The middle of each rectangle, and the last pixels of the video next to it.
+    var points = js_array();
+    for (var i: u32 = 0; i < colors.length(); i++) {
+        var color = colors.at(i);
+        var x = (convert(f64, i % 4) + 0.5) * (convert(f64, width) / 4.0);
+        var y = (convert(f64, i / 4) + 0.5) * (convert(f64, height) / 3.0);
+        points.push(js_object().with("point", js_array2(js_number(x), js_number(y))).with("color", color));
+        if i % 4 == 3 {
+            points.push(js_object().with("point", js_array2(js_int(video_width - 2), js_number(y))).with("color", color));
+            points.push(js_object().with("point", js_array2(js_int(video_width - 1), js_number(y))).with("color", color));
+        }
+        if i >= 8 {
+            points.push(js_object().with("point", js_array2(js_number(x), js_int(video_height - 2))).with("color", color));
+            points.push(js_object().with("point", js_array2(js_number(x), js_int(video_height - 1))).with("color", color));
+        }
+    }
+    var video = js_object().with_number("width", convert(f64, video_width)).with_number("height", convert(f64, video_height));
+    var argument = js_object().with_number("width", convert(f64, width)).with_number("height", convert(f64, height))
+        .with("colors", colors).with("video", video).with("points", points);
+    var results = Page_run(page, "suite_video_colors", argument);
+    var kinds: u8*[2] = {"sync", "worker"};
+    for (var k = 0; k < 2; k++) {
+        var played = results.get(js_text_equals(js_literal(kinds[k]), "sync") ? "sync" : "worker");
+        var error = played.get("error");
+        if error.truthy() {
+            t.skip_with(fmt("{} cannot play H.264 here ({})").s(suite.name).v(error).text());
+            return;
+        }
+        assert_deep_equal(played.get("size"), js_array2(js_int(video_width), js_int(video_height)), js_undefined());
+        var duration = played.get("duration").number();
+        assert_ok_with(absolute(duration - 10.0 / 30.0) < 0.01, fmt("duration {}").n(duration).js());
+        var pixels = played.get("pixels");
+        var most = 0.0;
+        var all_within = true;
+        var message = fmt("{}: ").s(kinds[k]).text();
+        for (var i: u32 = 0; i < pixels.length(); i++) {
+            var pixel = pixels.at(i);
+            var wanted = points.at(i).get("color");
+            var error_of_pixel = 0.0;
+            for (var channel: u32 = 0; channel < 3; channel++) {
+                var difference = absolute(pixel.at(channel).number() - wanted.at(channel).number());
+                if difference > error_of_pixel { error_of_pixel = difference; }
+            }
+            if error_of_pixel > most { most = error_of_pixel; }
+            if error_of_pixel > convert(f64, i != 0 ? suite.tolerance : 4) { all_within = false; }
+            var separator = i == 0 ? "" : "; ";
+            message = fmt("{}{}{} became {} at {}").s(message).s(separator).v(wanted).v(pixel).v(points.at(i).get("point")).text();
+        }
+        t.diagnostic(fmt("{}: largest error {} of 255").s(kinds[k]).n(most).js());
+        assert_ok_with(all_within, js_text(message));
+    }
+}
+
+fn nested_worker(t: Test*, page: Page*, context: usize): void {
+    var result = Page_run(page, "suite_nested_worker", js_undefined());
+    var reason = result.get("skip");
+    if reason.truthy() {
+        t.skip_with(js_copy_text(reason));
+        return;
+    }
+    assert_deep_equal(result, js_parse("{ sync: true, worker: true }"), js_undefined());
+}
+
+// aac and opus, by index.
+fn audio_codec(index: usize): u8* { return index == 0 ? "aac" : "opus"; }
+
+fn audio_encoder(t: Test*, page: Page*, context: usize): void {
+    var argument = js_object().with("codec", js_literal(audio_codec(context))).with("webCodec", js_literal(context == 0 ? "mp4a.40.2" : "opus"));
+    var result = Page_run(page, "suite_audio_encoder", argument);
+    var reason = result.get("skip");
+    if reason.truthy() {
+        t.skip_with(js_copy_text(reason));
+        return;
+    }
+    var file = bytes_from_base64(result.get("file"));
+    assert_equal(audio_track(file).get("samples").get("length"), result.get("chunks"), js_undefined());
+    assert_ok(result.get("chunks").number() >= 45.0, null);
+    assert_equal(video_track(file).get("samples").get("length"), js_int(30), js_undefined());
+    var played = result.get("played");
+    if played.get("error").truthy() {
+        t.diagnostic(fmt("playback: {}").v(played.get("error")).js());
+    } else {
+        assert_ok_with(absolute(played.get("duration").number() - 1.0) < 0.1, fmt("duration {}").v(played.get("duration")).js());
+    }
+    if has_ffmpeg() { assert_equal(decode(save(file, "mp4"), 320, 180).get("length"), js_int(30), js_undefined()); }
+}
+
+fn raw_audio(t: Test*, page: Page*, context: usize): void {
+    var codec = audio_codec(context);
+    var result = Page_run(page, "suite_raw_audio", js_literal(codec));
+    var reason = result.get("skip");
+    if reason.truthy() {
+        t.skip_with(js_copy_text(reason));
+        return;
+    }
+    assert_ok(result.get("same").truthy(), "The files differ");
+    var file = bytes_from_base64(result.get("file"));
+    assert_equal(video_track(file).get("samples").get("length"), js_int(30), js_undefined());
+    assert_ok(audio_track(file).get("samples").get("length").number() > 40.0, null);
+    var played = result.get("played");
+    var heard = result.get("heard");
+    t.diagnostic(fmt("played: {}, heard: {}").j(played).j(heard).js());
+    if !played.get("error").truthy() {
+        assert_ok_with(absolute(played.get("duration").number() - 1.0) < 0.1, fmt("duration {}").v(played.get("duration")).js());
+    }
+    if !heard.get("error").truthy() {
+        assert_ok_with(heard.get("ratio").number() > 15.0, fmt("{} dB").v(heard.get("ratio")).js());
+        // decodeAudioData takes the pre-skip of Opus off twice, also in files from ffmpeg.
+        var late = heard.get("late").number();
+        var lowest = text_equal(codec, "opus") ? -290.0 : -1.0;
+        assert_ok_with(late <= 1.0 && late >= lowest, fmt("late by {} samples").v(heard.get("late")).js());
+    }
+}
+
+fn suite_after_gpu_tests(): void {
+    source_test("a canvas from an iframe, whose classes are not the page's own", "suite_iframe_canvas", js_undefined());
+    source_test("a WebGPU canvas", "suite_webgpu_canvas", js_undefined());
+    source_test("ImageData and raw data", "suite_image_data", js_undefined());
+    source_test("ImageBitmap, which stays open", "suite_image_bitmap", js_undefined());
+    source_test("VideoFrame, which stays open", "suite_video_frame", js_undefined());
+    page_test("a VideoFrame of YUV that is labeled differently is converted", yuv_labels, 0);
+    page_test("images of another origin are refused, and do no harm to later frames", other_origin, 0);
+    page_test("a canvas that a worker draws on, on the page's thread", worker_canvas, 0);
+    page_test("VideoFrames that are turned or mirrored", turned_frames, 0);
+    page_test("transparent parts of anything drawn are blended with black", transparent_parts, 0);
+    source_test("2D canvases that are opaque or live on the CPU", "suite_opaque_canvases", js_undefined());
+    page_test("sources of the wrong size are refused", wrong_sizes, 0);
+    for (var k: usize = 0; k < 3; k++) {
+        var width = 0;
+        var height = 0;
+        video_size(k, &width, &height);
+        page_test(fmt("colors in a <video> at {}x{} (issue #14)").i(width).i(height).text(), video_colors, k);
+    }
+    source_test("inside Vue's reactive() and a bare Proxy (issue #19)", "suite_vue", js_undefined());
+    page_test("the library inside a worker of the page", nested_worker, 0);
+    for (var k: usize = 0; k < 2; k++) {
+        page_test(fmt("{} from a WebCodecs AudioEncoder").s(audio_codec(k)).text(), audio_encoder, k);
+    }
+    for (var k: usize = 0; k < 2; k++) {
+        page_test(fmt("raw audio of every kind the browser has, as {}").s(audio_codec(k)).text(), raw_audio, k);
+    }
+}
+
+// ---------------------------------------------------------------- a strict Content-Security-Policy
+
+struct Csp { page: Page*; }
+var csp: Csp = {page: null};
+
+fn csp_open(t: Test*): void { csp.page = open_page(js_literal("/page/csp.html"), true); }
+fn csp_close(t: Test*): void { Page_close(csp.page); }
+
+// The worker encoder of the page with `worker` and `backend` (undefined when null).
+fn csp_encode(worker: u8*, backend: u8*): JsValue {
+    var argument = js_object();
+    if worker != null { argument.set("worker", js_text(worker)); }
+    if backend != null { argument.set("backend", js_text(backend)); }
+    return Page_run(csp.page, "suite_csp_encode", argument);
+}
+
+fn csp_default_worker(t: Test*): void {
+    assert_match(js_text_of(csp_encode(null, null)), "host h264-mp4-encoder\\/worker yourself and pass its URL as the worker option", "", js_undefined());
+}
+fn csp_hosted_worker(t: Test*): void {
+    assert_ok(csp_encode("/package/dist/worker.js", null).number() > 500.0, null);
+}
+fn csp_webgpu(t: Test*): void {
+    if !Page_run(csp.page, "suite_has_gpu", js_undefined()).truthy() {
+        t.skip_with("no WebGPU adapter");
+        return;
+    }
+    assert_ok(csp_encode(null, "webgpu").number() > 500.0, null);
+}
+fn csp_sync(t: Test*): void {
+    assert_ok(Page_run(csp.page, "suite_csp_sync", js_undefined()).number() > 500.0, null);
+}
+
+fn csp_tests(context: usize): void {
+    before(csp_open, 0);
+    after(csp_close, 0);
+    test("the default worker fails with advice", csp_default_worker, 0);
+    test("a hosted worker works", csp_hosted_worker, 0);
+    test('the backend "webgpu" works without a hosted worker', csp_webgpu, 0);
+    test("the synchronous encoder works", csp_sync, 0);
+}
+
+fn suite_csp_tests(): void { describe("a strict Content-Security-Policy", csp_tests, 0); }

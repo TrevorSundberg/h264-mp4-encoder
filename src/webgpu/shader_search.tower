@@ -1,0 +1,53 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// search: the error of the 64 vectors around the best one so far: 3 to the left and above, and 4 on
+// the other sides.
+import tower;
+import library.float_vectors;
+import library.vector_lanes;
+import library.vector_bits;
+import library.graphics.shader_modules;
+import shader_common;
+import shader_motion_common;
+
+[workgroup] var results: u32[64];
+[workgroup] var search_pixels: u32[64];
+/// 23 rows of the reference, starting at each of the 8 columns.
+[workgroup] var search_rows: u32_4[184];
+
+[compute(64, 1, 1)]
+fn search_vectors(invocation: ComputeInvocation): void {
+    var id = invocation.local_index;
+    var group = group_of(invocation.workgroup_id, MOVING, COLUMNS);
+    var mb = bits_lanes(i32_2, group);
+    var center = vector_at(3, mb);
+    search_pixels[id] = picture[(group.y * 16 + id / 4) * LUMA + group.x * 4 + id % 4];
+    var corner = bits_lanes(u32_2, mb * 16 + center + PAD - 3);
+    for (var i = id; i < 184; i += 64) {
+        var x = corner.x + i % 8;
+        var at = (corner.y + i / 8) * REF_LUMA + x / 4;
+        var shift = x % 4 * 8;
+        var last: u32_3 = {reference[at + 1], reference[at + 2], reference[at + 3]};
+        search_rows[i] = (prepend_lane(reference[at], last) >> shift) | ((append_lane(last, reference[at + 4]) << 8) << (24 - shift));
+    }
+    workgroup_barrier();
+    var step: i32_2 = {bits(i32, id % 8), bits(i32, id / 8)};
+    var v = center + step - 3;
+    results[id] = 65535;
+    if limit(v, mb) == v {
+        var sum = splat4i(0);
+        for (var y: u32 = 0; y < 16; y++) {
+            var row = search_rows[id + y * 8];
+            sum = sum + (abs(unpack(row.x) - unpack(search_pixels[y * 4])) + abs(unpack(row.y) - unpack(search_pixels[y * 4 + 1]))
+                + abs(unpack(row.z) - unpack(search_pixels[y * 4 + 2])) + abs(unpack(row.w) - unpack(search_pixels[y * 4 + 3])));
+        }
+        results[id] = min(bits(u32, sum.x + sum.y + sum.z + sum.w), 65535);
+    }
+    workgroup_barrier();
+    var at = group.y * COLUMNS + group.x;
+    if id < 32 { costs[at * 32 + id] = results[id * 2] | (results[id * 2 + 1] << 16); }
+    if id == 0 {
+        search[COUNT + at] = pack_vector(center * 4);
+        search[COUNT * 2 + at] = pack_vector(center * 4);
+    }
+}

@@ -1,0 +1,328 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// RGB with or without alpha, in both orders, to limited-range YUV 4:2:0. Chroma is the average of
+// each 2x2 block, where the last column or row of an odd size counts twice. The arithmetic is that of
+// src/color/yuv.tower, which the shaders of the browser's converters share; the scalar and SIMD paths
+// compute it alike, so their output is identical.
+//
+// The SIMD path is chosen with `comptime if HME_SIMD`: it converts 16
+// pixels at a time with library.simd128, and the scalar code finishes the columns that are left.
+import tower;
+import library.optimization;
+import library.simd128;
+import library.float_vectors;
+import .module.hme;
+import .color.yuv;
+import library.unaligned;
+
+// The three channel bytes of one pixel, in the order of the pixel: R, G, B or B, G, R. A pixel of four bytes is
+// one load of a little-endian word (its fourth byte means nothing).
+fn channels(Pixel: type, p: u8*): vec(i32, 3) {
+    comptime if sizeof(Pixel) == 4 {
+        var word = load_u32(p);
+        return {x: convert(i32, word & 0xFF), y: convert(i32, (word >> 8) & 0xFF), z: convert(i32, (word >> 16) & 0xFF)};
+    } else {
+        return {x: p[0], y: p[1], z: p[2]};
+    }
+}
+
+// Luma and chroma are 16 to 240; the mask makes the conversion a truncation without a check.
+fn low_byte(value: i32): u8 {
+    return convert(u8, value & 0xFF);
+}
+
+// Converts a block of 2x2 pixels. right is how many bytes the second column is after the first. The planes never
+// overlap the pixels, so this reads each byte once and writes at the end.
+fn convert_block(Pixel: type, top: u8*, bottom: u8*, right: u32, rows: ColorRows*,
+                 y0: u8*, y1: u8*, u: u8*, v: u8*): void {
+    var top_left = channels(Pixel, top);
+    var top_right = channels(Pixel, top + right);
+    var bottom_left = channels(Pixel, bottom);
+    var bottom_right = channels(Pixel, bottom + right);
+    var sum: vec(i32, 3) = {
+        x: top_left.x + top_right.x + bottom_left.x + bottom_right.x,
+        y: top_left.y + top_right.y + bottom_left.y + bottom_right.y,
+        z: top_left.z + top_right.z + bottom_left.z + bottom_right.z
+    };
+    y0[0] = low_byte(luma_of(top_left, rows.y));
+    y0[1] = low_byte(luma_of(top_right, rows.y));
+    y1[0] = low_byte(luma_of(bottom_left, rows.y));
+    y1[1] = low_byte(luma_of(bottom_right, rows.y));
+    *u = low_byte(chroma_of(sum, rows.u));
+    *v = low_byte(chroma_of(sum, rows.v));
+}
+
+// Two side-by-side pixels of four bytes are one little-endian word of 64 bits, in which every channel of both
+// gets a lane of 32 bits: the left pixel's in the low half, the right pixel's in the high half. Then one product
+// weighs a channel of both pixels, and each lane holds exactly what luma_of and chroma_of compute for its pixel:
+// sums and products stay within their lane as long as every lane ends up from 0 to 2^32 - 1, also where
+// coefficients are negative, because the arithmetic wraps the same way in the whole word.
+fn channel_pairs(p: u8*): vec(u64, 3) {
+    var pair = *bits(u64*, p);
+    var lanes: u64 = 0x000000FF000000FF;
+    return {x: pair & lanes, y: (pair >> 8) & lanes, z: (pair >> 16) & lanes};
+}
+
+fn weigh_pairs(pairs: vec(u64, 3), row: vec(i32, 3)): u64 {
+    return pairs.x * bits(u64, convert(i64, row.x)) + pairs.y * bits(u64, convert(i64, row.y))
+         + pairs.z * bits(u64, convert(i64, row.z));
+}
+
+var LumaBiases: u64 = convert(u64, LumaBias) * 0x100000001;
+// Chroma lanes are from -510 * 14392 to 510 * 14392 before their bias, so half of it in each keeps both positive.
+var ChromaBiases: u64 = convert(u64, ChromaBias / 2) * 0x100000001;
+
+fn low_byte_of(value: u64): u8 {
+    return convert(u8, value & 0xFF);
+}
+
+// Chroma of the lanes of both columns together.
+fn chroma_of_pairs(sums: vec(u64, 3), row: vec(i32, 3)): u8 {
+    var lanes = weigh_pairs(sums, row) + ChromaBiases;
+    return low_byte_of(((lanes & 0xFFFFFFFF) + (lanes >> 32)) >> 17);
+}
+
+// convert_block for two columns of four-byte pixels.
+fn convert_pair_block(top: u8*, bottom: u8*, rows: ColorRows*, y0: u8*, y1: u8*, u: u8*, v: u8*): void {
+    var top_pairs = channel_pairs(top);
+    var bottom_pairs = channel_pairs(bottom);
+    var top_luma = weigh_pairs(top_pairs, rows.y) + LumaBiases;
+    var bottom_luma = weigh_pairs(bottom_pairs, rows.y) + LumaBiases;
+    var sums: vec(u64, 3) = {
+        x: top_pairs.x + bottom_pairs.x,
+        y: top_pairs.y + bottom_pairs.y,
+        z: top_pairs.z + bottom_pairs.z
+    };
+    y0[0] = low_byte_of(top_luma >> 15);
+    y0[1] = low_byte_of(top_luma >> 47);
+    y1[0] = low_byte_of(bottom_luma >> 15);
+    y1[1] = low_byte_of(bottom_luma >> 47);
+    *u = chroma_of_pairs(sums, rows.u);
+    *v = chroma_of_pairs(sums, rows.v);
+}
+
+// ---------------------------------------------------------------------------------------
+// The SIMD path, used under HME_SIMD.
+// ---------------------------------------------------------------------------------------
+
+// One row of coefficients, in the order of the pixels' 16-bit lanes after the split below: channels 0 and
+// 2, then channel 1 (alpha is multiplied by zero).
+struct Weights {
+    even: v128;
+    odd: v128;
+}
+
+fn splat(row: vec(i32, 3)): Weights {
+    var first = convert(i16, row.x);
+    var second = convert(i16, row.y);
+    var third = convert(i16, row.z);
+    return {
+        even: i16x8_make(first, third, first, third, first, third, first, third),
+        odd: i16x8_make(second, 0, second, 0, second, 0, second, 0)
+    };
+}
+
+fn weigh(even: v128, odd: v128, c: Weights*, bias: v128): v128 {
+    return i32x4_add(i32x4_add(i32x4_dot_i16x8(even, c.even), i32x4_dot_i16x8(odd, c.odd)), bias);
+}
+
+// Sums horizontally adjacent pixels: 8 pixels in, 4 out.
+fn pair_sum(a: v128, b: v128): v128 {
+    return i16x8_add(i32x4_shuffle(a, b, 0, 2, 4, 6), i32x4_shuffle(a, b, 1, 3, 5, 7));
+}
+
+// Four of 16 pixels, each in 4 bytes, of which the last means nothing.
+fn load_4(p: u8*, i: u32, bytes: u32): v128 {
+    if bytes == 4 {
+        return v128_load(&p[i * 16]);
+    }
+    if i == 3 { // Ends with the last pixel and not after it, as that may be the end of the memory.
+        var last = v128_load(&p[32]);
+        return i8x16_shuffle(last, last, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11, 12, 13, 13, 14, 15, 15);
+    }
+    var pixels = v128_load(&p[i * 12]);
+    return i8x16_shuffle(pixels, pixels, 0, 1, 2, 3, 3, 4, 5, 6, 6, 7, 8, 9, 9, 10, 11, 12);
+}
+
+// Luma of four of the 16 pixels, and their channels split for chroma.
+fn luma_4(p: u8*, i: u32, bytes: u32, c: Weights*, even: v128*, odd: v128*): v128 {
+    var pixels = load_4(p, i, bytes);
+    *even = v128_and(pixels, i16x8_const_splat(0xFF));
+    *odd = u16x8_shr(pixels, 8);
+    return i32x4_shr(weigh(*even, *odd, c, i32x4_const_splat(LumaBias)), 15);
+}
+
+// Converts 16 pixels of one row to luma and splits their channels for chroma. The four calls are an
+// unrolled loop over the quarters.
+fn luma_16(p: u8*, bytes: u32, c: Weights*, even: v128*, odd: v128*): v128 {
+    var sum0 = luma_4(p, 0, bytes, c, &even[0], &odd[0]);
+    var sum1 = luma_4(p, 1, bytes, c, &even[1], &odd[1]);
+    var sum2 = luma_4(p, 2, bytes, c, &even[2], &odd[2]);
+    var sum3 = luma_4(p, 3, bytes, c, &even[3], &odd[3]);
+    return u8x16_narrow_i16x8(i16x8_narrow_i32x4(sum0, sum1), i16x8_narrow_i32x4(sum2, sum3));
+}
+
+// The coefficients of all three rows, splatted once for a whole picture.
+struct RowWeights {
+    y: Weights;
+    u: Weights;
+    v: Weights;
+}
+
+fn row_weights(rows: ColorRows*): RowWeights {
+    return {y: splat(rows.y), u: splat(rows.u), v: splat(rows.v)};
+}
+
+// Converts the columns of two rows 16 at a time, as long as 16 are left, and returns the first column it
+// did not convert. Instantiated for each kind of pixel, as convert_rows is.
+fn convert_16_columns(Pixel: type, top: u8*, bottom: u8*, width: u32, w: RowWeights*,
+                      y0: u8*, y1: u8*, u: u8*, v: u8*): u32 {
+    var bytes = convert(u32, sizeof(Pixel));
+    var uv_bias = i32x4_const_splat(ChromaBias);
+    var x: u32 = 0;
+    for (; x + 16 <= width; x += 16) {
+        var even0: v128[4];
+        var odd0: v128[4];
+        var even1: v128[4];
+        var odd1: v128[4];
+        v128_store(&y0[x], luma_16(top + x * bytes, bytes, &w.y, &even0[0], &odd0[0]));
+        v128_store(&y1[x], luma_16(bottom + x * bytes, bytes, &w.y, &even1[0], &odd1[0]));
+
+        var even_a = pair_sum(i16x8_add(even0[0], even1[0]), i16x8_add(even0[1], even1[1]));
+        var even_b = pair_sum(i16x8_add(even0[2], even1[2]), i16x8_add(even0[3], even1[3]));
+        var odd_a = pair_sum(i16x8_add(odd0[0], odd1[0]), i16x8_add(odd0[1], odd1[1]));
+        var odd_b = pair_sum(i16x8_add(odd0[2], odd1[2]), i16x8_add(odd0[3], odd1[3]));
+
+        var u16 = i16x8_narrow_i32x4(i32x4_shr(weigh(even_a, odd_a, &w.u, uv_bias), 17),
+                                     i32x4_shr(weigh(even_b, odd_b, &w.u, uv_bias), 17));
+        var v16 = i16x8_narrow_i32x4(i32x4_shr(weigh(even_a, odd_a, &w.v, uv_bias), 17),
+                                     i32x4_shr(weigh(even_b, odd_b, &w.v, uv_bias), 17));
+        var uv = u8x16_narrow_i16x8(u16, v16);
+        v128_store64_lane(&u[x / 2], uv, 0);
+        v128_store64_lane(&v[x / 2], uv, 1);
+    }
+    return x;
+}
+
+// The SIMD loop in functions of its own, with the weights in locals: JavaScriptCore runs the conversion up to 10%
+// faster this way, V8 and SpiderMonkey the same.
+[optimize(OptimizeNoInline)]
+fn convert_16_columns_4(top: u8*, bottom: u8*, width: u32, w: RowWeights*, y0: u8*, y1: u8*, u: u8*, v: u8*): u32 {
+    var weights = *w;
+    return convert_16_columns(Pixel4, top, bottom, width, &weights, y0, y1, u, v);
+}
+[optimize(OptimizeNoInline)]
+fn convert_16_columns_3(top: u8*, bottom: u8*, width: u32, w: RowWeights*, y0: u8*, y1: u8*, u: u8*, v: u8*): u32 {
+    var weights = *w;
+    return convert_16_columns(Pixel3, top, bottom, width, &weights, y0, y1, u, v);
+}
+
+// Splits 16 columns of interleaved chroma at a time, as long as 16 are left, and returns the first column it
+// did not split.
+fn split_16_columns(interleaved: u8*, columns: u32, u: u8*, v: u8*): u32 {
+    var x: u32 = 0;
+    for (; x + 16 <= columns; x += 16) {
+        var a = v128_load(&interleaved[x * 2]);
+        var b = v128_load(&interleaved[x * 2 + 16]);
+        v128_store(&u[x], i8x16_shuffle(a, b, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30));
+        v128_store(&v[x], i8x16_shuffle(a, b, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31));
+    }
+    return x;
+}
+
+// ---------------------------------------------------------------------------------------
+// The conversions.
+// ---------------------------------------------------------------------------------------
+
+// One pixel of each layout: only its size matters, the first three bytes are the channels.
+struct Pixel3 {
+    bytes: u8[3];
+}
+struct Pixel4 {
+    bytes: u8[4];
+}
+
+// Instantiated once for each kind of pixel, so that the loops do not have to look at its size.
+fn convert_rows(Pixel: type, pixels: u8*, width: u32, height: u32, rows: ColorRows*, w: RowWeights*, out: Planes*): void {
+    var bytes = convert(u32, sizeof(Pixel));
+    var stride = convert(usize, width) * bytes;
+    for (var row: u32 = 0; row < height; row += 2) {
+        var top = pixels + row * stride;
+        var bottom = row + 1 < height ? top + stride : top;
+        var y0 = out.y + convert(usize, row) * out.y_stride;
+        var y1 = y0 + out.y_stride;
+        var u = out.u + convert(usize, row / 2) * out.uv_stride;
+        var v = out.v + convert(usize, row / 2) * out.uv_stride;
+        var x: u32 = 0;
+        comptime if HME_SIMD {
+            comptime if sizeof(Pixel) == 4 {
+                x = convert_16_columns_4(top, bottom, width, w, y0, y1, u, v);
+            } else {
+                x = convert_16_columns_3(top, bottom, width, w, y0, y1, u, v);
+            }
+        }
+        comptime if sizeof(Pixel) == 4 && !HME_SIMD { // Without the SIMD path, pairs of four-byte pixels.
+            for (; x + 1 < width; x += 2) {
+                convert_pair_block(top + x * bytes, bottom + x * bytes, rows, y0 + x, y1 + x, u + x / 2, v + x / 2);
+            }
+        }
+        for (; x < width; x += 2) {
+            convert_block(Pixel, top + x * bytes, bottom + x * bytes, x + 1 < width ? bytes : 0, rows, y0 + x, y1 + x, u + x / 2, v + x / 2);
+        }
+    }
+}
+
+// The two instantiations stay out of line: inlined into the encoder's convert_input, the loops sit in one function of
+// 2,800 instructions and 70 locals, which JavaScriptCore runs about 30% slower than the same loops in a function of
+// their own (V8 and SpiderMonkey do not care). The weights, the rows and the planes are
+// copied into locals first, so that they stay in registers instead of being read again after every store.
+[optimize(OptimizeNoInline)]
+fn convert_rows_4(pixels: u8*, width: u32, height: u32, rows: ColorRows*, w: RowWeights*, out: Planes*): void {
+    var color = *rows;
+    var weights = *w;
+    var planes = *out;
+    convert_rows(Pixel4, pixels, width, height, &color, &weights, &planes);
+}
+
+[optimize(OptimizeNoInline)]
+fn convert_rows_3(pixels: u8*, width: u32, height: u32, rows: ColorRows*, w: RowWeights*, out: Planes*): void {
+    var color = *rows;
+    var weights = *w;
+    var planes = *out;
+    convert_rows(Pixel3, pixels, width, height, &color, &weights, &planes);
+}
+
+// Writes planes of an even size, also if width or height is odd. format is one of those without separate planes.
+fn hme_convert_rgb(pixels: u8*, width: u32, height: u32, format: u32, matrix: u32, out: Planes*): void {
+    var rows = color_rows(matrix);
+    if format == Format.Bgra || format == Format.Bgr {
+        rows = {y: rows.y.zyx, u: rows.u.zyx, v: rows.v.zyx};
+    }
+    var w: RowWeights = default;
+    comptime if HME_SIMD {
+        w = row_weights(&rows);
+    }
+    if pixel_bytes(format) == 4 {
+        convert_rows_4(pixels, width, height, &rows, &w, out);
+    } else {
+        convert_rows_3(pixels, width, height, &rows, &w, out);
+    }
+}
+
+[optimize(OptimizeNoInline)]
+fn hme_split_nv12(uv: u8*, width: u32, height: u32, out: Planes*): void {
+    var columns = (width + 1) / 2;
+    for (var row: u32 = 0; row < (height + 1) / 2; row++) {
+        var interleaved = uv + convert(usize, row) * columns * 2;
+        var u = out.u + convert(usize, row) * out.uv_stride;
+        var v = out.v + convert(usize, row) * out.uv_stride;
+        var x: u32 = 0;
+        comptime if HME_SIMD {
+            x = split_16_columns(interleaved, columns, u, v);
+        }
+        for (; x < columns; x++) {
+            u[x] = interleaved[x * 2];
+            v[x] = interleaved[x * 2 + 1];
+        }
+    }
+}

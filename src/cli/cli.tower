@@ -1,0 +1,330 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// A WASI command around the same code as the npm package, for wasmtime, wasmer, Node's WASI,
+// and so on. It doubles as the profiling harness: only the encoder is timed, never the I/O.
+import tower;
+import library.platform;
+import library.decimal_text;
+import .module.hme;
+import .mp4.muxer;
+import library.fixed_decimal;
+import library.number_scan;
+import library.wasi as wasi;
+import library.clock;
+import library.file_system;
+import .module.encoder;
+
+fn now(): f64 {
+    var time = clock_now();
+    return convert(f64, time / 1000000000) + convert(f64, time % 1000000000) * 1e-9;
+}
+
+fn write_text(stream: u32, text: u8*): void {
+    platform_write(stream, text, wasi.strlen(text));
+}
+
+fn fail(message: u8*): i32 {
+    write_text(2, "error: ");
+    write_text(2, message);
+    write_text(2, "\n");
+    return 1;
+}
+
+fn usage(): i32 {
+    write_text(2, "usage: h264-mp4-encoder --width W --height H [options] input.raw [output.mp4]\n");
+    write_text(2, "  --format rgba|bgra|rgb|bgr|i420|nv12  pixel layout of the input (i420)\n");
+    write_text(2, "  --fps N        frame rate (30)\n");
+    write_text(2, "  --speed N      0 best quality .. 10 fastest (0)\n");
+    write_text(2, "  --qp N         constant quantizer 10..51 (33)\n");
+    write_text(2, "  --kbps N       target bitrate, overrides --qp\n");
+    write_text(2, "  --gop N        key frame period, 0 for only the first (20)\n");
+    write_text(2, "  --denoise      temporal noise suppression\n");
+    write_text(2, "  --bt601        use the BT.601 matrix instead of BT.709\n");
+    write_text(2, "  --fragmented   write a fragmented MP4\n");
+    write_text(2, "  --frames N     stop after N frames\n");
+    write_text(2, "  --loop N       encode the input N times\n");
+    return 2;
+}
+
+// Writes to an open file; a null file (no output file) takes everything.
+fn put(file: void*, data: u8*, size: usize): bool {
+    return file == null || wasi.write(file, data, size) == 0;
+}
+
+// Whether two strings, each terminated by a zero byte, are equal.
+fn same_text(left: u8*, right: u8*): bool {
+    for (var i: usize = 0; left[i] == right[i]; i++) {
+        if left[i] == 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether the text begins with a number, as strtoul and strtod look for one. What follows it is ignored.
+fn begins_with_number(text: u8*, may_have_point: bool): bool {
+    var at: usize = 0;
+    while scan_is_space(text[at]) {
+        at += 1;
+    }
+    if text[at] == b'+' || text[at] == b'-' {
+        at += 1;
+    }
+    if may_have_point && text[at] == b'.' {
+        at += 1;
+    }
+    return scan_is_digit(text[at]);
+}
+
+fn wrong_number(option: u8*, value: u8*): i32 {
+    write_text(2, "error: ");
+    write_text(2, option);
+    write_text(2, " takes a number, not ");
+    write_text(2, value);
+    write_text(2, "\n");
+    return 2;
+}
+
+// The text of the final report, a line of JSON.
+struct Report {
+    text: u8[1400];
+    length: usize;
+}
+
+fn Report_add(report: Report*, text: u8*): void {
+    var length = wasi.strlen(text);
+    copy(&report.text[report.length], text, length);
+    report.length += length;
+}
+
+fn Report_add_unsigned(report: Report*, value: u64): void {
+    report.length += decimal_unsigned(&report.text[report.length], value);
+}
+
+// A number with `decimals` digits after the point.
+fn Report_add_fixed(report: Report*, value: f64, decimals: u32): void {
+    var digits: u8[400] = default;
+    format_fixed(value, decimals, &digits[0]);
+    report.add(&digits[0]);
+}
+
+fn run(argc: u32, argv: u8**): i32 {
+    var width: u32 = 0;
+    var height: u32 = 0;
+    var speed: u32 = 0;
+    var qp: u32 = 33;
+    var kbps: u32 = 0;
+    var gop: u32 = 20;
+    var frames: u32 = 0;
+    var loops: u32 = 1;
+    var denoise: u32 = 0;
+    var matrix: u32 = Matrix.Bt709;
+    var format: u32 = Format.I420;
+    var fragmented: u32 = 0;
+    var fps: f64 = 30.0;
+    var paths: u8*[2] = {null, null};
+    var path_count: u32 = 0;
+
+    var formats: u8*[6] = {"rgba", "bgra", "i420", "nv12", "rgb", "bgr"};
+    var names: u8*[8] = {"--width", "--height", "--speed", "--qp", "--kbps", "--gop", "--frames", "--loop"};
+    var values: u32*[8] = {&width, &height, &speed, &qp, &kbps, &gop, &frames, &loops};
+
+    for (var i: u32 = 1; i < argc; i++) {
+        var arg = argv[i];
+        var next: u8* = i + 1 < argc ? argv[i + 1] : null;
+        var known = false;
+        for (var n = 0 .. countof(names)) {
+            if same_text(arg, names[n]) {
+                if next == null {
+                    return usage();
+                }
+                if !begins_with_number(next, false) {
+                    return wrong_number(arg, next);
+                }
+                *values[n] = scan_unsigned_long(next);
+                i += 1;
+                known = true;
+            }
+        }
+        if known {
+            continue;
+        }
+        if same_text(arg, "--fps") && next != null {
+            fps = scan_double(next);
+            // It also reads "inf" and "nan". Text without any number gives 0.
+            if fps == 0.0 && !begins_with_number(next, true) {
+                return wrong_number(arg, next);
+            }
+            i += 1;
+        } else if same_text(arg, "--format") && next != null {
+            format = 0;
+            while format < Format.Count && !same_text(next, formats[format]) {
+                format += 1;
+            }
+            i += 1;
+        } else if same_text(arg, "--denoise") {
+            denoise = 1;
+        } else if same_text(arg, "--bt601") {
+            matrix = Matrix.Bt601;
+        } else if same_text(arg, "--fragmented") {
+            fragmented = 1;
+        } else if arg[0] != b'-' && path_count < 2 {
+            paths[path_count] = arg;
+            path_count += 1;
+        } else {
+            return usage();
+        }
+    }
+    if path_count == 0 || format == Format.Count {
+        return usage();
+    }
+
+    var encoder = hme_encoder_create(width, height, gop, denoise, matrix, fps, kbps);
+    var muxer = hme_muxer_create();
+    if encoder == null || muxer == null {
+        return fail("unsupported size (from 1 to 8176), or out of memory");
+    }
+    hme_encoder_rate(encoder, speed, qp, kbps, fps, 0);
+    var input = hme_encoder_input(encoder, format);
+    var input_size = hme_encoder_input_size(encoder, format);
+    var source: void* = null;
+    var out: void* = null;
+    var read_error = wasi.stream_open(paths[0][0] == 0 ? "." : paths[0], false, &source);
+    // Only a non-fragmented MP4 needs to seek back to patch the media size.
+    var write_error = paths[1] != null && (fragmented != 0
+        ? wasi.stream_open(paths[1], true, &out) : file_open_write(paths[1], &out)) != 0;
+    if input == null || read_error != 0 || write_error {
+        return fail("cannot open the files");
+    }
+
+    // Fragments are buffered until their size is known.
+    var pending: u8* = null;
+    var pending_size: usize = 0;
+    var pending_capacity: usize = 0;
+
+    var count: u32 = 0;
+    var bytes: u64 = 0;
+    var encoding: f64 = 0.0;
+    var slowest: f64 = 0.0;
+    if fragmented == 0 {
+        var size = hme_muxer_begin(muxer);
+        if size < 0 || !put(out, hme_muxer_output(muxer), convert(usize, size)) {
+            return fail("write");
+        }
+    }
+
+    loop {
+        var have_frame = (frames == 0 || count < frames) && loops != 0 && wasi.read(source, input, input_size) == 0;
+        if !have_frame && loops > 1 && (frames == 0 || count < frames) && count != 0 {
+            loops -= 1;
+            if wasi.seek(source, 0) != 0 {
+                return fail("--loop needs an input that can be read again, not a pipe");
+            }
+            continue;
+        }
+
+        var size: i32 = 0;
+        if have_frame {
+            var start = now();
+            size = hme_encoder_encode(encoder, format);
+            var elapsed = now() - start;
+            if size < 0 {
+                return fail("encode");
+            }
+            encoding += elapsed;
+            slowest = elapsed > slowest ? elapsed : slowest;
+            if count == 0 {
+                hme_muxer_video(muxer, width, height, matrix, hme_encoder_sps(encoder), hme_encoder_sps_size(encoder),
+                                hme_encoder_pps(encoder), hme_encoder_pps_size(encoder));
+                if fragmented != 0 {
+                    var header = hme_muxer_init_segment(muxer);
+                    if header < 0 || !put(out, hme_muxer_output(muxer), convert(usize, header)) {
+                        return fail("write");
+                    }
+                }
+            }
+        }
+
+        if fragmented != 0 && pending_size != 0 && (!have_frame || hme_encoder_is_key(encoder) != 0) {
+            var header = hme_muxer_fragment(muxer);
+            if header < 0 || !put(out, hme_muxer_output(muxer), convert(usize, header)) || !put(out, pending, pending_size) {
+                return fail("write");
+            }
+            pending_size = 0;
+        }
+        if !have_frame {
+            break;
+        }
+
+        if hme_muxer_sample(muxer, Track.Video, bits(u32, size), 1.0 / fps, hme_encoder_is_key(encoder)) != Status.Ok {
+            return fail("mux");
+        }
+        if fragmented == 0 {
+            if !put(out, hme_encoder_output(encoder), convert(usize, size)) {
+                return fail("write");
+            }
+        } else {
+            if pending_size + convert(usize, size) > pending_capacity {
+                var needed = pending_size + convert(usize, size);
+                pending_capacity = needed > maxof(usize) / 2 ? needed : needed * 2;
+                pending = realloc(u8, pending, pending_capacity);
+                if pending == null {
+                    return fail("out of memory");
+                }
+            }
+            copy(pending + pending_size, hme_encoder_output(encoder), convert(usize, size));
+            pending_size += convert(usize, size);
+        }
+        bytes += convert(u64, size);
+        count += 1;
+    }
+    if count == 0 {
+        return fail("the input holds no complete frame");
+    }
+
+    if fragmented == 0 {
+        var size = hme_muxer_end(muxer);
+        var mdat = hme_muxer_mdat_size(muxer);
+        var patch: u8[8] = default;
+        for (var i: u32 = 0; i < 8; i++) {
+            patch[i] = convert(u8, (mdat >> (56 - 8 * i)) & 0xFF);
+        }
+        if size < 0 || !put(out, hme_muxer_output(muxer), convert(usize, size)) ||
+            (out != null && file_write_at(out, MdatSizeOffset, &patch[0], 8) != 0) {
+            return fail("write");
+        }
+    }
+    if out != null && file_finish(out) != 0 {
+        return fail("write");
+    }
+    file_close(source);
+    free(pending);
+    hme_muxer_destroy(muxer);
+    hme_encoder_destroy(encoder);
+
+    var report: Report = default;
+    report.add("{\"frames\":");
+    report.add_unsigned(count);
+    report.add(",\"seconds\":");
+    report.add_fixed(encoding, 6);
+    report.add(",\"fps\":");
+    // A clock that is too coarse for a short video may not have advanced.
+    report.add_fixed(encoding > 0.0 ? convert(f64, count) / encoding : 0.0, 2);
+    report.add(",\"msPerFrame\":");
+    report.add_fixed(encoding * 1000.0 / convert(f64, count), 3);
+    report.add(",\"slowestMs\":");
+    report.add_fixed(slowest * 1000.0, 3);
+    report.add(",\"bytes\":");
+    report.add_unsigned(bytes);
+    report.add(",\"kbps\":");
+    report.add_fixed(convert(f64, bytes) * 8.0 / 1000.0 / (convert(f64, count) / fps), 1);
+    report.add("}\n");
+    platform_write(1, &report.text[0], report.length);
+    return 0;
+}
+
+var args: wasi.WasiArguments = default;
+if wasi.arguments(&args) != 0 { wasi.program_exit(1); }
+var status = run(convert(u32, args.count), args.values);
+wasi.arguments_dispose(&args);
+if status != 0 { wasi.program_exit(status); }

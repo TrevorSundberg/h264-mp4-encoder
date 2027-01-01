@@ -1,0 +1,213 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Drives the Opus encoder (src/audio/opus.tower) directly with hostile arguments and samples: every channel
+// count, absurd bitrates, samples of any bit pattern (NaN, infinities, huge, subnormal), silence and sound in
+// turn. Every packet must follow RFC 6716 and RFC 7845: a TOC byte for a 20 ms CELT frame of the stream's
+// bandwidth and channels, self-delimited sizes for all streams but the last, which together are exactly the
+// packet, frames of 2 to 1275 bytes, at most opus_max_packet bytes. The same input gives the same bytes, also
+// with the other fill of the heap (so nothing depends on memory that was never written), and every
+// allocation of opus_create can fail without a leak.
+//
+// test/native/audio.tower tests the encoder through the audio front end. Link this test with the guard's --wrap
+// options (see guard.tower). It prints "opus passed", or the first failure of each check and "N opus failures".
+import tower;
+import guard;
+import ..src.audio.opus;
+import library.float_math;
+
+extern fn guest_exit(status: i32): void;
+
+var state: u32 = 1;
+fn next(): u32 {
+    state = state * 1664525 + 1013904223;
+    return state >> 8;
+}
+fn below(limit: u32): u32 { return next() % limit; }
+
+// Samples of one kind for a frame: silence, a tone, noise, clicks, or any bits at all.
+fn paint(out: f32*, kind: u32, frame: u32): void {
+    for (var i: u32 = 0; i < OpusFrame; i++) {
+        var t = convert(f32, frame * OpusFrame + i);
+        var value: f32 = 0.0;
+        if kind == 1 {
+            var phase = t * 0.0123 - f32_floor(t * 0.0123);
+            value = 0.8 * (phase - 0.5);
+        } else if kind == 2 {
+            value = convert(f32, next()) / 8388608.0 - 1.0;
+        } else if kind == 3 {
+            value = (frame * OpusFrame + i) % 211 == 0 ? 0.99 : 0.0;
+        } else if kind == 4 {
+            value = bits(f32, next() << 8 | below(256));
+        } else if kind == 5 {
+            var special: u32[8] = {0x7fc00000, 0x7f800000, 0xff800000, 0x00000001, 0x80000000, 0x7f7fffff, 0x477fffff, 0x47800000};
+            value = bits(f32, special[below(8)]);
+        } else if kind == 6 {
+            value = 15.9 * (convert(f32, next()) / 8388608.0 - 1.0); // louder than full scale, as the front end allows
+        }
+        out[i] = value;
+    }
+}
+
+// Reads a packet as RFC 7845 multistream framing of `streams` streams, the first `pairs` of them stereo.
+// Returns whether it is well formed.
+fn well_formed(packet: u8*, size: u32, streams: u32, pairs: u32): bool {
+    var at: u32 = 0;
+    for (var i: u32 = 0; i < streams; i++) {
+        if at >= size { return false; }
+        var toc = packet[at];
+        var config = convert(u32, toc) >> 3;
+        // CELT only, 20 ms: configurations 19, 23, 27 and 31 (narrow, wide, super-wide and full band); one frame.
+        if config != 19 && config != 23 && config != 27 && config != 31 { return false; }
+        if (toc & 3) != 0 { return false; }
+        if ((toc >> 2) & 1) != (i < pairs ? 1 : 0) { return false; }
+        at++;
+        var length = size - at;
+        if i + 1 < streams {
+            if at >= size { return false; }
+            length = packet[at];
+            at++;
+            if length >= 252 {
+                if at >= size { return false; }
+                length += 4 * convert(u32, packet[at]);
+                at++;
+            }
+        }
+        if length < 2 || length > 1275 || length > size - at { return false; }
+        at += length;
+    }
+    return at == size;
+}
+
+var ExpectedMappings: u8[8][8] = {
+    {0, 0, 0, 0, 0, 0, 0, 0}, {0, 1, 0, 0, 0, 0, 0, 0}, {0, 2, 1, 0, 0, 0, 0, 0}, {0, 1, 2, 3, 0, 0, 0, 0},
+    {0, 4, 1, 2, 3, 0, 0, 0}, {0, 4, 1, 2, 3, 5, 0, 0}, {0, 4, 1, 2, 3, 5, 6, 0}, {0, 6, 1, 2, 3, 4, 5, 7},
+};
+var ExpectedPairs: u32[8] = {0, 1, 1, 2, 2, 2, 3, 3};
+
+fn check_arguments(): void {
+    check("no channels", opus_create(0, 128000) == null, 0);
+    check("9 channels", opus_create(9, 128000) == null, 0);
+    check("all channels", opus_create(4294967295, 128000) == null, 0);
+    var head: u8[32];
+    for (var channels: u32 = 1; channels <= 8; channels++) {
+        var o = opus_create(channels, 64000 * channels);
+        check("create", o != null, convert(i64, channels));
+        if o == null { continue; }
+        var pairs = ExpectedPairs[channels - 1];
+        var streams = channels - pairs;
+        check("delay", opus_delay(o) == 120, convert(i64, channels));
+        check("largest packet", opus_max_packet(o) == streams * 1278, convert(i64, channels));
+        var rates: u32[4] = {48000, 44100, 8000, 4294967295};
+        for (var r: u32 = 0; r < 4; r++) {
+            fill(&head[0], 0xAB, 32);
+            var size = opus_config(o, rates[r], &head[0]);
+            var magic = head[0] == b'O' && head[1] == b'p' && head[2] == b'u' && head[3] == b's'
+                && head[4] == b'H' && head[5] == b'e' && head[6] == b'a' && head[7] == b'd';
+            var rate = convert(u32, head[12]) | convert(u32, head[13]) << 8 | convert(u32, head[14]) << 16
+                | convert(u32, head[15]) << 24;
+            check("OpusHead", magic && head[8] == 1 && convert(u32, head[9]) == channels && head[10] == 120 && head[11] == 0
+                && rate == rates[r] && head[16] == 0 && head[17] == 0, convert(i64, channels));
+            if channels <= 2 {
+                check("OpusHead size", size == 19 && head[18] == 0, convert(i64, channels));
+            } else {
+                var mapping_ok = true;
+                for (var c: u32 = 0; c < channels; c++) { mapping_ok = mapping_ok && head[21 + c] == ExpectedMappings[channels - 1][c]; }
+                check("OpusHead mapping", size == 21 + channels && head[18] == 1 && convert(u32, head[19]) == streams
+                    && convert(u32, head[20]) == pairs && mapping_ok, convert(i64, channels));
+            }
+        }
+        opus_destroy(o);
+    }
+    opus_destroy(null);
+}
+
+// Encodes a random sound with random arguments. The same seed gives the same sound. Returns a hash of all packets.
+fn encode(seed: u32): u32 {
+    state = seed * 7919 + 1;
+    var channels = 1 + below(8);
+    var choice = below(5);
+    var bitrate = choice == 0 ? 0 : choice == 1 ? next() * 256 : choice == 2 ? below(20000) : 6000 * channels + below(300000 * channels);
+    var o = opus_create(channels, bitrate);
+    check("create random", o != null, convert(i64, seed));
+    if o == null { return 0; }
+    var pairs = ExpectedPairs[channels - 1];
+    var streams = channels - pairs;
+    var most = opus_max_packet(o);
+    var packet = alloc(u8, most);
+    var planes = alloc(f32, 8 * OpusFrame);
+    var pointers: f32*[8];
+    for (var c: u32 = 0; c < 8; c++) { pointers[c] = planes + c * OpusFrame; }
+    var kinds: u32[8];
+    for (var c: u32 = 0; c < channels; c++) { kinds[c] = below(7); }
+    var hash: u32 = 2166136261;
+    var frames = 1 + below(30);
+    for (var frame: u32 = 0; frame < frames; frame++) {
+        if below(4) == 0 { kinds[below(channels)] = below(7); }
+        for (var c: u32 = 0; c < channels; c++) { paint(pointers[c], kinds[c], frame); }
+        var size = opus_encode(o, &pointers[0], packet);
+        check("packet size", size >= 3 * streams && size <= most, convert(i64, seed));
+        check("packet framing", size <= most && well_formed(packet, size, streams, pairs), convert(i64, seed));
+        for (var i: u32 = 0; i < size && i < most; i++) { hash = (hash ^ packet[i]) * 16777619; }
+    }
+    free(packet);
+    free(planes);
+    opus_destroy(o);
+    check("leak", live == 0, convert(i64, seed));
+    return hash;
+}
+
+// Silence from the start gives the shortest packets: a TOC byte and a frame of 2 bytes for each stream.
+fn check_silence(): void {
+    var planes = alloc(f32, 8 * OpusFrame);
+    fill(planes, 0, 8 * OpusFrame * 4);
+    var pointers: f32*[8];
+    for (var c: u32 = 0; c < 8; c++) { pointers[c] = planes + c * OpusFrame; }
+    for (var channels: u32 = 1; channels <= 8; channels++) {
+        var o = opus_create(channels, 96000 * channels);
+        if o == null { continue; }
+        var streams = channels - ExpectedPairs[channels - 1];
+        var packet = alloc(u8, opus_max_packet(o));
+        for (var frame: u32 = 0; frame < 5; frame++) {
+            var size = opus_encode(o, &pointers[0], packet);
+            check("silent packet", size == 3 * streams + (streams - 1), convert(i64, channels));
+        }
+        free(packet);
+        opus_destroy(o);
+    }
+    free(planes);
+}
+
+// Lets each allocation of opus_create fail in turn. It must return null, and nothing may leak.
+fn check_exhaustion(): void {
+    allocations = 0;
+    var whole = opus_create(6, 256000);
+    var needed = allocations;
+    check("exhaustion setup", whole != null && needed > 0, convert(i64, needed));
+    opus_destroy(whole);
+    for (var k: usize = 1; k <= needed + 2; k++) {
+        allocations = 0;
+        fail_at = k;
+        var o = opus_create(6, 256000);
+        check("either works or says why", (o == null) == (k <= needed), convert(i64, k));
+        opus_destroy(o);
+        check("leak without memory", live == 0, convert(i64, k));
+    }
+    fail_at = 0;
+}
+
+check_arguments();
+check_silence();
+for (var seed: u32 = 0; seed < 300; seed++) {
+    heap_fill = 0;
+    var first_hash = encode(seed);
+    heap_fill = 0xFF;
+    check("depends on uninitialized memory", encode(seed) == first_hash, convert(i64, seed));
+}
+check_exhaustion();
+check("leak", live == 0, convert(i64, live));
+if failures != 0 {
+    write_signed(failures);
+    write_text(" opus failures\n");
+    guest_exit(1);
+}
+write_text("opus passed\n");

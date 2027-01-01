@@ -1,0 +1,37 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import library.js.node;
+import library.js_async;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import bundle;
+
+struct Esbuild { esbuild: JsValue; }
+var esbuild: Esbuild = default;
+
+fn bundle_with_esbuild(t: Test*): void {
+    var entry = bits(u8*, t.context);
+    var root = create_app(entry);
+    var options = js_parse('{ entryPoints: ["main.js"], outdir: "dist", bundle: true, minify: true, format: "esm", logLevel: "silent" }')
+        .with("absWorkingDir", root);
+    var warnings = wait(esbuild.esbuild.call1("build", options)).get("warnings");
+    var texts = js_array();
+    for (var i: u32 = 0; i < warnings.length(); i++) { texts.push(warnings.at(i).get("text")); }
+    assert_deep_equal(texts, js_array(), js_undefined());
+    copy_assets(root, entry);
+    check_directory(js_path_join(root, js_literal("dist")), entry);
+}
+
+fn register(): void {
+    bundle_open();
+    esbuild.esbuild = bundler_require("esbuild").keep();
+    var version = esbuild.esbuild.get("version");
+    for (var i: u32 = 0; i < EntryCount; i++) {
+        test(fmt("esbuild {}, {}").v(version).s(entry_name(i)).text(), bundle_with_esbuild, bits(usize, entry_name(i)));
+    }
+}
+
+export fn test_main(host: u32): u32 { return run_test_file(host, register); }

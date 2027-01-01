@@ -1,0 +1,319 @@
+// Intra mode decision: 4x4 and 16x16 luma prediction modes and their costs.
+//
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md). Based on minih264, see THIRD_PARTY_LICENSES.md.
+import tower;
+import types;
+import .module.hme;
+import tables;
+import motion;
+import kernels;
+import simd.intra as simd_intra;
+import simd.transform as simd_transform;
+import library.simd128;
+import library.optimization;
+import library.c_integers;
+
+// Neighbors of each 4x4 block: availability flags that hold in any case (low bits) and that hold when the macroblock
+// has the neighbor (high bits)
+var block2avail: u8[16] = {
+    0x07, 0x23, 0x23, 0x2b, 0x9b, 0x77, 0xff, 0x77, 0x9b, 0xff, 0xff, 0x77, 0x9b, 0x77, 0xff, 0x77,
+};
+
+// Offset of the top edge of each 4x4 block in edge_store: 3 + 16 + 1 + 4*column - 4*row. It comes from a table, because
+// a computed one keeps the compiler from folding the constant offsets of the stores into their addresses.
+var block2edge: u8[16] = {20, 24, 28, 32, 16, 20, 24, 28, 12, 16, 20, 24, 8, 12, 16, 20};
+
+// Tries intra 4x4 prediction, and keeps it if it costs less than the best mode so far
+fn intra_choose_4x4(enc: Encoder*): void {
+    comptime if HME_SIMD {
+        intra_choose_4x4_simd(enc);
+    } else {
+        intra_choose_4x4_plain(enc);
+    }
+}
+
+// SIMD version. Prediction, residual and reconstruction of a block stay in registers, so the dequantized coefficients
+// are not stored: mb_write reads only the quantized ones of intra 4x4 blocks.
+[optimize(OptimizeNoInline)]
+fn intra_choose_4x4_simd(enc: Encoder*): void {
+    var nz_mask = 0;
+    var avail = mb_avail_flag(enc);
+    var qv = enc.scratch;
+    var mb_dec = enc.dec.yuv[0];
+    var dec = enc.ptest;
+    var cost: i32 = g_lambda_i4_q4[enc.rc.qp];
+
+    // The pixels to the left (bottom up), the corner, and the pixels above, moved along from block to block. The last
+    // bytes are room for whole vectors.
+    var edge_store: u8[48];
+    var edge = &edge_store[3 + 16 + 1];
+    var top = enc.top_line + 48 + enc.mb.x * 32;
+    var left = enc.top_line;
+    var quantizer = simd_transform.load_quantizer(&enc.rc.qdat[0][0]);
+    var penalty = mul_lambda(3, g_lambda_q4[enc.rc.qp]);
+
+    edge[-1] = enc.top_line[32];
+    for (var i = 0; i < 16; i++) {
+        edge[-2 - i] = left[i];
+    }
+    copy(edge, top, 16);
+    copy(&edge[16], &top[32], 4);   // the top right neighbors
+
+    for (var n = 0; n < 16; n++) {
+        var r = n >> 2;
+        var c = n & 3;
+        var ctx_l = bits(i8*, enc.i4x4mode) + r;
+        var ctx_t = bits(i8*, enc.i4x4mode) + 4 + enc.mb.x * 4 + c;
+        edge = &edge_store[block2edge[n]];
+
+        var neighbors: i32 = block2avail[n];
+        var a = avail;
+        a &= neighbors;
+        a |= neighbors >> 4;
+
+        if (neighbors & AVAIL_TL) == 0 { // take the top left corner from the left column
+            if (n <= 3 && (avail & AVAIL_T) != 0) || (n > 3 && (avail & AVAIL_L) != 0) {
+                a |= AVAIL_TL;
+            }
+        }
+        if n < 3 && (avail & AVAIL_T) != 0 {
+            a |= AVAIL_TR;
+        }
+
+        var blockin = &qv.mb_pix_inp[(c + r * 16) * 4];
+        var block = &dec[(c + r * 16) * 4];
+
+        var mpred = min(convert(i32, *ctx_l), convert(i32, *ctx_t));
+        if mpred < 0 {
+            mpred = 2;
+        }
+
+        var inp = simd_intra.load_4x4(blockin, 16);
+        var pred: v128;
+        var sad = simd_intra.choose_4x4_mode(inp, &pred, a, edge, mpred, penalty);
+        var mode = sad & 15;
+        sad >>= 4;
+
+        cost += sad;
+        if cost >= enc.mb.cost {
+            return; // cannot win anymore, and nothing done so far is read then
+        }
+
+        *ctx_l = wrap_i8(mode);
+        *ctx_t = wrap_i8(mode);
+        if mode == mpred {
+            mode = -1;
+        } else if mode > mpred {
+            mode--;
+        }
+        enc.mb.i4x4_mode[n] = wrap_i8(mode);
+
+        nz_mask <<= 1;
+        if sad > g_skip_thr_i4x4[enc.rc.qp] {
+            // Skipping the transform of blocks with a low SAD gains little (about 2% for intra frames at QP 40)
+            if simd_transform.transform_4x4(inp, pred, &qv.qy[n], &quantizer) != 0 {
+                nz_mask |= 1;
+                pred = simd_transform.transform_add_4x4(pred, &qv.qy[n]);
+            }
+        } else {
+            fill(&qv.qy[n], 0, sizeof(QuantizedBlock));
+        }
+
+        simd_intra.store_4x4(block, 16, pred);
+        edge[2] = u8x16_extract_lane(pred, 3);
+        edge[1] = u8x16_extract_lane(pred, 7);
+        edge[0] = u8x16_extract_lane(pred, 11);
+        v128_store32_lane(&edge[-4], pred, 3);
+    }
+    enc.scratch.nz_mask = wrap_u16(nz_mask);
+
+    enc.mb.cost = cost;
+    enc.mb.type = 5;   // intra 4x4
+    copy_16x16(mb_dec, enc.dec.stride[0], dec, 16);  // restore the reference
+}
+
+// Scalar version
+[optimize(OptimizeNoInline)]
+fn intra_choose_4x4_plain(enc: Encoder*): void {
+    var nz_mask = 0;
+    var avail = mb_avail_flag(enc);
+    var qv = enc.scratch;
+    var mb_dec = enc.dec.yuv[0];
+    var dec = enc.ptest;
+    var cost: i32 = g_lambda_i4_q4[enc.rc.qp];
+
+    // As in the SIMD version
+    var edge_store: u8[48];
+    var edge = &edge_store[3 + 16 + 1];
+    var top = enc.top_line + 48 + enc.mb.x * 32;
+    var left = enc.top_line;
+
+    edge[-1] = enc.top_line[32];
+    for (var i = 0; i < 16; i++) {
+        edge[-2 - i] = left[i];
+    }
+    copy(edge, top, 16);
+    copy(edge + 16, top + 32, 4);   // the top right neighbors
+
+    for (var n = 0; n < 16; n++) {
+        var r = n >> 2;
+        var c = n & 3;
+        var ctx_l = bits(i8*, enc.i4x4mode) + r;
+        var ctx_t = bits(i8*, enc.i4x4mode) + 4 + enc.mb.x * 4 + c;
+        edge = &edge_store[3 + 16 + 1 + 4 * c - 4 * r];
+
+        var neighbors: i32 = block2avail[n];
+        var a = avail;
+        a &= neighbors;
+        a |= neighbors >> 4;
+
+        if (neighbors & AVAIL_TL) == 0 { // take the top left corner from the left column
+            if (n <= 3 && (avail & AVAIL_T) != 0) || (n > 3 && (avail & AVAIL_L) != 0) {
+                a |= AVAIL_TL;
+            }
+        }
+        if n < 3 && (avail & AVAIL_T) != 0 {
+            a |= AVAIL_TR;
+        }
+
+        var blockin = &qv.mb_pix_inp[0] + (c + r * 16) * 4;
+        var block = dec + (c + r * 16) * 4;
+
+        var mpred = min(convert(i32, *ctx_l), convert(i32, *ctx_t));
+        if mpred < 0 {
+            mpred = 2;
+        }
+
+        var sad = intra_choose_4x4_mode(blockin, block, a, edge, mpred, mul_lambda(3, g_lambda_q4[enc.rc.qp]));
+        var mode = sad & 15;
+        sad >>= 4;
+
+        cost += sad;
+        if cost >= enc.mb.cost {
+            return; // cannot win anymore, and nothing done so far is read then
+        }
+
+        *ctx_l = wrap_i8(mode);
+        *ctx_t = wrap_i8(mode);
+        if mode == mpred {
+            mode = -1;
+        } else if mode > mpred {
+            mode--;
+        }
+        enc.mb.i4x4_mode[n] = wrap_i8(mode);
+
+        nz_mask <<= 1;
+        if sad > g_skip_thr_i4x4[enc.rc.qp] {
+            // Skipping the transform of blocks with a low SAD gains little (about 2% for intra frames at QP 40)
+            nz_mask |= transform_sub_quant_dequant(blockin, block, 16, QDQ_MODE_INTRA_4, &qv.qy[n], &enc.rc.qdat[0][0]);
+
+            if (nz_mask & 1) != 0 {
+                transform_add(block, 16, block, &qv.qy[n], 1, ~0);
+            }
+        } else {
+            fill(&qv.qy[n], 0, sizeof(QuantizedBlock));
+        }
+
+        edge[2] = block[3];
+        edge[1] = block[3 + 16];
+        edge[0] = block[3 + 16 * 2];
+        copy(edge - 4, block + 16 * 3, 4);
+    }
+    enc.scratch.nz_mask = wrap_u16(nz_mask);
+
+    enc.mb.cost = cost;
+    enc.mb.type = 5;   // intra 4x4
+    copy_16x16(mb_dec, enc.dec.stride[0], dec, 16);  // restore the reference
+}
+
+// Bit m tells whether prediction mode m is possible, for each combination of AVAIL_T, AVAIL_L and AVAIL_TL.
+// (Bit 3 is the plane mode, which is not used.)
+var mode_i16x16_valid: u8[8] = {4, 5, 6, 7, 4, 5, 6, 15};
+
+// Chooses the 16x16 prediction mode from the gradients between a few pixels
+fn intra_estimate_16x16(p: Pixel*, s: i32, avail: i32, qp: i32): i32 {
+    // Rows 8 and 15 as pointers, so that the constant offsets of the loads fold into their addresses
+    var row8 = &p[8 * s];
+    var row15 = &p[15 * s];
+    var p00: i32 = p[0];
+    var p01: i32 = p[15];
+    var p10: i32 = row15[0];
+    var p11: i32 = row15[15];
+    var v: i32 = mode_i16x16_valid[avail & (AVAIL_T + AVAIL_L + AVAIL_TL)];
+    // How much the picture changes from left to right and from top to bottom
+    var dx = abs(p00 - p01) + abs(p10 - p11) + abs(convert(i32, row8[0]) - row8[15]);
+    var dy = abs(p00 - p10) + abs(p01 - p11) + abs(convert(i32, p[8]) - row15[8]);
+
+    if (dx > 30 + 3 * dy && dy < (100 + 50 - qp)
+        ) && (v & 1) != 0 {
+        return 0;
+    } else if dy > 30 + 3 * dx && dx < (100 + 50 - qp) && (v & (1 << 1)) != 0 {
+        return 1;
+    } else {
+        return 2;
+    }
+}
+
+// Tries intra 16x16 prediction, and keeps it if it costs less than the best mode so far. The mode comes from a
+// heuristic, which gave slightly smaller files than the SAD of every mode.
+fn intra_choose_16x16(enc: Encoder*, left: Pixel*, top: Pixel*, avail: i32): void {
+    comptime if HME_SIMD {
+        intra_choose_16x16_simd(enc, left, top, avail);
+    } else {
+        intra_choose_16x16_plain(enc, left, top, avail);
+    }
+}
+
+// SIMD version: the difference to the prediction is measured without storing it; the prediction is stored only when the
+// mode wins
+[optimize(OptimizeNoInline)]
+fn intra_choose_16x16_simd(enc: Encoder*, left: Pixel*, top: Pixel*, avail: i32): void {
+    if enc.slice.type == SLICE_TYPE_P && enc.run_param.encode_speed >= 2 &&
+        enc.mb.cost <= g_lambda_i16_q4[enc.rc.qp] + mul_lambda(1, g_lambda_q4[enc.rc.qp]) {
+        return; // the penalties below are not less. Intra 4x4 needs the mode, but is not tried here.
+    }
+    enc.mb.i16.pred_mode_luma = intra_estimate_16x16(&enc.scratch.mb_pix_inp[0], 16, avail, enc.rc.qp);
+
+    var sad = simd_intra.intra_16x16_sad(&enc.scratch.mb_pix_inp[0], left, top, enc.mb.i16.pred_mode_luma);
+    if sad > 32767 {
+        return; // the 16-bit Hadamard transform of the DC coefficients would overflow
+    }
+    sad = sad + mul_lambda(bitsize_ue(enc.mb.i16.pred_mode_luma + 1), g_lambda_q4[enc.rc.qp]) // penalty for the mode
+        + g_lambda_i16_q4[enc.rc.qp];  // penalty for the kind of block
+
+    if sad < enc.mb.cost {
+        enc.mb.cost = sad;
+        enc.mb.type = 6;
+        intra_predict_16x16(enc.ptest, left, top, enc.mb.i16.pred_mode_luma);
+        var swap = enc.pbest;
+        enc.pbest = enc.ptest;
+        enc.ptest = swap;
+    }
+}
+
+// Scalar version
+[optimize(OptimizeNoInline)]
+fn intra_choose_16x16_plain(enc: Encoder*, left: Pixel*, top: Pixel*, avail: i32): void {
+    if enc.slice.type == SLICE_TYPE_P && enc.run_param.encode_speed >= 2 &&
+        enc.mb.cost <= g_lambda_i16_q4[enc.rc.qp] + mul_lambda(1, g_lambda_q4[enc.rc.qp]) {
+        return; // the penalties below are not less. Intra 4x4 needs the mode, but is not tried here.
+    }
+    enc.mb.i16.pred_mode_luma = intra_estimate_16x16(&enc.scratch.mb_pix_inp[0], 16, avail, enc.rc.qp);
+
+    var sad4: i32[4];
+    intra_predict_16x16(enc.ptest, left, top, enc.mb.i16.pred_mode_luma);
+    var sad = sad_mb_8x8(&enc.scratch.mb_pix_inp[0], 16, enc.ptest, &sad4[0]);
+    if sad > 32767 {
+        return; // the 16-bit Hadamard transform of the DC coefficients would overflow
+    }
+    sad = sad + mul_lambda(bitsize_ue(enc.mb.i16.pred_mode_luma + 1), g_lambda_q4[enc.rc.qp]) // penalty for the mode
+        + g_lambda_i16_q4[enc.rc.qp];  // penalty for the kind of block
+
+    if sad < enc.mb.cost {
+        enc.mb.cost = sad;
+        enc.mb.type = 6;
+        var swap = enc.pbest;
+        enc.pbest = enc.ptest;
+        enc.ptest = swap;
+    }
+}

@@ -1,0 +1,428 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Hostile calls to the exports of simd.wasm and scalar.wasm, at the level of WebAssembly: allocations of every awkward
+// size; video encoders of impossible sizes and rates, encoding before any input, in unknown pixel formats and with NaN,
+// infinite, negative and huge rates, and a stored frame of null; audio encoders of every awkward setting, fed samples
+// in every format, layout and byte order (and in formats that do not exist), from sources that do not fit or that
+// change midway, and after their end; a muxer given configurations and samples out of range. What the calls return
+// (sizes and results, whether a pointer is null and aligned, the SHA-256 of what they make) goes into a hash, which
+// must equal the recorded hash of the same flavor for the same calls (test/README.md, Recorded results; the flavors'
+// audio packets differ). Then a block freed twice and a muxer, an encoder and an audio encoder destroyed twice: the
+// second call must be ignored, not trap, and the module must still encode exactly as a fresh one does. (A heap that a
+// second free broke can also make a module loop forever.)
+// The modules are the package's, as npm would publish it; HME_HOSTILE_DIR=DIR takes DIR/simd.wasm and DIR/scalar.wasm
+// instead. HME_HOSTILE_RECORD=1 prints the hashes (and HME_HOSTILE_NOTES=1 the observations) instead of comparing.
+import tower;
+import library.js;
+import library.js.node;
+import library.js_async;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.package;
+
+var HostileSimd: u8* = "5bf89a082b9c3208226602eb3913ef6962f9fe04f28d166b46cad8d6e8bc6e0f";
+var HostileScalar: u8* = "1f8a40ec6ad131b0c71a554634fd1ee2326918dbda2ad75beaa52179210d4bc1";
+
+struct Hostile {
+    exports: JsValue;
+    notes: JsValue;   // the observations, in order
+    seed: u32;
+}
+
+// The module of a flavor (simd.wasm or scalar.wasm) that npm would publish, or the one in HME_HOSTILE_DIR.
+fn hostile_load(flavor: u8*): JsValue {
+    var path = js_undefined();
+    var given = js_process_env("HME_HOSTILE_DIR");
+    if !given.is_nullish() {
+        path = js_node_builtin("node:path").call2("join", given, js_text(flavor).call1("concat", js_literal(".wasm")));
+    } else {
+        path = package_require_resolve(text_equal(flavor, "simd") ? "h264-mp4-encoder/simd.wasm" : "h264-mp4-encoder/scalar.wasm");
+    }
+    var bytes = js_node_builtin("node:fs").call1("readFileSync", path).must();
+    var instance = wait(js_global("WebAssembly").call2("instantiate", bytes, js_object())).get("instance");
+    var exports = instance.get("exports");
+    if exports.get("_initialize").truthy() { exports.call0("_initialize").must(); }
+    return exports;
+}
+
+// exports[name](...arguments), or the text "trap" when it traps.
+fn Hostile_call(h: Hostile*, name: u8*, arguments: JsValue): JsValue {
+    var result = h.exports.get(name).call2("apply", js_null(), arguments);
+    if result.failed() {
+        js_exception();
+        return js_literal("trap");
+    }
+    return result;
+}
+
+fn hostile_args(values: f64*, count: usize): JsValue {
+    var list = js_array();
+    for (var i: usize = 0; i < count; i++) { list.push(js_number(values[i])); }
+    return list;
+}
+
+// exports[name](a) and exports[name](a, b), for the many calls on one handle.
+fn Hostile_call1(h: Hostile*, name: u8*, a: f64): JsValue { return h.call(name, hostile_args(&a, 1)); }
+fn Hostile_call2(h: Hostile*, name: u8*, a: f64, b: f64): JsValue {
+    var values: f64[2] = {a, b};
+    return h.call(name, hostile_args(&values[0], 2));
+}
+
+fn Hostile_note(h: Hostile*, text: JsValue): void { h.notes.push(text); }
+
+fn Hostile_note_value(h: Hostile*, what: u8*, value: JsValue): void {
+    h.note(js_text(what).call1("concat", js_literal("=")).call1("concat", js_global("String").invoke1(value)));
+}
+
+// A block of hme_alloc: null, or aligned to 64 bytes or not (its address is up to the allocator).
+fn Hostile_note_pointer(h: Hostile*, what: u8*, value: JsValue): void {
+    var text = "trap";
+    if value.is_number() {
+        var address = value.number();
+        text = address == 0.0 ? "null" : (convert(u64, address) % 64 == 0 ? "aligned" : "unaligned");
+    }
+    h.note(js_text(what).call1("concat", js_literal("=")).call1("concat", js_text(text)));
+}
+
+// A handle (an encoder, an audio encoder or a muxer): null or not.
+fn Hostile_note_handle(h: Hostile*, what: u8*, value: JsValue): void {
+    var text = "trap";
+    if value.is_number() {
+        text = value.number() == 0.0 ? "null" : "handle";
+    }
+    h.note(js_text(what).call1("concat", js_literal("=")).call1("concat", js_text(text)));
+}
+
+// A size that a call returned, and the SHA-256 of the bytes at `address` when it is positive.
+fn Hostile_note_made(h: Hostile*, what: u8*, size: JsValue, address: u8*, handle: f64): void {
+    h.note_value(what, size);
+    if size.is_number() && size.number() > 0.0 {
+        var at = h.call1(address, handle).number();
+        h.note(hostile_sha256(h.bytes(at, size.number())));
+    }
+}
+
+fn hostile_sha256(data: JsValue): JsValue {
+    return js_node_builtin("node:crypto").call1("createHash", js_literal("sha256")).call1("update", data).call1("digest", js_literal("hex"));
+}
+
+fn Hostile_bytes(h: Hostile*, address: f64, count: f64): JsValue {
+    return js_new3("Uint8Array", h.exports.get("memory").get("buffer"), js_number(address), js_number(count));
+}
+
+fn Hostile_next(h: Hostile*): u32 {
+    h.seed ^= h.seed << 13;
+    h.seed ^= h.seed >> 17;
+    h.seed ^= h.seed << 5;
+    return h.seed;
+}
+
+// `count` bytes of the generator at `address`.
+fn Hostile_fill(h: Hostile*, address: f64, count: u32): void {
+    var data = alloc(u8, convert(usize, count) + 1);
+    for (var i: u32 = 0; i < count; i++) { data[i] = convert(u8, h.next() % 256); }
+    h.bytes(address, convert(f64, count)).call1("set", js_bytes(data, convert(usize, count)));
+    free(data);
+}
+
+fn hostile_input_size(w: u32, h: u32, format: u32): u32 {
+    var bytes: u32 = format <= 1 ? 4 : (format >= 4 ? 3 : 0);
+    return bytes != 0 ? w * h * bytes : w * h + 2 * ((w + 1) / 2) * ((h + 1) / 2);
+}
+
+fn Hostile_allocations(h: Hostile*): void {
+    var sizes: f64[14] = {0.0, 1.0, 63.0, 64.0, 65.0, 4294967295.0, 4294967233.0, 4294967232.0, 4294967231.0, 4294967168.0,
+                          4294967040.0, 4294901760.0, 4026531840.0, 3221225472.0};
+    for (var i: usize = 0; i < 14; i++) {
+        var pointer = h.call1("hme_alloc", sizes[i]);
+        h.note_pointer("hme_alloc", pointer);
+        if pointer.is_number() && pointer.number() != 0.0 { h.call1("hme_free", pointer.number()); }
+    }
+    h.note_value("hme_free(0)", h.call1("hme_free", 0.0));
+}
+
+fn Hostile_creates(h: Hostile*): void {
+    var sizes: f64[22] = {0.0, 16.0, 16.0, 0.0, 8176.0, 16.0, 8177.0, 16.0, 16.0, 8177.0, 8176.0, 272.0, 8176.0, 288.0,
+                          4096.0, 4352.0, 4096.0, 4368.0, 4294967295.0, 2.0, 2.0, 4294967295.0};
+    for (var i: usize = 0; i < 11; i++) {
+        var arguments: f64[7] = {sizes[2 * i], sizes[2 * i + 1], 1.0, 0.0, 0.0, 30.0, 0.0};
+        var encoder = h.call("hme_encoder_create", hostile_args(&arguments[0], 7));
+        h.note_handle("hme_encoder_create", encoder);
+        if encoder.is_number() && encoder.number() != 0.0 { h.call1("hme_encoder_destroy", encoder.number()); }
+    }
+}
+
+fn Hostile_encoders(h: Hostile*): void {
+    var none = js_global("NaN").number();
+    var infinity = js_global("Infinity").number();
+    // gop, fps, kbps, matrix, denoise
+    var settings: f64[40] = {2147483648.0, 30.0, 0.0, 0.0, 0.0,  2147483647.0, 30.0, 0.0, 0.0, 0.0,  1.0, none, 0.0, 0.0, 0.0,
+                             1.0, -1.0, 0.0, 0.0, 0.0,  1.0, infinity, 0.0, 0.0, 0.0,  1.0, 5e-324, 0.0, 0.0, 0.0,
+                             1.0, 1e308, 4294967295.0, 7.0, 9.0,  1.0, 30.0, 1.0, 2.0, 1.0};
+    // speed, qp, kbps, fps, nalu bytes
+    var rates: f64[20] = {99.0, 99.0, 0.0, none, 4294967295.0,  0.0, 0.0, 4294967295.0, 1e-300, 1.0,
+                          5.0, 30.0, 100.0, -5.0, 16.0,  10.0, 51.0, 1.0, infinity, 0.0};
+    for (var s: usize = 0; s < 8; s++) {
+        var e = &settings[5 * s];
+        var arguments: f64[7] = {40.0, 24.0, e[0], e[4], e[3], e[1], e[2]};
+        var encoder = h.call("hme_encoder_create", hostile_args(&arguments[0], 7));
+        h.note_handle("create with hostile rates", encoder);
+        if !encoder.is_number() || encoder.number() == 0.0 { continue; }
+        var handle = encoder.number();
+        for (var f: u32 = 0; f < 8; f++) {
+            var format = convert(f64, f);
+            h.note_value("encode before input", h.call2("hme_encoder_encode", handle, format));
+            var input = h.call2("hme_encoder_input", handle, format);
+            h.note_pointer("input", input);
+            if !input.is_number() || input.number() == 0.0 { continue; }
+            h.fill(input.number(), hostile_input_size(40, 24, f > 5 ? 4 : f));
+            for (var r: usize = 0; r < 4; r++) {
+                var rate: f64[6] = {handle, rates[5 * r], rates[5 * r + 1], rates[5 * r + 2], rates[5 * r + 3], rates[5 * r + 4]};
+                h.call("hme_encoder_rate", hostile_args(&rate[0], 6));
+                h.note_made("encode", h.call2("hme_encoder_encode", handle, format), "hme_encoder_output", handle);
+                h.note_value("is_key", h.call1("hme_encoder_is_key", handle));
+            }
+            h.note_pointer("store in format 6", h.call2("hme_encoder_store", handle, 6.0));
+            h.note_value("encode_stored(null)", h.call2("hme_encoder_encode_stored", handle, 0.0));
+            h.call2("hme_encoder_begin_group", handle, 4294967295.0);
+        }
+        h.note_value("sps size", h.call1("hme_encoder_sps_size", handle));
+        h.call1("hme_encoder_destroy", handle);
+    }
+}
+
+// Encodes what an audio encoder holds until it asks for more samples (or at most `most` packets).
+fn Hostile_drain(h: Hostile*, audio: f64, most: u32): void {
+    for (var i: u32 = 0; i < most; i++) {
+        var size = h.call1("hme_audio_encode", audio);
+        h.note_made("packet", size, "hme_audio_output", audio);
+        if !size.is_number() || size.number() <= 0.0 { return; }
+        h.note_value("duration", h.call1("hme_audio_duration", audio));
+    }
+}
+
+fn Hostile_audio_stream(h: Hostile*, audio: f64, which: u32): void {
+    h.note_value("rate", h.call1("hme_audio_rate", audio));
+    h.note_value("channels", h.call1("hme_audio_channels", audio));
+    h.note_value("delay", h.call1("hme_audio_delay", audio));
+    h.note_made("config", h.call1("hme_audio_config_size", audio), "hme_audio_config", audio);
+    // Samples for 1500 frames of 8 channels of f64.
+    var block = h.call1("hme_alloc", 96000.0).number();
+    h.fill(block, 96000);
+    var early: f64[6] = {audio, block, 10.0, 2.0, 0.0, 0.0};
+    h.note_value("add before a source", h.call("hme_audio_add", hostile_args(&early[0], 6)));
+    h.note_value("packet before samples", h.call1("hme_audio_encode", audio));
+    // rate, channels, speakers
+    var unfit: f64[15] = {999.0, 2.0, 0.0,  1000001.0, 2.0, 0.0,  44100.0, 0.0, 0.0,  44100.0, 9.0, 0.0,  4294967295.0, 2.0, 0.0};
+    for (var i: usize = 0; i < 5; i++) {
+        var source: f64[4] = {audio, unfit[3 * i], unfit[3 * i + 1], unfit[3 * i + 2]};
+        h.note_value("source that does not fit", h.call("hme_audio_source", hostile_args(&source[0], 4)));
+    }
+    var rates: f64[7] = {44100.0, 48000.0, 8000.0, 1000.0, 1000000.0, 22050.0, 96000.0};
+    var speakers: f64[6] = {0.0, 3.0, 63.0, 4294967295.0, 1551.0, 0.0};
+    var frames: f64[5] = {0.0, 1.0, 17.0, 1000.0, 1500.0};
+    var layouts: f64[3] = {0.0, 1.0, 4294967295.0};
+    for (var pass: u32 = 0; pass < 6; pass++) {
+        var channels = 1 + h.next() % 8;
+        var mask = speakers[h.next() % 6];
+        if h.next() % 6 == 5 { mask = convert(f64, h.next()); }
+        var source: f64[4] = {audio, rates[(which + pass) % 7], convert(f64, channels), mask};
+        h.note_value("source", h.call("hme_audio_source", hostile_args(&source[0], 4)));
+        for (var k: u32 = 0; k < 3; k++) {
+            var format = convert(f64, h.next() % 11);
+            if h.next() % 20 == 0 { format = 4294967295.0; }
+            var add: f64[6] = {audio, block, frames[h.next() % 5], format, layouts[h.next() % 3], convert(f64, h.next() % 3)};
+            h.note_value("add", h.call("hme_audio_add", hostile_args(&add[0], 6)));
+            h.drain(audio, 64);
+        }
+    }
+    h.note_value("finish", h.call1("hme_audio_finish", audio));
+    h.note_value("finish again", h.call1("hme_audio_finish", audio));
+    var late: f64[6] = {audio, block, 10.0, 2.0, 0.0, 0.0};
+    h.note_value("add after the end", h.call("hme_audio_add", hostile_args(&late[0], 6)));
+    var source: f64[4] = {audio, 44100.0, 2.0, 0.0};
+    h.note_value("source after the end", h.call("hme_audio_source", hostile_args(&source[0], 4)));
+    h.drain(audio, 400);
+    h.note_value("packet after the last", h.call1("hme_audio_encode", audio));
+    h.call1("hme_free", block);
+}
+
+fn Hostile_audio(h: Hostile*): void {
+    // codec, rate, channels, bitrate
+    var creates: f64[64] = {2.0, 48000.0, 2.0, 128000.0,  4294967295.0, 48000.0, 2.0, 128000.0,  0.0, 999.0, 2.0, 128000.0,
+                            0.0, 1000001.0, 2.0, 128000.0,  0.0, 44100.0, 0.0, 128000.0,  0.0, 44100.0, 9.0, 128000.0,
+                            0.0, 44100.0, 4294967295.0, 128000.0,  1.0, 4294967295.0, 2.0, 96000.0,
+                            0.0, 1000.0, 1.0, 0.0,  0.0, 1000000.0, 8.0, 4294967295.0,  0.0, 88200.0, 4.0, 1.0,
+                            0.0, 96000.0, 7.0, 64000.0,  0.0, 7350.0, 6.0, 20000.0,  1.0, 8000.0, 3.0, 6000.0,
+                            1.0, 48000.0, 8.0, 4294967295.0,  1.0, 48000.0, 1.0, 0.0};
+    for (var c: u32 = 0; c < 16; c++) {
+        var audio = h.call("hme_audio_create", hostile_args(&creates[4 * c], 4));
+        h.note_handle("hme_audio_create", audio);
+        if !audio.is_number() || audio.number() == 0.0 { continue; }
+        h.audio_stream(audio.number(), c);
+        h.call1("hme_audio_destroy", audio.number());
+    }
+}
+
+fn Hostile_muxer(h: Hostile*): void {
+    var none = js_global("NaN").number();
+    var infinity = js_global("Infinity").number();
+    var muxer = h.call("hme_muxer_create", js_array()).number();
+    var config = h.call1("hme_alloc", 600.0).number();
+    h.fill(config, 600);
+    // width, height, matrix, sps bytes, pps bytes
+    var videos: f64[45] = {64.0, 48.0, 0.0, 3.0, 1.0,  64.0, 48.0, 0.0, 4.0, 0.0,  64.0, 48.0, 0.0, 257.0, 1.0,
+                           64.0, 48.0, 0.0, 4.0, 257.0,  65536.0, 48.0, 0.0, 4.0, 1.0,  64.0, 65536.0, 0.0, 4.0, 1.0,
+                           0.0, 0.0, 4294967295.0, 4.0, 1.0,  65535.0, 65535.0, 1.0, 256.0, 256.0,  64.0, 48.0, 2.0, 30.0, 8.0};
+    for (var i: usize = 0; i < 9; i++) {
+        var video: f64[8] = {muxer, videos[5 * i], videos[5 * i + 1], videos[5 * i + 2], config, videos[5 * i + 3], config + 300.0,
+                             videos[5 * i + 4]};
+        h.note_value("video", h.call("hme_muxer_video", hostile_args(&video[0], 8)));
+    }
+    // An OpusHead of 6 channels (mapping family 1) at config + 300.
+    var head: u8[27] = {79, 112, 117, 115, 72, 101, 97, 100, 1, 6, 56, 1, 128, 187, 0, 0, 0, 0, 1, 4, 2, 0, 4, 1, 2, 3, 5};
+    h.bytes(config + 300.0, 27.0).call1("set", js_bytes(&head[0], 27));
+    // codec, rate, channels, delay, config bytes (Opus reads the head)
+    var audios: f64[50] = {0.0, 0.0, 2.0, 1024.0, 2.0,  0.0, 262141.0, 2.0, 1024.0, 2.0,  0.0, 44100.0, 0.0, 1024.0, 2.0,
+                           0.0, 44100.0, 256.0, 1024.0, 2.0,  0.0, 44100.0, 2.0, 1024.0, 0.0,  2.0, 48000.0, 2.0, 312.0, 19.0,
+                           1.0, 48000.0, 6.0, 312.0, 26.0,  1.0, 48000.0, 2.0, 312.0, 27.0,  1.0, 48000.0, 6.0, 312.0, 27.0,
+                           0.0, 262140.0, 255.0, 4294967295.0, 100.0};
+    for (var i: usize = 0; i < 10; i++) {
+        var at = audios[5 * i] == 1.0 ? config + 300.0 : config;
+        var audio: f64[7] = {muxer, audios[5 * i], audios[5 * i + 1], audios[5 * i + 2], audios[5 * i + 3], at, audios[5 * i + 4]};
+        h.note_value("audio", h.call("hme_muxer_audio", hostile_args(&audio[0], 7)));
+    }
+    var video: f64[8] = {muxer, 64.0, 48.0, 1.0, config, 30.0, config + 300.0, 8.0};
+    h.note_value("video", h.call("hme_muxer_video", hostile_args(&video[0], 8)));
+    var audio: f64[7] = {muxer, 1.0, 48000.0, 6.0, 312.0, config + 300.0, 27.0};
+    h.note_value("audio", h.call("hme_muxer_audio", hostile_args(&audio[0], 7)));
+    // track, size, seconds, key
+    var samples: f64[56] = {0.0, 1000.0, 1.0 / 30.0, 1.0,  1.0, 300.0, 0.02, 0.0,  2.0, 10.0, 0.02, 0.0,  4294967295.0, 10.0, 0.02, 0.0,
+                            0.0, 2147483647.0, 1.0 / 30.0, 0.0,  0.0, 2147483648.0, 1.0 / 30.0, 0.0,  0.0, 4294967295.0, 1.0 / 30.0, 0.0,
+                            0.0, 10.0, none, 0.0,  0.0, 10.0, infinity, 0.0,  0.0, 10.0, -1.0 / 30.0, 0.0,  0.0, 10.0, 1e6, 0.0,
+                            0.0, 10.0, 999999.9, 4294967295.0,  1.0, 10.0, 5e-324, 1.0,  0.0, 0.0, 0.0, 2.0};
+    for (var round: u32 = 0; round < 3; round++) {
+        for (var i: usize = 0; i < 14; i++) {
+            var sample: f64[5] = {muxer, samples[4 * i], samples[4 * i + 1], samples[4 * i + 2], samples[4 * i + 3]};
+            h.note_value("sample", h.call("hme_muxer_sample", hostile_args(&sample[0], 5)));
+        }
+        h.note_made("fragment", h.call1("hme_muxer_fragment", muxer), "hme_muxer_output", muxer);
+    }
+    h.note_made("faststart", h.call1("hme_muxer_faststart", muxer), "hme_muxer_output", muxer);
+    h.note_made("init segment", h.call1("hme_muxer_init_segment", muxer), "hme_muxer_output", muxer);
+    h.call1("hme_muxer_destroy", muxer);
+    h.call1("hme_free", config);
+}
+
+// exports[name](handle) twice, as "name=<what it returned>" each time (undefined, or "trap" when it trapped).
+fn Hostile_twice_call(h: Hostile*, twice: JsValue, name: u8*, handle: f64): void {
+    for (var i: u32 = 0; i < 2; i++) {
+        var result = js_global("String").invoke1(h.call1(name, handle));
+        twice.push(js_text(name).call1("concat", js_literal("=")).call1("concat", result));
+    }
+}
+
+// A free and destroys done twice, of objects in use: what each call returns.
+fn Hostile_twice(h: Hostile*): JsValue {
+    var twice = js_array();
+    h.twice_call(twice, "hme_free", h.call1("hme_alloc", 5000.0).number());
+    var muxer = h.call("hme_muxer_create", js_array()).number();
+    for (var i: u32 = 0; i < 100; i++) {
+        var sample: f64[5] = {muxer, 0.0, 10.0, 1.0 / 30.0, 1.0};
+        h.call("hme_muxer_sample", hostile_args(&sample[0], 5));
+    }
+    h.twice_call(twice, "hme_muxer_destroy", muxer);
+    var arguments: f64[7] = {64.0, 48.0, 0.0, 0.0, 1.0, 30.0, 0.0};
+    var encoder = h.call("hme_encoder_create", hostile_args(&arguments[0], 7)).number();
+    h.fill(h.call2("hme_encoder_input", encoder, 2.0).number(), hostile_input_size(64, 48, 2));
+    h.call2("hme_encoder_encode", encoder, 2.0);
+    h.twice_call(twice, "hme_encoder_destroy", encoder);
+    var settings: f64[4] = {1.0, 48000.0, 2.0, 96000.0};
+    var audio = h.call("hme_audio_create", hostile_args(&settings[0], 4)).number();
+    var source: f64[4] = {audio, 44100.0, 2.0, 0.0};
+    h.call("hme_audio_source", hostile_args(&source[0], 4));
+    var samples = h.call1("hme_alloc", 8000.0).number();
+    h.fill(samples, 8000);
+    var add: f64[6] = {audio, samples, 2000.0, 2.0, 0.0, 0.0};
+    h.call("hme_audio_add", hostile_args(&add[0], 6));
+    h.call1("hme_audio_encode", audio);
+    h.call1("hme_free", samples);
+    h.twice_call(twice, "hme_audio_destroy", audio);
+    return twice.call1("join", js_literal(";"));
+}
+
+// Two encoders encoding in turn, an audio encoder and a muxer: memory that a double free left shared shows in the
+// bytes.
+fn hostile_encode_two(exports: JsValue): JsValue {
+    var h: Hostile = {exports: exports, notes: js_array(), seed: 7};
+    var arguments: f64[7] = {64.0, 48.0, 0.0, 0.0, 1.0, 30.0, 0.0};
+    var a = h.call("hme_encoder_create", hostile_args(&arguments[0], 7)).number();
+    var b = h.call("hme_encoder_create", hostile_args(&arguments[0], 7)).number();
+    var settings: f64[4] = {0.0, 44100.0, 2.0, 96000.0};
+    var audio = h.call("hme_audio_create", hostile_args(&settings[0], 4)).number();
+    var source: f64[4] = {audio, 44100.0, 2.0, 0.0};
+    h.call("hme_audio_source", hostile_args(&source[0], 4));
+    var muxer = h.call("hme_muxer_create", js_array()).number();
+    var samples = h.call1("hme_alloc", 11760.0).number();
+    for (var frame: u32 = 0; frame < 4; frame++) {
+        for (var which: u32 = 0; which < 2; which++) {
+            var encoder = which == 0 ? a : b;
+            var at = h.call2("hme_encoder_input", encoder, 2.0).number();
+            h.fill(at, hostile_input_size(64, 48, 2));
+            var size = h.call2("hme_encoder_encode", encoder, 2.0);
+            h.note_made("encode", size, "hme_encoder_output", encoder);
+            var sample: f64[5] = {muxer, 0.0, size.number(), 1.0 / 30.0, frame == 0 ? 1.0 : 0.0};
+            h.call("hme_muxer_sample", hostile_args(&sample[0], 5));
+        }
+        h.fill(samples, 11760);
+        var add: f64[6] = {audio, samples, 1470.0, 2.0, 0.0, 0.0};
+        h.note_value("add", h.call("hme_audio_add", hostile_args(&add[0], 6)));
+        h.drain(audio, 8);
+    }
+    h.call1("hme_audio_finish", audio);
+    h.drain(audio, 8);
+    h.note_made("faststart", h.call1("hme_muxer_faststart", muxer), "hme_muxer_output", muxer);
+    h.call1("hme_free", samples);
+    h.call1("hme_encoder_destroy", a);
+    h.call1("hme_encoder_destroy", b);
+    h.call1("hme_audio_destroy", audio);
+    h.call1("hme_muxer_destroy", muxer);
+    return h.notes.call1("join", js_literal(";"));
+}
+
+fn hostile_flavor(t: Test*): void {
+    var flavor: u8* = t.context == 0 ? "simd" : "scalar";
+    var h: Hostile = {exports: hostile_load(flavor), notes: js_array(), seed: 12345};
+    h.allocations();
+    h.creates();
+    h.encoders();
+    h.audio();
+    h.muxer();
+    var hash = hostile_sha256(h.notes.call1("join", js_literal(";")));
+    var twice = h.twice();
+    var after = hostile_encode_two(h.exports);
+    var fresh = hostile_encode_two(hostile_load(flavor));
+    if !js_process_env("HME_HOSTILE_RECORD").is_nullish() {
+        js_global("console").call2("log", js_text(flavor), hash);
+        if !js_process_env("HME_HOSTILE_NOTES").is_nullish() {
+            js_global("console").call1("log", h.notes.call1("join", js_literal("\n")));
+            js_global("console").call1("log", twice);
+        }
+        return;
+    }
+    assert_equal(hash, js_text(t.context == 0 ? HostileSimd : HostileScalar), js_literal("the recorded results"));
+    assert_ok_with(!twice.call1("includes", js_literal("trap")).truthy(),
+        js_literal("a free and destroys done twice, none of which may trap: ").call1("concat", twice));
+    assert_equal(after, fresh, js_literal("after a free and destroys done twice, the module encodes as a fresh one"));
+}
+
+fn register(): void {
+    if js_process_env("HME_HOSTILE_DIR").is_nullish() { package_open(); }
+    test("hostile calls to simd.wasm give the recorded results", hostile_flavor, 0);
+    test("hostile calls to scalar.wasm give the recorded results", hostile_flavor, 1);
+}
+
+export fn test_main(host: u32): u32 {
+    return run_test_file(host, register);
+}

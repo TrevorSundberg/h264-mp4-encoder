@@ -1,0 +1,74 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Darwin x86-64 and arm64. The Intel and Apple Silicon entry points choose
+// the matching 64-bit names for directory entries and file status.
+import tower;
+import library.bytes;
+import library.bytes_types;
+import library.vector;
+import library.libc;
+import system;
+import library.build_text;
+import system_posix;
+
+extern fn __error(): i32*;
+extern fn open(path: u8*, flags: i32): i32;
+extern fn creat(path: u8*, mode: u16): i32;
+extern fn mkdir(path: u8*, mode: u16): i32;
+extern fn _NSGetArgc(): i32*;
+extern fn _NSGetArgv(): u8***;
+extern fn _NSGetExecutablePath(output: u8*, capacity: u32*): i32;
+extern fn sysctlbyname(name: u8*, value: void*, size: usize*, input: void*, input_size: usize): i32;
+
+export fn posix_errno(): i32* { return __error(); }
+
+export fn platform_file_open(path: u8*, write: bool): i64 {
+    // creat avoids the stack-based variadic mode argument of open on Apple Silicon.
+    return convert(i64, write ? creat(path, 420) : open(path, 0));
+}
+
+export fn platform_directory_create(path: u8*): bool { return mkdir(path, 493) == 0 || system_error() == Exists; }
+
+fn macos_status(path: u8*, status: FileStatus*, inspect_link: function(i32, u8*, void*)): void {
+    status.kind = FileKind.Error;
+    status.size = 0;
+    var buffer: u64[32];
+    if inspect_link(path, bits(void*, &buffer[0])) != 0 {
+        if system_error() == Missing { status.kind = FileKind.Missing; }
+        return;
+    }
+    // Darwin struct stat64 has mode_t at offset 4 and off_t at offset 96.
+    var data = bits(u8*, &buffer[0]);
+    posix_status(status, convert(u32, *bits(u16*, data + 4)), buffer[12]);
+}
+
+export fn platform_arguments(arguments: vector(u8*)*): void {
+    var count = *_NSGetArgc();
+    var values = *_NSGetArgv();
+    for (var index = 1; index < count; index++) {
+        var copy: ByteBuffer = default;
+        if !bytes_assign_text(&copy, values[index], strlen(values[index])) || !vector_push(arguments, copy.data) { out_of_memory(); }
+    }
+}
+
+export fn platform_self(out: ByteBuffer*): bool {
+    var capacity: u32 = 256;
+    loop {
+        if !bytes_reserve(out, convert(usize, capacity)) { out_of_memory(); }
+        var previous = capacity;
+        if _NSGetExecutablePath(out.data, &capacity) == 0 {
+            out.length = strlen(out.data);
+            return true;
+        }
+        if capacity <= previous { return false; }
+    }
+}
+
+export fn platform_processors(): i32 {
+    var count: i32 = 1;
+    var size: usize = 4;
+    if sysctlbyname("hw.logicalcpu", bits(void*, &count), &size, null, 0) != 0 || count < 1 { return 1; }
+    return count;
+}
+
+export fn platform_name(): u8* { return "macos"; }

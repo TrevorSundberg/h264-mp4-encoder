@@ -1,0 +1,486 @@
+// Shared types and constants of the H.264 encoder.
+//
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md). Based on minih264, see THIRD_PARTY_LICENSES.md.
+//
+// Tower declares array dimensions innermost first: u16[42][2] is two rows of 42 values.
+import tower;
+
+// Build configuration
+
+// HME_SIMD (src/module/hme.tower) chooses between the SIMD and the scalar build of the whole module. Code that differs
+// chooses with `comptime if HME_SIMD`. Both builds give the same output.
+
+var H264E_ENABLE_DENOISE: bool = true;  // Built-in noise suppressor
+var MAX_LONG_TERM_FRAMES: i32 = 8;      // Max long-term frames count
+
+// API
+
+// Error codes
+var H264E_STATUS_SUCCESS: i32 = 0;
+var H264E_STATUS_BAD_ARGUMENT: i32 = 1;
+var H264E_STATUS_BAD_PARAMETER: i32 = 2;
+var H264E_STATUS_BAD_FRAME_TYPE: i32 = 3;
+var H264E_STATUS_SIZE_NOT_MULTIPLE_16: i32 = 4;
+var H264E_STATUS_SIZE_NOT_MULTIPLE_2: i32 = 5;
+var H264E_STATUS_BAD_LUMA_ALIGN: i32 = 6;
+var H264E_STATUS_BAD_LUMA_STRIDE: i32 = 7;
+var H264E_STATUS_BAD_CHROMA_ALIGN: i32 = 8;
+var H264E_STATUS_BAD_CHROMA_STRIDE: i32 = 9;
+
+// Frame types
+//   - A sequence must start with a key (IDR) frame.
+//   - P (predicted) frames are the smallest.
+//   - Droppable frames may be removed from the stream, for example to lower the frame rate.
+//   - Golden and recovery frames are for error recovery. They predict from a long-term reference, so they can be
+//     decoded when the sequence of P frames is interrupted. They act like key frames, but are smaller.
+//
+//   Type        Refers to   Saved as long-term  Saved as short-term
+//   ---------------------------------------------------------------
+//   Key (IDR) : N/A         Yes                 Yes                |
+//   Golden    : long-term   Yes                 Yes                |
+//   Recovery  : long-term   No                  Yes                |
+//   P         : short-term  No                  Yes                |
+//   Droppable : short-term  No                  No                 |
+//                                                                  |
+//   Example sequence:        K   P   P   G   D   P   R   D   K     |
+//   long-term reference       1K  1K  1K  4G  4G  4G  4G  4G  9K   |
+//                             /         \ /         \         /    |
+//   coded frame             1K  2P  3P  4G  5D  6P  7R  8D  9K     |
+//                             \ / \ / \   \ /   / \   \ /     \    |
+//   short-term reference      1K  2P  3P  4G  4G  6P  7R  7R  9K   |
+var H264E_FRAME_TYPE_DEFAULT: i32 = 0;      // Frame type set according to GOP size
+var H264E_FRAME_TYPE_KEY: i32 = 6;          // Random access point: SPS+PPS+Intra frame
+var H264E_FRAME_TYPE_I: i32 = 5;            // Intra frame: updates long & short-term reference
+var H264E_FRAME_TYPE_GOLDEN: i32 = 4;       // Use and update long-term reference
+var H264E_FRAME_TYPE_RECOVERY: i32 = 3;     // Use long-term reference, updates short-term reference
+var H264E_FRAME_TYPE_P: i32 = 2;            // Use and update short-term reference
+var H264E_FRAME_TYPE_DROPPABLE: i32 = 1;    // Use short-term reference, don't update anything
+var H264E_FRAME_TYPE_CUSTOM: i32 = 99;      // Application specifies reference frame
+
+// Parameters that hold for the life of an encoder
+struct CreateParams {
+    // Frame width: must be multiple of 16
+    width: i32;
+
+    // Frame height: must be multiple of 16
+    height: i32;
+
+    // Size of a group of pictures: the distance between key frames
+    // If 0: only the first frame is a key frame (infinite GOP)
+    // If 1: only intra frames
+    gop: i32;
+
+    // Size of the VBV (Video Buffering Verifier) in bytes. It also takes part in the choice of the level.
+    // If 0: no VBV model
+    vbv_size_bytes: i32;
+
+    // If set: write a frame that repeats the previous one when the VBV overflows
+    // If not set: ignore VBV overflow, the bitrate can exceed the target
+    vbv_overflow_empty_frame_flag: i32;
+
+    // If set: keep the minimum bitrate with filler data, so that the VBV does not underflow
+    // If not set: ignore VBV underflow, the bitrate can stay below the target
+    vbv_underflow_stuffing_flag: i32;
+
+    // If set: control the bitrate at every macroblock (closer to the target)
+    // If not set: control the bitrate at every frame (better quality)
+    fine_rate_control_flag: i32;
+
+    // If set: do not change the input, and allocate one more frame buffer
+    // If not set: reconstruct the picture in place of the input
+    const_input_flag: i32;
+
+    // If 0: golden, recovery and custom frames are not available
+    // If >0: the number of long-term reference pictures
+    max_long_term_reference_frames: i32;
+
+    reserved: i32;                  // Not used
+
+    // If set: temporal noise suppression
+    temporal_denoise_flag: i32;
+
+    sps_id: i32;
+
+    // Macroblock rate, used to choose the H.264 level. 0 means unknown.
+    macroblocks_per_second: f64;
+
+    // matrix_coefficients to signal in the VUI (1 = BT.709, 6 = BT.601), limited range.
+    // 0 writes no VUI.
+    vui_matrix: i32;
+}
+
+// The three planes of a YUV 4:2:0 picture (Y, U, V)
+struct YuvPlanes {
+    // First pixel of each plane
+    yuv: u8*[3];
+    // Distance between two rows of each plane
+    stride: i32[3];
+}
+
+// Parameters that may change with every frame
+struct RunParams {
+    // Trades quality for speed: 0 (best quality) to 10 (fastest). All values differ, except 7, which is the same as 6.
+    encode_speed: i32;
+
+    // Frame type: one of the H264E_FRAME_TYPE_* values
+    // If 0: chosen from the size of the group of pictures
+    frame_type: i32;
+
+    // Only for H264E_FRAME_TYPE_CUSTOM: the long-term reference to predict from [1..max_long_term_reference_frames]
+    //  0 = the previous frame (short-term)
+    // -1 = none: an IDR frame, which removes all long-term references
+    long_term_idx_use: i32;
+
+    // Only for H264E_FRAME_TYPE_CUSTOM: the long-term reference that this frame replaces
+    // [1..max_long_term_reference_frames]
+    //  0 = store it as the short-term reference
+    // -1 = do not store it (droppable)
+    long_term_idx_update: i32;
+
+    // Target size of the frame, usually bitrate / frame rate / 8
+    desired_frame_bytes: i32;
+
+    // Smallest quantizer, 10 is good quality
+    // Range: [10; qp_max]
+    qp_min: i32;
+
+    // Largest quantizer, 51 is very bad quality
+    // Range: [qp_min; 51]
+    qp_max: i32;
+
+    // A slice ends as soon as its NAL unit exceeds this size
+    // If 0: one slice per frame
+    desired_nalu_bytes: i32;
+
+    // Optional: called with each complete NAL unit
+    // Arguments: the NAL unit without start code, its size, the token
+    nalu_callback: function(void, u8*, i32, void*);
+
+    // Passed to both callbacks
+    nalu_callback_token: void*;
+
+    // Optional: called before each row of macroblocks to provide its pixels, with the same token. It points the planes
+    // of the input so that this row is where it would be in a whole picture. Not for the denoise filter.
+    row_callback: function(void, i32, YuvPlanes*, void*);
+}
+
+// Implementation types
+
+// Quantizer-dequantizer modes
+var QDQ_MODE_INTRA_4: i32 = 2;      // intra 4x4
+var QDQ_MODE_INTER: i32 = 8;        // inter
+var QDQ_MODE_INTRA_16: i32 = 8 + 1; // intra 16x16
+var QDQ_MODE_CHROMA: i32 = 4 + 1;   // chroma
+
+// Availability of the neighbors: top right, top left, left, top. The most used bits are the lowest, so that these masks
+// can index small tables.
+var AVAIL_TR: i32 = 8;
+var AVAIL_TL: i32 = 4;
+var AVAIL_L: i32 = 2;
+var AVAIL_T: i32 = 1;
+
+var Pixel: type = u8;
+
+// Bits in one word of the output bitstream
+var BS_BITS: i32 = 32;
+
+// Output bitstream
+struct BitStream {
+    shift: i32;                     // bit position in the cache
+    cache: u32;                     // bit cache
+    buf: u32*;                      // current position
+    origin: u32*;                   // initial position
+}
+
+// Motion vector, or width and height of a block
+//
+// Hot paths handle a point as one packed u32, with y in the high half (the layout in memory on a little-endian target):
+// Point_u32 and point_from_u32 convert.
+struct Point {
+    x: i16;                         // horizontal or width
+    y: i16;                         // vertical or height
+}
+
+// The packed representation of a point
+fn Point_u32(p: Point): u32 {
+    return (convert(u32, bits(u16, p.y)) << 16) | convert(u32, bits(u16, p.x));
+}
+
+// The point of a packed representation
+fn point_from_u32(value: u32): Point {
+    return { x: bits(i16, convert(u16, value & 0xFFFF)), y: bits(i16, convert(u16, value >> 16)) };
+}
+
+// p + offset, but a missing neighbor (null) stays null. An offset from null is undefined, and the optimizer may
+// conclude that such a pointer is valid: chroma at the picture edges was then predicted from garbage.
+fn pix_offset(p: Pixel*, offset: i32): Pixel* {
+    return p != null ? p + offset : null;
+}
+
+// Whether a neighbor is missing. The intra predictors also get small offsets from null, so the first 32 addresses
+// count as missing.
+fn is_null(p: Pixel*): bool {
+    return bits(usize, p) < 32;
+}
+
+// Rectangle
+struct Rectangle {
+    tl: Point;                      // top-left corner
+    br: Point;                      // bottom-right corner
+}
+
+// Quantized and dequantized representation of a 4x4 block
+struct QuantizedBlock {
+    qv: i16[16];                    // quantized coefficient
+    dq: i16[16];                    // dequantized
+}
+
+// What one macroblock has measured already, see search_part
+struct SadMemo {
+    key: u64;                       // macroblock number and vector
+    sads: u64;                      // four 16-bit SADs
+}
+
+// Working memory of the fractional motion search
+struct FractionalSearch {
+    key: u64;                       // whole-pixel vector and direction
+    sads: u64[7];                   // SADs of the fractional candidates
+    half: Pixel[256][3];            // without partitions: half-pel samples, and the two blocks whose average has won
+    a: Pixel*;
+    b: Pixel*;
+    a_stride: i32;
+}
+
+// Working memory for one macroblock
+struct Scratch {
+    mb_pix_inp: Pixel[256];         // Input MB (cached)
+    mb_pix_store: Pixel[4*256];     // Prediction variants
+    mb_pix_skip: Pixel[256];        // Skip prediction, so that it is never interpolated twice
+
+    // Quantized/dequantized
+    dcy: i16[16];                   // Y DC
+    qy: QuantizedBlock[16];         // Y 16x4x4 blocks
+
+    dcu: i16[16];                   // U DC: 4 used + align
+    qu: QuantizedBlock[4];          // U 4x4x4 blocks
+
+    dcv: i16[16];                   // V DC: 4 used + align
+    qv: QuantizedBlock[4];          // V 4x4x4 blocks
+
+    // Quantized DC:
+    quant_dc: i16[16];              // Y
+    quant_dc_u: i16[4];             // U
+    quant_dc_v: i16[4];             // V
+
+    nz_mask: u16;                   // Bit flags for non-zero 4x4 blocks
+
+    memo: SadMemo[256];             // SADs by the low bits of the vector (used by the SIMD build)
+}
+
+// State of the deblocking filter in a frame
+struct DeblockFilter {
+    // Motion vectors of the 4x4 blocks of the macroblock and of the blocks above and to the left:
+    // a 5x5 array without the top left cell
+    //     T0 T1 T2 T3
+    //  L0 i0 i1 i2 i3
+    //  L1 ...
+    //  ......
+    df_mv: Point[5*5 - 1];          // MV for current macroblock and neighbors
+    df_qp: u8*;                     // QP for current row of macroblocks
+    mb_type: i8*;                   // Macroblock type for current row of macroblocks
+    nzflag: u32;                    // Bit flags for non-zero 4x4 blocks (left neighbors)
+
+    // Entropy coding and deblocking keep their own flags, because deblocking ignores slice borders
+    df_nzflag: u8*;                 // Bit flags for non-zero 4x4 blocks (top neighbors), only 4 bits used
+}
+
+// Parameters of the deblocking filter for one macroblock
+struct DeblockParams {
+    strength32: u32[4*2];           // Strength for 4 columns and 4 rows
+    tc0: u8[16*2];                  // TC0 parameter for 4 columns and 4 rows
+    alpha: u8[2*2];                 // alpha for border/internals
+    beta: u8[2*2];                  // beta for border/internals
+}
+
+// The parts of Encoder
+
+struct SpsState {
+    pic_init_qp: i32;               // Initial QP
+}
+
+struct FrameState {
+    num: i32;                       // Frame number
+    nmbx: i32;                      // Frame width, macroblocks
+    nmby: i32;                      // Frame height, macroblocks
+    nmb: i32;                       // Number of macroblocks in frame
+    w: i32;                         // Frame width, pixels
+    h: i32;                         // Frame height, pixels
+    mv_limit: Rectangle;            // Frame MV limits = frame + border extension
+    mv_qpel_limit: Rectangle;       // Reduced MV limits for qpel interpolation filter
+    cropping_flag: i32;             // Cropping indicator
+}
+
+struct SliceState {
+    type: i32;                      // Current slice type (I/P)
+    start_mb_num: i32;              // # of 1st MB in the current slice
+}
+
+struct Intra16x16State {
+    pred_mode_luma: i32;            // Intra 16x16 prediction mode
+}
+
+struct MacroblockState {
+    x: i32;                         // MB x position (in MB's)
+    y: i32;                         // MB y position (in MB's)
+    num: i32;                       // MB number
+    skip_run: i32;                  // Skip run count
+
+    // Table 7-13 of the standard:
+    // -1 = skip, 0 = P16x16, 1 = P16x8, 2 = P8x16, 3 = P8x8, 5 = I4x4, >=6 = I16x16
+    type: i32;                      // MB type
+
+    i16: Intra16x16State;
+
+    i4x4_mode: i8[16];              // Intra 4x4 prediction modes
+
+    cost: i32;                      // Best coding cost
+    avail: i32;                     // Neighbor availability flags
+    mvd: Point[16];                 // Delta-MV for each 4x4 sub-part
+    mv: Point[16];                  // MV for each 4x4 sub-part
+
+    mv_skip_pred: Point;            // Skip MV predictor
+}
+
+// Rings of half-pel samples of the reference luma, with its stride (used by the SIMD build)
+struct HalfPelRings {
+    hor: Pixel*;
+    ver: Pixel*;
+    diag: Pixel*;
+    filled: u16*;                   // Row of macroblocks in every 16x16 tile, plus 1
+}
+
+// Offsets in a row of RateControlState.qdat, the constants of a QP (row 0 for luma, row 1 for chroma):
+//   0   quantizer and dequantizer of the coefficients in even rows and even columns
+//   2   the same for an even row and an odd column, or the reverse
+//   4   the same for odd rows and odd columns
+//   6   rounding for inter and intra blocks
+//   8   the two thresholds for inter blocks
+//   10  zero thresholds of 8 coefficients (two rows), from the first threshold
+//   18  zero thresholds of 8 coefficients, from the second one
+//   26  quantizers of 8 coefficients
+//   34  dequantizers of 8 coefficients
+var OFFS_RND_INTER: i32 = 6;
+var OFFS_THR_1_OFF: i32 = 10;
+var OFFS_THR_2_OFF: i32 = 18;
+var OFFS_QUANT_VECT: i32 = 26;
+var OFFS_DEQUANT_VECT: i32 = 34;
+
+struct RateControlState {
+    qp: i32;                        // Current QP
+    vbv_bits: i32;                  // Current VBV fullness, bits
+    qp_smooth: i32;                 // Averaged QP
+    dqp_smooth: i32;                // Adaptive QP adjustment, account for "compressibility"
+    max_dqp: i32;                   // Worst-case DQP, for long-term reference QP adjustment
+
+    bit_budget: i32;                // Frame bit budget
+    prev_qp: i32;                   // Previous MB QP
+    prev_err: i32;                  // Accumulated coded size error
+    stable_count: i32;              // Stable/not stable state machine
+
+    vbv_target_level: i32;          // Desired VBV fullness after frame encode
+    settled: i32;                   // dqp_smooth has been right once
+
+    qdat: u16[6 + 2 + 2 + 8 + 8 + 8 + 8][2]; // See OFFS_RND_INTER
+}
+
+// Speed/quality trade-off
+struct SpeedState {
+    disable_deblock: i32;           // Disable deblock filter flags
+}
+
+// The state that an encoder keeps from frame to frame
+struct Encoder {
+    param: CreateParams;            // Copy of create parameters
+    inp: YuvPlanes;                 // Input picture
+
+    sps: SpsState;
+    frame: FrameState;
+    slice: SliceState;
+    mb: MacroblockState;
+
+    ref: YuvPlanes;                 // Current reference picture
+    dec: YuvPlanes;                 // Reconstructed current macroblock
+    half: HalfPelRings;             // Used by the SIMD build
+    denoise: YuvPlanes;             // Noise suppression filter
+
+    lt_yuv: u8*[3][MAX_LONG_TERM_FRAMES];   // Long-term reference pictures
+    lt_used: u8[MAX_LONG_TERM_FRAMES];      // Long-term "used" flags
+
+    rc: RateControlState;
+
+    df: DeblockFilter;              // Deblock filter
+
+    speed: SpeedState;
+
+    most_recent_ref_frame_idx: i32; // Last updated long-term reference
+
+    // predictors contexts
+    mv_pred: Point*;                // MV for left&top 4x4 blocks
+    nnz: u8*;                       // Number of nonzero coefficients per 4x4 block for left&top
+    i4x4mode: i32*;                 // Intra 4x4 mode for left&top
+    top_line: Pixel*;               // left&top neighbor pixels
+
+    // output data
+    out: u8*;                       // Output data storage (in the scratch memory)
+    out_pos: u32;                   // Output byte position
+    bs: BitStream;                  // Output bit buffer
+
+    scratch: Scratch*;              // Pointer to scratch RAM
+    run_param: RunParams;           // Copy of run-time parameters
+
+    // Consecutive IDR frames must have different values of idr_pic_id
+    next_idr_pic_id: u8;
+
+    pbest: Pixel*;                  // Macroblock best predictor
+    ptest: Pixel*;                  // Macroblock predictor under test
+
+    mv_clusters: Point[2];          // MV clusterization for prediction
+    mv_before: Point*;              // Vectors of the previous picture, from the current macroblock on
+
+    // Flag to track short-term reference buffer, for MMCO 1 command
+    short_term_used: i32;
+}
+
+// Constants
+
+// Rate control takes into account that long-term references predict worse than short-term ones
+var H264E_RATE_CONTROL_GOLDEN_FRAMES: bool = true;
+
+var MIN_QP: i32 = 10;   // Minimum QP
+
+var MVPRED_MEDIAN: i32 = 1;
+var MVPRED_L: i32 = 2;
+var MVPRED_U: i32 = 3;
+var MVPRED_UR: i32 = 4;
+var MV_NA: i32 = 0x8000;    // Packed point that marks a vector that is not available
+
+var SLICE_TYPE_P: i32 = 0;
+var SLICE_TYPE_I: i32 = 2;
+
+var NNZ_NA: i32 = 64;
+
+var MAX_MV_CAND: i32 = 20;
+
+var STARTCODE_4BYTES: i32 = 4;
+
+// Tuning
+// Deblock alpha and beta offsets. The SIMD build does without them, and the slice header says that they are 0.
+var ALPHA_OFS: i32 = 0;
+var BETA_OFS: i32 = 0;
+
+var DQP_CHROMA: i32 = 0;    // Chroma delta QP
+
+var MV_RANGE: i32 = 32;         // Motion vector search range, pixels
+var MV_MAX_X: i32 = 2040;       // Longest horizontal vector, pixels: H.264 allows 2048, less room for the refinement
+var MV_GUARD: i32 = 14;         // How far vectors may point out of the frame, pixels
+var HALF_PEL_ROWS: i32 = 64;    // Rows of half-pel samples to keep, a power of two

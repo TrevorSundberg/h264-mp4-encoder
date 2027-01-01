@@ -1,0 +1,166 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The build compiles src/webgpu/shaders.tower into src/generated/webgpu_shaders.tower.
+// Each pair of entry points shares WGSL text. Passes select their pipeline with
+// pass_module(i).entry and reuse the module while pass_module(i).code stays the same.
+// The WGSL is independent of picture size. pass_constants supplies the dimensions.
+// Pass values index the tables below. encoder.tower defines the execution order.
+import tower;
+import library.float_vectors;
+import library.graphics.shader_module_info;
+import sizes;
+import .generated.webgpu_shaders as wgsl;
+
+enum Pass: u32 {
+    Convert, Swapped, Intra, Shrink, Still, Coarse, Spread, Search, Refine, Settle, Pick,
+    Luma, Chroma, Decide, Finish, Deblock, Pad, Measure, Write, Runs, Starts
+}
+
+fn pass_count(): usize { return 21; }
+
+fn pass_name(i: usize): u8* {
+    var names: u8*[21] = {
+        "convert", "swapped", "intra", "shrink", "still", "coarse", "spread", "search", "refine", "settle", "pick",
+        "luma", "chroma", "decide", "finish", "deblock", "pad", "measure", "write", "runs", "starts",
+    };
+    return i < 21 ? names[i] : "";
+}
+
+/// Whether macroblocks that need a search are listed in `moving`, so that the passes about motion run
+/// only for those (an indirect dispatch has one dimension). Without it, `still` does not exist.
+fn listed(width: u32, height: u32): bool {
+    var sizes = sizes_of(width, height);
+    return sizes.columns * sizes.rows <= 65535;
+}
+
+fn pass_used(i: usize, width: u32, height: u32): bool { return i < 21 && (i != convert(usize, Pass.Still) || listed(width, height)); }
+
+/// The WGSL entry point for each pass (`convert` and `swapped` share one, whose
+/// constant SWAPPED differs).
+var PassEntries: u32[21] = {
+    wgsl.ShaderEntryIndex.convert_picture, wgsl.ShaderEntryIndex.convert_picture, wgsl.ShaderEntryIndex.intra,
+    wgsl.ShaderEntryIndex.shrink, wgsl.ShaderEntryIndex.still, wgsl.ShaderEntryIndex.coarse, wgsl.ShaderEntryIndex.spread,
+    wgsl.ShaderEntryIndex.search_vectors, wgsl.ShaderEntryIndex.refine, wgsl.ShaderEntryIndex.settle,
+    wgsl.ShaderEntryIndex.pick, wgsl.ShaderEntryIndex.luma, wgsl.ShaderEntryIndex.chroma, wgsl.ShaderEntryIndex.decide,
+    wgsl.ShaderEntryIndex.finish, wgsl.ShaderEntryIndex.deblock, wgsl.ShaderEntryIndex.pad, wgsl.ShaderEntryIndex.measure,
+    wgsl.ShaderEntryIndex.write, wgsl.ShaderEntryIndex.runs, wgsl.ShaderEntryIndex.starts
+};
+
+fn pass_entry(i: usize): usize { return PassEntries[i]; }
+
+/// The generated WGSL and reflection data for this pass.
+fn pass_module(i: usize): ShaderModuleInfo { return wgsl.shader_module_at(pass_entry(i)); }
+
+/// The k-th buffer or texture that a pass uses: its binding number (fixed per buffer, see
+/// binding_buffer_name), and how the pass uses it.
+fn pass_binding(i: usize, k: usize): ShaderBindingInfo { return wgsl.shader_binding_at(pass_entry(i), k); }
+
+/// The k-th pipeline constant of a pass: its id in the WGSL (the key in a pipeline's constants).
+fn pass_override(i: usize, k: usize): ShaderOverrideInfo { return wgsl.shader_override_at(pass_entry(i), k); }
+
+/// Its name in the shader sources (for tests and messages).
+fn pass_constant_name(i: usize, k: usize): u8* {
+    return wgsl.shader_override_name(wgsl.shader_override_index(pass_entry(i), k));
+}
+
+/// The name of a binding number in the shaders (shader_common.tower): "texture" is the picture, "frame" and
+/// "wave" are the uniform buffers.
+fn binding_buffer_name(binding: u32): u8* {
+    var names: u8*[17] = {
+        "frame", "wave", "texture", "picture", "recon", "reference", "low", "levels", "blocks", "motion",
+        "search", "costs", "todo", "moving", "prints", "bits", "tables",
+    };
+    return binding < 17 ? names[binding] : "";
+}
+
+/// Workgroups to dispatch. For key frames, `intra` runs in waves instead (see encoder.tower), and in
+/// P frames the passes about motion and `intra` are dispatched indirectly when listed.
+fn pass_groups(i: usize, width: u32, height: u32): u32_2 {
+    var sizes = sizes_of(width, height);
+    var columns = sizes.columns;
+    var rows = sizes.rows;
+    var count = columns * rows;
+    var low_pad = LOW_PAD_PIXELS;
+    if i <= 1 { return {ceil_div(columns, 4), rows}; }
+    if i == convert(usize, Pass.Intra) { return {ceil_div(columns, 6) * rows, 1}; }
+    if i == convert(usize, Pass.Shrink) { return {ceil_div(columns + low_pad / 2, 8), ceil_div(rows * 4 + low_pad * 2, 8)}; }
+    if i == convert(usize, Pass.Still) { return {ceil_div(count, 64), 1}; }
+    if i == convert(usize, Pass.Coarse) { return {ceil_div(columns, 2), ceil_div(rows, 2)}; }
+    if i == convert(usize, Pass.Settle) { return {ceil_div(ceil_div(columns, 5) * rows, 64), 1}; }
+    if i == convert(usize, Pass.Luma) { return {ceil_div(count, 4), 1}; }
+    if i == convert(usize, Pass.Chroma) { return {ceil_div(count, 8), 1}; }
+    if i == convert(usize, Pass.Decide) { return {ceil_div(count, 16), 1}; }
+    if i == convert(usize, Pass.Finish) { return {ceil_div(count * 24, 64), 1}; }
+    if i == convert(usize, Pass.Pad) { return {ceil_div(luma_border(columns, rows) + chroma_border(columns, rows) * 2, 64), 1}; }
+    if i == convert(usize, Pass.Measure) || i == convert(usize, Pass.Write) { return {ceil_div(count, 2), 1}; }
+    if i == convert(usize, Pass.Runs) || i == convert(usize, Pass.Starts) { return {1, 1}; }
+    // spread, search, refine, pick, deblock: one workgroup for each macroblock
+    return {columns, rows};
+}
+
+// Words of the border that `pad` repeats around the reference, for luma and for each plane of chroma.
+fn border(words: u32, lines: u32, pad: u32): u32 { return (lines + pad * 2) * (pad / 2) + pad * 2 * words; }
+fn luma_border(columns: u32, rows: u32): u32 { return border(columns * 4, rows * 16, PAD_PIXELS); }
+fn chroma_border(columns: u32, rows: u32): u32 { return border(columns * 2, rows * 8, PAD_PIXELS / 2); }
+
+fn same_text(a: u8*, b: u8*): bool {
+    var i: usize = 0;
+    while a[i] != 0 && a[i] == b[i] { i++; }
+    return a[i] == b[i];
+}
+
+/// The values of all pipeline constants at a size (out has room for
+/// wgsl.shader_module_override_count(); a constant missing here stays -1).
+fn constant_values(width: u32, height: u32, color_space: u32, swapped: bool, out: f64*): void {
+    var sizes = sizes_of(width, height);
+    var columns = sizes.columns;
+    var rows = sizes.rows;
+    var count = columns * rows;
+    var ref_luma = columns * 4 + PAD_PIXELS / 2;
+    var ref_chroma = columns * 2 + PAD_PIXELS / 4;
+    var ref_rows = rows * 16 + PAD_PIXELS * 2;
+    for (var k: usize = 0; k < wgsl.shader_module_override_count(); k++) { out[k] = -1.0; }
+    out[wgsl.ShaderOverrideIndex.COLUMNS] = convert(f64, columns);
+    out[wgsl.ShaderOverrideIndex.ROWS] = convert(f64, rows);
+    out[wgsl.ShaderOverrideIndex.COUNT] = convert(f64, count);
+    out[wgsl.ShaderOverrideIndex.LUMA] = convert(f64, columns * 4);
+    out[wgsl.ShaderOverrideIndex.CHROMA] = convert(f64, columns * 2);
+    out[wgsl.ShaderOverrideIndex.U_AT] = convert(f64, count * 64);
+    out[wgsl.ShaderOverrideIndex.V_AT] = convert(f64, count * 80);
+    out[wgsl.ShaderOverrideIndex.REF_LUMA] = convert(f64, ref_luma);
+    out[wgsl.ShaderOverrideIndex.REF_CHROMA] = convert(f64, ref_chroma);
+    out[wgsl.ShaderOverrideIndex.REF_U] = convert(f64, ref_luma * ref_rows);
+    out[wgsl.ShaderOverrideIndex.REF_V] = convert(f64, ref_luma * ref_rows + ref_chroma * ref_rows / 2);
+    out[wgsl.ShaderOverrideIndex.LOW_WORDS] = convert(f64, columns + LOW_PAD_PIXELS / 2);
+    out[wgsl.ShaderOverrideIndex.LOW_ROWS] = convert(f64, rows * 4 + LOW_PAD_PIXELS * 2);
+    out[wgsl.ShaderOverrideIndex.MOVING_SQUARES] = convert(f64, 8 + count);
+    out[wgsl.ShaderOverrideIndex.PER_CHAIN] = convert(f64, ceil_div(columns, 6) * rows);
+    out[wgsl.ShaderOverrideIndex.LAST_X] = convert(f64, width - 1);
+    out[wgsl.ShaderOverrideIndex.LAST_Y] = convert(f64, height - 1);
+    out[wgsl.ShaderOverrideIndex.EVEN_WIDTH] = convert(f64, width + (width & 1));
+    out[wgsl.ShaderOverrideIndex.EVEN_HEIGHT] = convert(f64, height + (height & 1));
+    out[wgsl.ShaderOverrideIndex.SETTLE_SHARE] = convert(f64, ceil_div(columns, 5));
+    out[wgsl.ShaderOverrideIndex.SCAN_SHARE] = convert(f64, ceil_div(count, 1024) * 4);
+    out[wgsl.ShaderOverrideIndex.BITS_LIMIT] = convert(f64, sizes.buffers.bits * 8);
+    out[wgsl.ShaderOverrideIndex.LUMA_BORDER] = convert(f64, luma_border(columns, rows));
+    out[wgsl.ShaderOverrideIndex.CHROMA_BORDER] = convert(f64, chroma_border(columns, rows));
+    out[wgsl.ShaderOverrideIndex.LISTED] = count <= 65535 ? 1.0 : 0.0;
+    out[wgsl.ShaderOverrideIndex.SWAPPED] = swapped ? 1.0 : 0.0;
+    // The color matrix of src/color/yuv.tower: Matrix.Bt601 (0) or Matrix.Bt709 (1).
+    out[wgsl.ShaderOverrideIndex.MATRIX] = color_space == 0 ? 0.0 : 1.0;
+}
+
+/// The values of the pipeline constants of a pass, in the order of pass_override, into out (which
+/// has room for override_count values). Returns how many, or 0 when one has no value.
+fn pass_constants(i: usize, width: u32, height: u32, color_space: u32, out: f64*): usize {
+    var all: f64[64];
+    constant_values(width, height, color_space, i == convert(usize, Pass.Swapped), &all[0]);
+    var entry = pass_entry(i);
+    var count = wgsl.shader_module_at(entry).override_count;
+    for (var k: usize = 0; k < count; k++) {
+        var value = all[wgsl.shader_override_index(entry, k)];
+        if value < 0.0 { return 0; }
+        out[k] = value;
+    }
+    return count;
+}

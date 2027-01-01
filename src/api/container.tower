@@ -1,0 +1,1105 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Collects encoded samples and turns them into an MP4. The media bytes stay in JavaScript; the muxer only builds the
+// headers (the hme_muxer_* exports, src/mp4/muxer.tower). A sync encoder's container uses the muxer of the encoder's
+// core instance. A worker encoder has no core instance on the page: its container uses the muxer in the realm instance
+// (realm_native), so that the page needs no memory for it.
+import tower;
+import library.js;
+import library.bytes;
+import library.bytes_types;
+import library.vector;
+import js_helpers;
+import nullish_errors;
+import native;
+import loader;
+import settings;
+import audio;
+import .module.hme;
+
+// Seconds of one track before switching to the other, so that players need not seek.
+fn interleave_seconds(): f64 { return 0.5; }
+
+// The index of the rate in an AudioSpecificConfig, or -1. Only a number matches, as with Array.indexOf.
+fn aac_rate_index(rate: JsValue): i32 {
+    if rate.type() != JsType.Number { return -1; }
+    var number = rate.number();
+    var rates: f64[13] = {96000.0, 88200.0, 64000.0, 48000.0, 44100.0, 32000.0, 24000.0, 22050.0, 16000.0, 12000.0,
+        11025.0, 8000.0, 7350.0};
+    for (var i: i32 = 0; i < 13; i++) {
+        if rates[i] == number { return i; }
+    }
+    return -1;
+}
+
+struct Sample {
+    // A Uint8Array: a kept handle, the queue's while the sample is in one.
+    data: JsValue;
+    // Its length.
+    size: usize;
+    is_key: bool;
+    // Seconds; absent until the end for frames that follow `frameRate`.
+    duration: f64;
+    has_duration: bool;
+    // Track.Video or Track.Audio.
+    track: u32;
+}
+
+// A queue of samples, kept outside of the realm instance's memory, which never shrinks: nothing that grows with a video
+// stays there. Each sample is a record of SampleRecordBytes, as hme_muxer_samples reads them (hme.tower): its data's
+// handle, its size, its flags (SampleFlag) and its duration. The records are in a block, which goes with the encoder: in
+// the memory of the container's core instance (hme_alloc), so that the core records a whole list with one call
+// (record_all), or in a Uint8Array if the muxer is the realm instance's. New samples wait in `staged`, and records are
+// read into `cache`, a group at a time, so that no sample needs a call of its own: two buffers of the realm's memory of
+// 6 KB each, whatever the length of the video, freed with the queue. Groups of 256 made a non-fragmented finalize of 3000
+// frames 12% faster than groups of 32 and 64 (Node).
+struct Samples {
+    // The container's (see Container).
+    native: Native*;
+    // Whether the queue releases the handles of its samples (a list of copies does not).
+    owns: bool;
+    // The block: its address in the core's memory (0 before the first group), or a Uint8Array (kept) in the realm.
+    block: u32;
+    bytes: JsValue;
+    // How many records the block holds.
+    capacity: usize;
+    // Samples in the block, and in all (those after `written` are staged).
+    written: usize;
+    length: usize;
+    // Sum of the sizes, so that assembling the file needs only one pass over the records.
+    media_bytes: usize;
+    // StageCount records in the realm's memory, or null; the same for CacheCount records of the block, from
+    // `cache_first` on (`cache_count` of them).
+    staged: u8*;
+    cache: u8*;
+    cache_first: usize;
+    cache_count: usize;
+}
+
+var StageCount: usize = 256;
+var CacheCount: usize = 256;
+
+// Whether `native` is the realm instance itself: what this code allocates is then in the muxer's own memory.
+fn is_realm(native: Native*): bool { return native == realm_native(); }
+
+// An empty queue of a container of `native`.
+fn samples_new(native: Native*): Samples {
+    var list: Samples = default;
+    list.native = native;
+    list.owns = true;
+    list.bytes = js_undefined();
+    return list;
+}
+
+fn sample_write(sample: Sample*, record: u8*): void {
+    *bits(u32*, record) = sample.data.handle;
+    *bits(u32*, record + 4) = convert(u32, sample.size);
+    var flags: u32 = sample.is_key ? SampleFlag.Key : 0;
+    if sample.has_duration { flags |= SampleFlag.Duration; }
+    if sample.track == Track.Audio { flags |= SampleFlag.Audio; }
+    *bits(u32*, record + 8) = flags;
+    *bits(u32*, record + 12) = 0;
+    *bits(f64*, record + 16) = sample.duration;
+}
+
+fn sample_read(record: u8*, sample: Sample*): void {
+    sample.data = {handle: *bits(u32*, record)};
+    sample.size = convert(usize, *bits(u32*, record + 4));
+    var flags = *bits(u32*, record + 8);
+    sample.is_key = (flags & SampleFlag.Key) != 0;
+    sample.has_duration = (flags & SampleFlag.Duration) != 0;
+    sample.track = (flags & SampleFlag.Audio) != 0 ? Track.Audio : Track.Video;
+    sample.duration = *bits(f64*, record + 16);
+}
+
+// The bytes of `count` records of the block, from record `first` on: a Uint8Array for the next operation only, as the
+// core's memory may grow.
+fn samples_view(list: Samples*, first: usize, count: usize): JsValue {
+    var at = first * SampleRecordBytes;
+    var size = count * SampleRecordBytes;
+    if is_realm(list.native) { return list.bytes.call2("subarray", js_usize(at), js_usize(at + size)); }
+    return list.native.view(list.block + convert(u32, at), size);
+}
+
+// Writes `count` records at `records` to the block, from record `first` on.
+fn samples_write(list: Samples*, first: usize, records: u8*, count: usize): bool {
+    return samples_view(list, first, count).call1("set", js_bytes_view(records, count * SampleRecordBytes)).ok();
+}
+
+// Copies `count` records of the block of `from`, from record `first` on, to record `at` of the block of `to`, which may be
+// the same (Uint8Array.set allows overlap).
+fn samples_copy_records(from: Samples*, first: usize, count: usize, to: Samples*, at: usize): bool {
+    return count == 0 || samples_view(to, at, count).call1("set", samples_view(from, first, count)).ok();
+}
+
+fn samples_free_block(list: Samples*): bool {
+    if is_realm(list.native) {
+        list.bytes.release();
+        return true;
+    }
+    return list.block == 0 || list.native.free(list.block);
+}
+
+// A block with room for `count` records. False with "Out of memory", the engine's error or the core's trap pending.
+fn samples_reserve(list: Samples*, count: usize): bool {
+    if count <= list.capacity { return true; }
+    var grown = *list;
+    grown.capacity = list.capacity < 16 ? 16 : list.capacity * 2;
+    while grown.capacity < count { grown.capacity *= 2; }
+    var size = grown.capacity * SampleRecordBytes;
+    if is_realm(list.native) {
+        grown.bytes = js_new1("Uint8Array", js_usize(size)).keep();
+        if grown.bytes.failed() { return false; }
+    } else {
+        grown.block = list.native.alloc(size);
+        if grown.block == 0 {
+            if !js_pending() { out_of_memory(); }
+            return false;
+        }
+    }
+    if !samples_copy_records(list, 0, list.written, &grown, 0) {
+        var error = js_exception();
+        samples_free_block(&grown);
+        js_exception();
+        js_throw(error);
+        return false;
+    }
+    var freed = samples_free_block(list);
+    *list = grown;
+    return freed;
+}
+
+// Writes the staged samples to the block.
+fn samples_flush(list: Samples*): bool {
+    var count = list.length - list.written;
+    if count == 0 { return true; }
+    if !samples_reserve(list, list.length) || !samples_write(list, list.written, list.staged, count) { return false; }
+    list.written = list.length;
+    return true;
+}
+
+// The record of sample `index` (below length), valid until the next change of the queue. Null if reading failed.
+fn samples_record(list: Samples*, index: usize): u8* {
+    if index >= list.written { return list.staged + (index - list.written) * SampleRecordBytes; }
+    if list.cache_count != 0 && index >= list.cache_first && index < list.cache_first + list.cache_count {
+        return list.cache + (index - list.cache_first) * SampleRecordBytes;
+    }
+    if list.cache == null {
+        list.cache = alloc(u8, CacheCount * SampleRecordBytes);
+        if list.cache == null { return null; }
+    }
+    var count = list.written - index < CacheCount ? list.written - index : CacheCount;
+    var records = samples_view(list, index, count);
+    if records.failed() {
+        list.cache_count = 0;
+        return null;
+    }
+    records.read_bytes(0, list.cache, count * SampleRecordBytes);
+    list.cache_first = index;
+    list.cache_count = count;
+    return list.cache;
+}
+
+// Sample `index` (below length); its handle stays the queue's. False if reading failed (pending).
+fn Samples_get(list: Samples*, index: usize, sample: Sample*): bool {
+    var record = samples_record(list, index);
+    if record == null { return false; }
+    sample_read(record, sample);
+    return true;
+}
+
+// Adds `sample`, whose kept handle the queue takes over. False if memory ran out.
+fn Samples_push(list: Samples*, sample: Sample*): bool {
+    if list.staged == null {
+        list.staged = alloc(u8, StageCount * SampleRecordBytes);
+        if list.staged == null { return false; }
+    }
+    if list.length - list.written == StageCount && !samples_flush(list) {
+        js_exception();
+        return false;
+    }
+    sample_write(sample, list.staged + (list.length - list.written) * SampleRecordBytes);
+    list.length++;
+    list.media_bytes += sample.size;
+    return true;
+}
+
+// Gives sample `index` other data (a kept handle, which the queue takes over) of `size` bytes, and lets go of the old.
+fn Samples_set_data(list: Samples*, index: usize, data: JsValue, size: usize): bool {
+    var sample: Sample = default;
+    if !Samples_get(list, index, &sample) { return false; }
+    if list.owns { sample.data.release(); }
+    list.media_bytes = list.media_bytes - sample.size + size;
+    sample.data = data;
+    sample.size = size;
+    if index >= list.written {
+        sample_write(&sample, list.staged + (index - list.written) * SampleRecordBytes);
+        return true;
+    }
+    // Samples_get left the record in the cache: it changes there and in the block.
+    var record = list.cache + (index - list.cache_first) * SampleRecordBytes;
+    sample_write(&sample, record);
+    if samples_write(list, index, record, 1) { return true; }
+    list.cache_count = 0;
+    return false;
+}
+
+// Lets go of every sample; the queue can be used again.
+fn Samples_dispose(list: Samples*): void {
+    if list.length == 0 && list.capacity == 0 && list.staged == null && list.cache == null { return; }
+    // It runs where the caller's exception may be pending (a deferred dispose): that one stays pending.
+    var pending = js_pending();
+    var error = pending ? js_exception() : js_undefined();
+    if list.owns {
+        var sample: Sample = default;
+        for (var i: usize = 0; i < list.length; i++) {
+            if Samples_get(list, i, &sample) { sample.data.release(); }
+        }
+    }
+    samples_free_block(list);
+    js_exception();
+    if pending { js_throw(error); }
+    free(list.staged);
+    free(list.cache);
+    var owns = list.owns;
+    *list = samples_new(list.native);
+    list.owns = owns;
+}
+
+// Copies of the samples of `from` at the end of `to`, each with a handle of its own.
+fn Samples_copy(from: Samples*, to: Samples*): bool {
+    var sample: Sample = default;
+    for (var i: usize = 0; i < from.length; i++) {
+        if !Samples_get(from, i, &sample) { return false; }
+        sample.data = sample.data.dup().keep();
+        if !Samples_push(to, &sample) {
+            sample.data.release();
+            return false;
+        }
+    }
+    return true;
+}
+
+// Moves the first `count` samples of `from` (`size` media bytes) to the end of `to`, with their handles.
+// Both are queues of one container.
+fn Samples_move_front(from: Samples*, count: usize, size: usize, to: Samples*): bool {
+    if count == 0 { return true; }
+    if !samples_flush(from) || !samples_flush(to) || !samples_reserve(to, to.length + count) { return false; }
+    if !samples_copy_records(from, 0, count, to, to.written) || !samples_copy_records(from, count, from.written - count, from, 0) {
+        return false;
+    }
+    to.written += count;
+    to.length += count;
+    to.media_bytes += size;
+    from.written -= count;
+    from.length -= count;
+    from.media_bytes -= size;
+    from.cache_count = 0;
+    to.cache_count = 0;
+    return true;
+}
+
+enum AudioSource: u32 { None, Sounds, Chunks }
+
+struct Container {
+    // The encoder's handle on its settings, which it need not keep between two calls. Read live, so `frameRate` counts
+    // as it is when the headers are written.
+    settings: JsValue*;
+    // The instance whose muxer builds the headers: the encoder's core instance, or the realm instance (realm_native).
+    native: Native*;
+    // The hme_muxer in that instance's memory.
+    muxer: u32;
+    video: Samples;
+    audio: Samples;
+    // A copy of the declared track (kept), failed while there is none.
+    audio_track: JsValue;
+    // Seconds in a chunk, given what it says about itself: Opus packets say it in their first bytes;
+    // AAC has 1024 samples, unless a chunk of another variant knows better.
+    chunk_is_opus: bool;
+    chunk_is_plain: bool;
+    chunk_standard: f64;
+    // The SoundTrack object if the header describes what our own encoder makes (kept), failed otherwise.
+    sound_track: JsValue;
+    // What was added so far.
+    kind: AudioSource;
+    audio_failed: bool;
+    has_video: bool;
+    // The parameter sets in use, as they are stored in samples.
+    sets: ByteBuffer;
+    sets_in_samples: bool;
+    started: bool;
+    // Seconds in the fragments so far.
+    video_time: f64;
+    audio_time: f64;
+    // The flag of its encoder that onData has the settings (settings.tower), or null.
+    exposed: bool*;
+    // While finish writes a file without onData, frameRate if it is a number: nothing can change it meanwhile.
+    frame_rate: f64;
+    has_frame_rate: bool;
+}
+
+// Null with "Out of memory" pending.
+fn container_create(native: Native*, settings: JsValue*): Container* {
+    var created = native.call0("hme_muxer_create");
+    if created.failed() { return null; }
+    var muxer = native_u32(created);
+    if muxer == 0 {
+        out_of_memory();
+        return null;
+    }
+    var container = alloc(Container, 1);
+    if container == null {
+        native.call1("hme_muxer_destroy", muxer);
+        out_of_memory();
+        return null;
+    }
+    *container = default;
+    container.settings = settings;
+    container.native = native;
+    container.muxer = muxer;
+    container.video = samples_new(native);
+    container.audio = samples_new(native);
+    return container;
+}
+
+// A call of an hme_muxer_* export with the muxer as its first argument, then up to 7 numbers.
+// The result: an i32 (a size or a negative Status), failed if the muxer trapped.
+fn mux_call(container: Container*, name: u8*, arguments: JsValue*, count: usize): JsValue {
+    if count == 0 { return container.native.call1(name, container.muxer); }
+    var all: JsValue[8] = default;
+    all[0] = js_u32(container.muxer);
+    for (var i: usize = 0; i < count; i++) { all[i + 1] = arguments[i]; }
+    return container.native.invoke(name, &all[0], count + 1);
+}
+
+fn check_mux(result: JsValue): JsValue {
+    if result.failed() { return result; }
+    var status = native_i32(result);
+    if status >= 0 { return js_undefined(); }
+    if status == Status.ErrorMemory { return out_of_memory(); }
+    return js_throw_error(JsErrorKind.Error, "The video is too large, or its settings are not valid in an MP4");
+}
+
+fn duration_of(container: Container*, sample: Sample*): f64 {
+    if sample.has_duration { return sample.duration; }
+    if container.has_frame_rate { return 1.0 / container.frame_rate; }
+    return 1.0 / (*container.settings).get_number("frameRate");
+}
+
+fn record(container: Container*, track: u32, sample: Sample*): JsValue {
+    var arguments: JsValue[4] = {js_u32(track), js_usize(sample.size), js_number(duration_of(container, sample)),
+        js_int(sample.is_key ? 1 : 0)};
+    return check_mux(mux_call(container, "hme_muxer_sample", &arguments[0], 4));
+}
+
+// frameRate for a batch, if no caller's code can change it while the samples are recorded: the settings' own data property,
+// holding a number. Anything else (an object with a valueOf, a string, an accessor that the caller put on the settings,
+// which onData gets as `this`) is read again for each sample.
+fn batch_frame_rate(container: Container*, rate: f64*): bool {
+    // A separate core from an earlier release may have only hme_muxer_sample. Use the per-sample path for it.
+    if !container.native.exports.get("hme_muxer_samples").is_function() { return false; }
+    var descriptor = js_global("Object").call2("getOwnPropertyDescriptor", *container.settings, js_literal("frameRate"));
+    if descriptor.failed() {
+        js_exception();
+        return false;
+    }
+    if descriptor.is_undefined() { return false; }
+    var value = descriptor.get("value");
+    if value.type() != JsType.Number { return false; }
+    *rate = value.number();
+    return true;
+}
+
+// Records every sample of `list` in order, as record() would one by one, but with one call of the core, or one for each
+// group in the realm: hme_muxer_samples reads the records where they are. `seconds` is the duration of a sample without
+// its own (1 / frameRate, from batch_frame_rate). `recorded` gets how many were recorded. If the muxer refuses a sample,
+// record() gets it once more: the muxer refuses it again, changing nothing, and record() returns the error with its
+// message.
+fn record_all(container: Container*, list: Samples*, seconds: f64, recorded: usize*): JsValue {
+    *recorded = 0;
+    var in_realm = is_realm(container.native);
+    if !in_realm && !samples_flush(list) { return js_failed(); }
+    while *recorded < list.length {
+        var at = list.block + convert(u32, *recorded * SampleRecordBytes);
+        var count = list.length - *recorded;
+        if in_realm {
+            // The staged samples, or the group of the block that samples_record reads into this instance's memory.
+            var records = samples_record(list, *recorded);
+            if records == null { return js_failed(); }
+            at = convert(u32, bits(usize, records));
+            if *recorded < list.written { count = list.cache_first + list.cache_count - *recorded; }
+        }
+        var arguments: JsValue[3] = {js_u32(at), js_usize(count), js_number(seconds)};
+        var done = mux_call(container, "hme_muxer_samples", &arguments[0], 3);
+        if done.failed() { return done; }
+        var taken = convert(usize, native_i32(done));
+        *recorded += taken;
+        if taken == count { continue; }
+        var sample: Sample = default;
+        if !Samples_get(list, *recorded, &sample) { return js_failed(); }
+        var again = record(container, sample.track, &sample);
+        if again.failed() { return again; }
+        *recorded += 1;
+    }
+    return js_undefined();
+}
+
+// The header that the muxer built (`header_size` bytes, or an error), followed by the media (or nothing).
+fn assemble(container: Container*, header: JsValue, media: Samples*): JsValue {
+    var checked = check_mux(header);
+    if checked.failed() { return checked; }
+    var header_size = native_i32(header);
+    var count = media == null ? 0 : media.length;
+    var total = convert(usize, header_size) + (media == null ? 0 : media.media_bytes);
+    var file = js_new1("Uint8Array", js_usize(total));
+    if file.failed() { return file; }
+    var output = mux_call(container, "hme_muxer_output", null, 0);
+    if output.failed() { return output; }
+    file.call1("set", container.native.view(native_u32(output), convert(usize, header_size)));
+    // The file's own set, bound to it once and called directly: no lookup of "set" for each sample.
+    var put = file.get("set").call1("bind", file);
+    if put.failed() { return put; }
+    var at = convert(usize, header_size);
+    var sample: Sample = default;
+    for (var i: usize = 0; i < count; i++) {
+        if !Samples_get(media, i, &sample) { return js_failed(); }
+        put.invoke2(sample.data, js_usize(at));
+        at += sample.size;
+    }
+    return file;
+}
+
+// The two calls of onData as text: JavaScriptCore quotes it in its TypeError when onData is not a function.
+fn init_segment_call(): u8* { return "settings.onData(assemble(native.hme_muxer_init_segment, []))"; }
+fn fragment_call(): u8* { return "settings.onData(assemble(native.hme_muxer_fragment, samples.map((sample) => sample.data)))"; }
+
+// settings.onData(piece), called as a method of the settings; `call` is its text.
+fn deliver(container: Container*, piece: JsValue, call: u8*): JsValue {
+    if piece.failed() { return piece; }
+    var settings = *container.settings;
+    var on_data = settings.get("onData");
+    if on_data.failed() { return on_data; }
+    if !on_data.is_function() { return js_throw(not_function_error("settings.onData", on_data, call)); }
+    if container.exposed != null { *container.exposed = true; }
+    var arguments: JsValue[1] = {piece};
+    var result = on_data.invoke_with(settings, &arguments[0], 1);
+    // A trap in a call that onData made of the encoder leaves the handle of that call here.
+    *container.settings = settings;
+    return result.failed() ? result : js_undefined();
+}
+
+// Whether recording the queued frames can run the caller's code: duration_of converts frameRate for a frame that
+// follows it, and an object converts with its valueOf.
+fn records_run_code(container: Container*): bool {
+    var sample: Sample = default;
+    for (var i: usize = 0; i < container.video.length; i++) {
+        if Samples_get(&container.video, i, &sample) && !sample.has_duration {
+            var type = (*container.settings).get("frameRate").type();
+            return type == JsType.Object || type == JsType.Function;
+        }
+    }
+    return false;
+}
+
+// Recording failed: the samples go back into the queue, followed by what the caller's code added meanwhile, so that
+// finalize may be called again.
+fn put_back(container: Container*, pictures: Samples*): void {
+    // The record's exception is pending, and stays so.
+    var pending = js_pending();
+    var error = pending ? js_exception() : js_undefined();
+    if Samples_move_front(&container.video, container.video.length, container.video.media_bytes, pictures) {
+        Samples_dispose(&container.video);
+        container.video = *pictures;
+        *pictures = samples_new(container.native);
+    }
+    js_exception();
+    if pending { js_throw(error); }
+}
+
+// Delivers one fragment. Its sound ends with its pictures, except in the last one. The caller's code runs in deliver
+// (onData) and may run in duration_of (a frameRate with a valueOf); it may add frames and sounds, or deliver fragments
+// itself, so nothing here holds a pointer into the queues across it, and each step reads the queues again.
+fn flush_fragment(container: Container*, is_last: bool): JsValue {
+    if container.audio_failed { return out_of_memory(); }
+    if !container.has_video || (container.video.length == 0 && container.audio.length == 0) { return js_undefined(); }
+    if !container.started {
+        container.started = true;
+        var delivered = deliver(container, assemble(container, mux_call(container, "hme_muxer_init_segment", null, 0), null), init_segment_call());
+        if delivered.failed() { return delivered; }
+    }
+    var sample: Sample = default;
+    for (var i: usize = 0; i < container.video.length; i++) {
+        if !Samples_get(&container.video, i, &sample) { return js_failed(); }
+        var before = container.video_time;
+        container.video_time = before + duration_of(container, &sample);
+    }
+    var count: usize = 0;
+    var size: usize = 0;
+    while count < container.audio.length && (is_last || container.audio_time < container.video_time) {
+        if !Samples_get(&container.audio, count, &sample) { return js_failed(); }
+        container.audio_time += sample.duration;
+        size += sample.size;
+        count++;
+    }
+    // These sounds are out of the queue from here on.
+    var sounds = samples_new(container.native);
+    defer Samples_dispose(&sounds);
+    if !Samples_move_front(&container.audio, count, size, &sounds) { return js_pending() ? js_failed() : out_of_memory(); }
+    var pictures = samples_new(container.native);
+    defer Samples_dispose(&pictures);
+    // If the caller's code can run while the samples are recorded, it may add or flush frames itself: these samples
+    // then stay in the queue until they are recorded, and the fragment gets copies.
+    var copied = records_run_code(container);
+    if copied {
+        if !Samples_copy(&container.video, &pictures) { return js_pending() ? js_failed() : out_of_memory(); }
+    } else {
+        pictures = container.video;
+        container.video = samples_new(container.native);
+    }
+    // All pictures, then all sounds: with one call of the core for each list when no caller's code can run meanwhile.
+    var rate: f64 = 0.0;
+    if !copied && batch_frame_rate(container, &rate) {
+        var count: usize = 0;
+        var recorded = record_all(container, &pictures, 1.0 / rate, &count);
+        if recorded.ok() { recorded = record_all(container, &sounds, 1.0 / rate, &count); }
+        if recorded.failed() {
+            put_back(container, &pictures);
+            return recorded;
+        }
+    } else {
+        for (var i: usize = 0; i < pictures.length; i++) {
+            var recorded = Samples_get(&pictures, i, &sample) ? record(container, Track.Video, &sample) : js_failed();
+            if recorded.failed() {
+                if !copied { put_back(container, &pictures); }
+                return recorded;
+            }
+        }
+        for (var i: usize = 0; i < sounds.length; i++) {
+            var recorded = Samples_get(&sounds, i, &sample) ? record(container, Track.Audio, &sample) : js_failed();
+            if recorded.failed() {
+                if !copied { put_back(container, &pictures); }
+                return recorded;
+            }
+        }
+    }
+    // The recorded samples leave the queue, and so does what the caller's code added meanwhile.
+    Samples_dispose(&container.video);
+    // The order hme_muxer_fragment prescribes: all video samples, then all sounds.
+    if !Samples_move_front(&sounds, sounds.length, sounds.media_bytes, &pictures) { return js_pending() ? js_failed() : out_of_memory(); }
+    var fragment = assemble(container, mux_call(container, "hme_muxer_fragment", null, 0), &pictures);
+    if fragment.failed() { return fragment; }
+    return deliver(container, fragment, fragment_call());
+}
+
+// A new Uint8Array of the parameter sets followed by `data`.
+fn join_sets(container: Container*, data: JsValue, size: usize): JsValue {
+    var joined = js_new1("Uint8Array", js_usize(container.sets.length + size));
+    joined.call2("set", js_bytes_view(container.sets.data, container.sets.length), js_int(0));
+    joined.call2("set", data, js_usize(container.sets.length));
+    return joined;
+}
+
+// Where the muxer finds `size` bytes at `data` for a call: there, if it is the realm instance's, else in a copy in the
+// core's memory, which muxer_bytes_free lets go of. False with the error pending.
+fn muxer_bytes(native: Native*, data: u8*, size: usize, at: u32*): bool {
+    if is_realm(native) {
+        *at = convert(u32, bits(usize, data));
+        return true;
+    }
+    *at = native.alloc(size);
+    if *at == 0 {
+        if !js_pending() { out_of_memory(); }
+        return false;
+    }
+    if native.write_local(*at, data, size) { return true; }
+    var error = js_exception();
+    native.free(*at);
+    js_exception();
+    js_throw(error);
+    return false;
+}
+
+fn muxer_bytes_free(native: Native*, at: u32): void {
+    if !is_realm(native) { native.free(at); }
+}
+
+// Must come before the first video sample, and before a key frame that needs other sets.
+fn Container_set_video(container: Container*, sps: JsValue, pps: JsValue): JsValue {
+    var sps_size = sps.length();
+    var pps_size = pps.length();
+    var next: ByteBuffer = default;
+    defer bytes_dispose(&next);
+    var sps_prefix: u8[4] = {0, 0, convert(u8, (sps_size >> 8) & 255), convert(u8, sps_size & 255)};
+    var pps_prefix: u8[4] = {0, 0, convert(u8, (pps_size >> 8) & 255), convert(u8, pps_size & 255)};
+    if !bytes_append(&next, &sps_prefix[0], 4) || !sps.bytes_into(&next) || !bytes_append(&next, &pps_prefix[0], 4)
+        || !pps.bytes_into(&next) {
+        return js_pending() ? js_failed() : out_of_memory();
+    }
+    if container.has_video {
+        if bytes_compare(next.data, next.length, container.sets.data, container.sets.length) == 0 { return js_undefined(); }
+        // The header has room for one pair. From here on every key frame brings its own, and so do the
+        // earlier ones that are still here, because players may jump back to them.
+        if !container.sets_in_samples {
+            var sample: Sample = default;
+            for (var i: usize = 0; i < container.video.length; i++) {
+                if !Samples_get(&container.video, i, &sample) { return js_failed(); }
+                if sample.is_key {
+                    var joined = join_sets(container, sample.data, sample.size);
+                    if joined.failed() { return joined; }
+                    if !Samples_set_data(&container.video, i, joined.keep(), sample.size + container.sets.length) { return js_failed(); }
+                }
+            }
+        }
+        container.sets_in_samples = true;
+        bytes_dispose(&container.sets);
+        container.sets = next;
+        next = default;
+        return js_undefined();
+    }
+    bytes_dispose(&container.sets);
+    container.sets = next;
+    next = default;
+    container.has_video = true;
+    var settings = *container.settings;
+    var width = js_to_uint32(settings.get_number("width"));
+    var height = js_to_uint32(settings.get_number("height"));
+    var matrix = matrix_of(settings);
+    // The sets are where `next` had them: each after the 4 bytes of its size.
+    var at: u32 = 0;
+    if !muxer_bytes(container.native, container.sets.data, container.sets.length, &at) { return js_failed(); }
+    var arguments: JsValue[7] = {js_u32(width), js_u32(height), js_u32(matrix), js_u32(at + 4), js_u32(sps_size),
+        js_u32(at + 8 + sps_size), js_u32(pps_size)};
+    var result = check_mux(mux_call(container, "hme_muxer_video", &arguments[0], 7));
+    muxer_bytes_free(container.native, at);
+    return result;
+}
+
+// `duration` is the caller's value (seconds), or undefined to follow `frameRate`.
+// The container keeps a slot of its own for the data, so the caller may release its handle.
+fn Container_add_video(container: Container*, data: JsValue, is_key: bool, duration: JsValue): JsValue {
+    return add_video(container, data.dup().keep(), convert(usize, data.length()), is_key, duration);
+}
+
+// The same with the size of the data known, for data that the caller hands over kept: it becomes the sample's, or
+// is released if adding fails.
+fn add_video(container: Container*, data: JsValue, size: usize, is_key: bool, duration: JsValue): JsValue {
+    if is_key && container.video.length != 0 && (*container.settings).get("onData").truthy() {
+        var flushed = flush_fragment(container, false);
+        if flushed.failed() {
+            data.release();
+            return flushed;
+        }
+    }
+    var sample: Sample = default;
+    if is_key && container.sets_in_samples {
+        var joined = join_sets(container, data, size);
+        data.release();
+        if joined.failed() { return joined; }
+        sample.data = joined.keep();
+        sample.size = size + container.sets.length;
+    } else {
+        sample.data = data;
+        sample.size = size;
+    }
+    sample.is_key = is_key;
+    sample.has_duration = !duration.is_undefined();
+    if sample.has_duration && !js_to_number(duration, &sample.duration) {
+        sample.data.release();
+        return js_failed();
+    }
+    if !Samples_push(&container.video, &sample) {
+        sample.data.release();
+        return out_of_memory();
+    }
+    return js_undefined();
+}
+
+// Declares the audio track of the header. `config` is the AudioSpecificConfig or the OpusHead packet.
+fn set_audio(container: Container*, codec: JsValue, sample_rate: u32, channels: u32, delay: u32, config: ByteBuffer*): JsValue {
+    var codec_number: u32 = codec.equals("aac") ? AudioCodec.Aac : AudioCodec.Opus;
+    var at: u32 = 0;
+    if !muxer_bytes(container.native, config.data, config.length, &at) { return js_failed(); }
+    var arguments: JsValue[6] = {js_u32(codec_number), js_u32(sample_rate), js_u32(channels), js_u32(delay), js_u32(at),
+        js_usize(config.length)};
+    var result = check_mux(mux_call(container, "hme_muxer_audio", &arguments[0], 6));
+    muxer_bytes_free(container.native, at);
+    return result;
+}
+
+// The setup bytes of a track that the caller encodes, from its description or from its other fields.
+fn describe_audio(track: JsValue, out: ByteBuffer*): JsValue {
+    var description = track.get("description");
+    if description.failed() { return description; }
+    if description.truthy() {
+        var bytes = to_bytes(description);
+        if bytes.failed() { return bytes; }
+        if !bytes.bytes_into(out) { return js_pending() ? js_failed() : out_of_memory(); }
+        return js_undefined();
+    }
+    var sample_rate = track.get("sampleRate");
+    if sample_rate.failed() { return sample_rate; }
+    var channels = track.get("numberOfChannels");
+    if channels.failed() { return channels; }
+    var codec = track.get("codec");
+    if codec.failed() { return codec; }
+    if codec.equals("opus") {
+        var count: f64 = 0.0;
+        if !js_relational_number(channels, &count) { return js_failed(); }
+        if count > 2.0 {
+            return js_throw_error(JsErrorKind.Error, "Opus with more than 2 channels needs a description, or a bitrate for addAudio");
+        }
+        // Converted as in new Uint8Array([..., channels, ...]) and DataView.setUint32: with ToNumber.
+        if !js_to_number(channels, &count) { return js_failed(); }
+        var rate: f64 = 0.0;
+        if !js_to_number(sample_rate, &rate) { return js_failed(); }
+        var input_rate = js_to_uint32(rate);
+        // "OpusHead", version 1, channels, 312 samples of pre-skip, input rate, no gain, mapping family 0
+        var head: u8[19] = {79, 112, 117, 115, 72, 101, 97, 100, 1, js_to_uint8(count), 56, 1,
+            convert(u8, input_rate & 255), convert(u8, (input_rate >> 8) & 255), convert(u8, (input_rate >> 16) & 255),
+            convert(u8, input_rate >> 24), 0, 0, 0};
+        return bytes_append(out, &head[0], 19) ? js_undefined() : out_of_memory();
+    }
+    var rate_index = aac_rate_index(sample_rate);
+    // 7 stands for 7.1, and nothing for 7 channels.
+    var layout = channels.same(js_int(8)) ? js_int(7) : channels;
+    var is_valid = rate_index >= 0 && !channels.same(js_int(7));
+    var layout_number: f64 = 0.0;
+    if is_valid {
+        if !js_relational_number(layout, &layout_number) { return js_failed(); }
+        is_valid = layout_number > 0.0 && layout_number < 8.0;
+    }
+    if !is_valid {
+        var text: Text = default;
+        defer text.dispose();
+        text.add("AAC at ");
+        text.add_template(sample_rate);
+        text.add(" Hz with ");
+        text.add_template(channels);
+        text.add(" channels needs a description, or a bitrate for addAudio");
+        return js_throw(text.error(JsErrorKind.Error));
+    }
+    // A BigInt cannot be shifted by a number.
+    if layout.type() == JsType.BigInt { return js_throw(bigint_mix_error("left shift")); }
+    // AudioSpecificConfig: object type 2 (low complexity), rate index, channel layout
+    var index = convert(u32, rate_index);
+    var object_type: u32 = 2 << 3;
+    var config: u8[2] = {convert(u8, (object_type | (index >> 1)) & 255),
+        convert(u8, (((index & 1) << 7) | (bits(u32, js_to_int32(layout_number)) << 3)) & 255)};
+    return bytes_append(out, &config[0], 2) ? js_undefined() : out_of_memory();
+}
+
+// Whether every packet has 1024 samples: low complexity, at the declared rate, and not the short variant.
+fn is_plain_aac(config: ByteBuffer*, sample_rate: JsValue): bool {
+    var first: u32 = config.length >= 1 ? config.data[0] : 0;
+    var second: u32 = config.length >= 2 ? config.data[1] : 0;
+    var index = aac_rate_index(sample_rate);
+    return index >= 0 && ((first << 8) | second) >> 7 == (32 | convert(u32, index)) && (second & 4) == 0;
+}
+
+// Seconds of sound in an Opus packet, which says so in its first two bytes (RFC 6716, section 3.1), or else 20 ms.
+fn opus_duration(first: u32, second: u32): f64 {
+    var kind = first >> 3;
+    var frame: f64 = 0.0;
+    if kind < 12 {
+        var long_frames: f64[4] = {10.0, 20.0, 40.0, 60.0};
+        frame = long_frames[kind & 3];
+    } else if kind < 16 {
+        frame = (kind & 1) == 0 ? 10.0 : 20.0;
+    } else {
+        var short_frames: f64[4] = {2.5, 5.0, 10.0, 20.0};
+        frame = short_frames[kind & 3];
+    }
+    var counts: f64[4] = {1.0, 2.0, 2.0, convert(f64, second & 63)};
+    var seconds = (frame * counts[first & 3]) / 1000.0;
+    return seconds != 0.0 ? seconds : 0.02;
+}
+
+// The header describes a track of chunks that the caller encoded.
+fn describe_chunks(container: Container*, track: JsValue): JsValue {
+    var config: ByteBuffer = default;
+    defer bytes_dispose(&config);
+    var described = describe_audio(track, &config);
+    if described.failed() { return described; }
+    var codec = track.get("codec");
+    var sample_rate = track.get("sampleRate");
+    var channels = track.get("numberOfChannels");
+    if codec.failed() || sample_rate.failed() || channels.failed() { return js_failed(); }
+    var rate: f64 = 0.0;
+    var count: f64 = 0.0;
+    if !js_to_number(sample_rate, &rate) || !js_to_number(channels, &count) { return js_failed(); }
+    var set = set_audio(container, codec, js_to_uint32(rate), js_to_uint32(count), 0, &config);
+    if set.failed() { return set; }
+    // WebKit on Linux says that each packet lasts as long as all the sound it was given, so that is asked
+    // only where nothing else tells.
+    var standard_rate: f64 = 0.0;
+    if !js_to_number(track.get("sampleRate"), &standard_rate) { return js_failed(); }
+    container.chunk_standard = 1024.0 / standard_rate;
+    container.chunk_is_plain = is_plain_aac(&config, track.get("sampleRate"));
+    container.chunk_is_opus = track.get("codec").equals("opus");
+    container.sound_track.release();
+    container.sound_track = js_failed();
+    return js_undefined();
+}
+
+// The header describes a track that our own encoder makes.
+fn describe_sounds(container: Container*, track: JsValue): JsValue {
+    var complete = complete_track(track);
+    if complete.failed() { return complete; }
+    var header: SoundHeader = default;
+    defer bytes_dispose(&header.config);
+    var described = header_of(complete, &header);
+    if described.failed() { return described; }
+    var codec = track.get("codec");
+    if codec.failed() { return codec; }
+    var set = set_audio(container, codec, header.sample_rate, header.channels, header.delay, &header.config);
+    if set.failed() { return set; }
+    container.sound_track.release();
+    container.sound_track = complete.keep();
+    return js_undefined();
+}
+
+// Until it is written, the header follows what really comes.
+fn settle(container: Container*, next: AudioSource): JsValue {
+    if container.kind != AudioSource.None && container.kind != next {
+        return js_throw_error(JsErrorKind.Error, "A video can have audio from addAudio or from addAudioChunk, but not from both");
+    }
+    if container.sound_track.ok() != (next == AudioSource.Sounds) {
+        if container.started {
+            return js_throw_error(JsErrorKind.Error, "With onData, addAudioTrack needs a bitrate for addAudio, and none for addAudioChunk");
+        }
+        var described = next == AudioSource.Sounds ? describe_sounds(container, container.audio_track)
+            : describe_chunks(container, container.audio_track);
+        if described.failed() { return described; }
+    }
+    container.kind = next;
+    return js_undefined();
+}
+
+fn Container_add_audio_track(container: Container*, track: JsValue): JsValue {
+    if container.audio_track.ok() { return js_throw_error(JsErrorKind.Error, "There is already an audio track"); }
+    if container.started {
+        return js_throw_error(JsErrorKind.Error, "Add the audio track before the second group of pictures when using onData");
+    }
+    var codec = track.get("codec");
+    if codec.failed() { return codec; }
+    if !codec.equals("aac") && !codec.equals("opus") {
+        return throw_with_value(JsErrorKind.Error, "Unsupported audio codec: ", codec, "");
+    }
+    var bitrate = track.get("bitrate");
+    if bitrate.failed() { return bitrate; }
+    var described = bitrate.is_undefined() ? describe_chunks(container, track) : describe_sounds(container, track);
+    if described.failed() { return described; }
+    // A copy, so that later changes of the caller's object do not matter.
+    var copy = js_global("Object").call2("assign", js_object(), track);
+    if copy.failed() { return copy; }
+    // The track's getters may have added one meanwhile; this one wins.
+    container.audio_track.release();
+    container.audio_track = copy.keep();
+    return js_undefined();
+}
+
+// Makes the track one that this library encodes, and by default one like the first sound. Returns the
+// SoundTrack object.
+fn Container_use_sound_track(container: Container*, first: Sound*): JsValue {
+    if container.audio_track.failed() {
+        var track = js_object();
+        track.set_literal("codec", "aac");
+        track.set_number("sampleRate", convert(f64, first.sample_rate));
+        track.set_number("numberOfChannels", convert(f64, first.channels));
+        var complete = complete_track(track);
+        if complete.failed() { return complete; }
+        var added = Container_add_audio_track(container, complete);
+        if added.failed() { return added; }
+    }
+    var settled = settle(container, AudioSource.Sounds);
+    if settled.failed() { return settled; }
+    return container.sound_track;
+}
+
+// A packet of the track that this library encodes. `seconds` is its duration.
+fn Container_add_sound(container: Container*, data: JsValue, seconds: f64): void {
+    var sample: Sample = default;
+    sample.data = data.dup().keep();
+    sample.size = convert(usize, data.length());
+    sample.is_key = true;
+    sample.duration = seconds;
+    sample.has_duration = true;
+    sample.track = Track.Audio;
+    if !Samples_push(&container.audio, &sample) {
+        sample.data.release();
+        container.audio_failed = true;
+    }
+}
+
+fn Container_add_audio_chunk(container: Container*, chunk: JsValue, duration: JsValue): JsValue {
+    if container.audio_track.failed() { return js_throw_error(JsErrorKind.Error, "Call addAudioTrack before addAudioChunk"); }
+    var checked = check_duration(duration);
+    if checked.failed() { return checked; }
+    var settled = settle(container, AudioSource.Chunks);
+    if settled.failed() { return settled; }
+    var has_copy_to = js_in_named(chunk, "copyTo", "chunk");
+    if has_copy_to.failed() { return has_copy_to; }
+    var data = js_undefined();
+    var own = js_undefined();
+    if has_copy_to.truthy() {
+        data = js_new1("Uint8Array", chunk.get("byteLength"));
+        if data.failed() { return data; }
+        if chunk.call1("copyTo", data).failed() { return js_failed(); }
+        own = chunk.get("duration");
+        if own.failed() { return own; }
+    } else {
+        data = to_bytes(chunk).call0("slice");
+        if data.failed() { return data; }
+    }
+    var sample: Sample = default;
+    sample.size = convert(usize, data.length());
+    sample.is_key = true;
+    sample.has_duration = true;
+    sample.track = Track.Audio;
+    if !duration.is_undefined() {
+        if !js_to_number(duration, &sample.duration) { return js_failed(); }
+    } else if container.chunk_is_opus {
+        var head: u8[2] = default;
+        var have = data.read_bytes(0, &head[0], 2);
+        sample.duration = opus_duration(have >= 1 ? head[0] : 31 << 3, have >= 2 ? head[1] : 0);
+    } else if own.truthy() && !container.chunk_is_plain {
+        var microseconds: f64 = 0.0;
+        if !js_to_number(own, &microseconds) { return js_failed(); }
+        sample.duration = microseconds / 1000000.0;
+    } else {
+        sample.duration = container.chunk_standard;
+    }
+    sample.data = data.keep();
+    if !Samples_push(&container.audio, &sample) {
+        sample.data.release();
+        return out_of_memory();
+    }
+    return js_undefined();
+}
+
+// `media` gets copies of the samples, whose handles stay the queues' (nothing releases them before the
+// container goes, and its owner never destroys it while one of its calls runs).
+// With `batch`, the samples are only put in `media`, for record_all.
+fn add_audio_until(container: Container*, time: f64, next: usize*, media: Samples*, batch: bool): JsValue {
+    var sample: Sample = default;
+    while *next < container.audio.length && container.audio_time < time {
+        if !Samples_get(&container.audio, *next, &sample) { return js_failed(); }
+        *next += 1;
+        if !batch {
+            var recorded = record(container, Track.Audio, &sample);
+            if recorded.failed() { return recorded; }
+        }
+        if !Samples_push(media, &sample) { return out_of_memory(); }
+        container.audio_time += sample.duration;
+    }
+    return js_undefined();
+}
+
+// Completes the file. The container is then of no further use, except that finish may be called again if
+// onData threw.
+fn Container_finish(container: Container*): JsValue {
+    if container.audio_failed { return out_of_memory(); }
+    if !container.has_video { return js_throw_error(JsErrorKind.Error, "No frames were added"); }
+    var on_data = (*container.settings).get("onData");
+    if on_data.failed() { return on_data; }
+    if on_data.truthy() {
+        var flushed = flush_fragment(container, true);
+        if flushed.failed() { return flushed; }
+        return js_new1("Uint8Array", js_int(0));
+    }
+    // The caller's code may run inside duration_of (a frameRate with a valueOf) and add to the queues: they are read
+    // again at each step, and `media` holds copies. A frameRate that no caller's code can change meanwhile
+    // (batch_frame_rate) is read once.
+    container.has_frame_rate = batch_frame_rate(container, &container.frame_rate);
+    var file = finish_file(container);
+    container.has_frame_rate = false;
+    return file;
+}
+
+// The file of Container_finish without onData.
+fn finish_file(container: Container*): JsValue {
+    // Without sound there is nothing to interleave. If no caller's code can run, the queue is already the final
+    // sample list. There is no need to allocate, copy, or walk it to compute the next track's start time.
+    if container.has_frame_rate && container.audio.length == 0 {
+        return finish_batch(container, &container.video);
+    }
+    // A list of copies: their handles stay the queues'.
+    var media = samples_new(container.native);
+    media.owns = false;
+    defer Samples_dispose(&media);
+    // Room for every sample now (more come only from the caller's code).
+    if !samples_reserve(&media, container.video.length + container.audio.length) { return js_failed(); }
+    // With a frameRate that no caller's code can change (batch_frame_rate), none runs here: the loop only puts the
+    // samples in order, and the core records them all with one call (record_all). Otherwise each sample is recorded in
+    // the loop, where its frameRate is read.
+    var batch = container.has_frame_rate;
+    var video_time = container.video_time;
+    var audio_time = container.audio_time;
+    var next_audio: usize = 0;
+    var switch_at: f64 = 0.0;
+    var sample: Sample = default;
+    var failure = js_undefined();
+    for (var i: usize = 0; i < container.video.length; i++) {
+        if container.video_time >= switch_at {
+            switch_at = container.video_time + interleave_seconds();
+            var added = add_audio_until(container, switch_at, &next_audio, &media, batch);
+            if added.failed() {
+                failure = added;
+                break;
+            }
+        }
+        if !Samples_get(&container.video, i, &sample) {
+            failure = js_failed();
+            break;
+        }
+        if !batch {
+            var single = record(container, Track.Video, &sample);
+            if single.failed() { return single; }
+        }
+        if !Samples_push(&media, &sample) {
+            failure = out_of_memory();
+            break;
+        }
+        var before = container.video_time;
+        container.video_time = before + duration_of(container, &sample);
+    }
+    if failure.ok() { failure = add_audio_until(container, js_infinity(), &next_audio, &media, batch); }
+    if batch {
+        // The loop only put the samples in order. None has been recorded yet.
+        container.video_time = video_time;
+        container.audio_time = audio_time;
+        return failure.failed() ? failure : finish_batch(container, &media);
+    }
+    return failure.failed() ? failure : assemble(container, mux_call(container, "hme_muxer_faststart", null, 0), &media);
+}
+
+// The frame rate is a number and the samples are in file order. Only a failed finalize can need the times again.
+fn finish_batch(container: Container*, media: Samples*): JsValue {
+    var recorded: usize = 0;
+    var result = record_all(container, media, 1.0 / container.frame_rate, &recorded);
+    if result.ok() { result = assemble(container, mux_call(container, "hme_muxer_faststart", null, 0), media); }
+    if result.ok() { return result; }
+    // Recover the times up to the refused sample, as if each had been recorded alone.
+    var error = js_exception();
+    var sample: Sample = default;
+    for (var j: usize = 0; j < recorded && Samples_get(media, j, &sample); j++) {
+        if sample.track == Track.Audio {
+            container.audio_time += sample.duration;
+        } else {
+            container.video_time += duration_of(container, &sample);
+        }
+    }
+    js_exception();
+    return js_throw(error);
+}
+
+fn Container_destroy(container: Container*): void {
+    if container == null { return; }
+    if container.native.is_open() { mux_call(container, "hme_muxer_destroy", null, 0); }
+    Samples_dispose(&container.video);
+    Samples_dispose(&container.audio);
+    container.audio_track.release();
+    container.sound_track.release();
+    bytes_dispose(&container.sets);
+    free(container);
+}

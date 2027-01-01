@@ -1,0 +1,73 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The messages between the encoder and its threads. They are plain JavaScript objects, posted with postMessage, so both
+// sides read and write them through the bridge. `module` and `entry` in the first message of a thread are what the
+// worker script (Tower library/js/worker.mjs) needs to run a module there: for the encoding workers the core module
+// (simd.wasm or scalar.wasm), whose worker program (worker_unit.tower) encodes in that one instance, and for the
+// converter worker the glue module.
+//
+// WorkerSettings: the settings of the video without `onData`, which is a function that cannot be sent
+// to a worker, and only matters to the container.
+//
+// BrowserChoice: a kind of VideoEncoder that was found to work. Everything else follows from the settings.
+//   { hardwareAcceleration: "prefer-hardware" | "prefer-software",
+//     profile: the first four digits of the codec string; the level follows,
+//     latencyMode, scalabilityMode?: string,
+//     quantizer: whether it can hold the quality constant }
+//
+// ProbeResult: { choice?: BrowserChoice (undefined if there is no usable encoder),
+//                milliseconds: per frame, isLate: the time ran out before all encoders were tried }
+//
+// Captured: a frame that can be transferred: an ImageBitmap, a VideoFrame, or
+//   { data: ArrayBuffer, format: PixelFormat, reuse?: boolean, blend?: boolean }. With `reuse`, the worker sends the
+//   buffer back. With `blend` (the pixels of a canvas), the worker blends them with black where they are not opaque.
+//
+// Request, sent to a worker:
+//   { type: "start", module, entry, settings: WorkerSettings }
+//   { type: "measure" }                         Measures our encoder. Answered with "measured".
+//   { type: "probe", groupOfPictures, budget? } Looks for an encoder of the browser. Answered with "probed".
+//   { type: "browser", choice, groupOfPictures, recover }
+//                                               Encodes with the browser from now on, and with `recover`,
+//                                               with ours after a failure.
+//   { type: "finish" }                          No more frames follow.
+//   { type: "frame", index, group?, rate, source: Captured }
+//                                               `group` is set on the first frame of a group. `rate` is
+//                                               { speed, quantizationParameter, kbps, frameRate }.
+//   { type: "openSounds", module, entry, track }   Sent to a worker that only encodes audio, before anything else.
+//   { type: "sound", sound } and { type: "finishSounds" }   Both are answered with "sounds".
+//
+// SoundPacket: an encoded piece of audio { data: Uint8Array, duration: seconds }.
+//
+// Response, sent by a worker:
+//   { type: "ready" }
+//   { type: "measured", milliseconds }          Milliseconds per frame.
+//   { type: "probed", result: ProbeResult }
+//   { type: "recovered" }                       The browser's encoder failed, and ours goes on in its place.
+//   { type: "taken", buffer?, copyTime? }       The frame was copied into the worker; its buffer comes back
+//                                               for reuse. `copyTime` is how long VideoFrame.copyTo took.
+//   { type: "packet", index, data, isKey, sets?: { sps, pps } }   With key frames, the parameter sets.
+//   { type: "sounds", packets: SoundPacket[], size }   `size` is that of the raw samples.
+//   { type: "error", error }
+//
+// ConvertRequest, sent to the worker that converts canvases for all encoders. It runs the glue module.
+//   { type: "open", id, width, height, colorSpace, module, entry }   Answered with "opened". Encoders that
+//                                               use it at the same time have different ids.
+//   { type: "convert", id, frame: VideoFrame, output: ArrayBuffer }  Answered with "converted", in the same
+//                                               order. `output` has room for an I420 frame.
+//   { type: "close", id }
+//
+// ConvertResponse:
+//   { type: "opened", id, isUsable }
+//   { type: "converted", id, data? }            Without data if it failed.
+import tower;
+import library.js;
+
+// The export of the core module that the worker script calls with every message of an encoding worker.
+fn worker_entry(): u8* { return "hme_worker_receive"; }
+
+// Makes `message` the first one of an encoding worker: the worker script instantiates `core` (the core module)
+// there and then calls the entry with this message and every later one, in order.
+fn as_first_message(message: JsValue, core: JsValue): void {
+    message.set("module", core);
+    message.set_literal("entry", worker_entry());
+}

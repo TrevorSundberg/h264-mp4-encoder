@@ -1,0 +1,505 @@
+// Transform and quantization kernels, scalar version.
+//
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md). Based on minih264, see THIRD_PARTY_LICENSES.md.
+//
+// A 4x4 block is QuantizedBlock: qv holds the quantized coefficients, dq the transform input or the dequantized
+// coefficients. The coefficients are stored transposed. The DC coefficients of intra 16x16 and chroma blocks are
+// gathered into the 16 values right before the first QuantizedBlock (dcy, dcu and dcv in Scratch).
+import tower;
+import .types;
+import .tables;
+import library.c_integers;
+import library.unaligned;
+import library.optimization;
+
+fn clip_byte(x: i32): i32 {
+    if x > 255 {
+        x = 255;
+    } else if x < 0 {
+        x = 0;
+    }
+    return x;
+}
+
+// The 4x4 Hadamard transform in place: a pass over the columns of x into the rows of tmp, then the same over the
+// columns of tmp back into x. Each output is truncated to 16 bits. Columns and rows are addressed through their own
+// pointers, so that the element offsets are constants.
+fn hadamard_4x4(x: i16*): void {
+    var tmp: i16[16];
+    for (var i: i32 = 0; i < 4; i++) {
+        var column = x + i;
+        var a: i32 = column[0];
+        var b: i32 = column[4];
+        var c: i32 = column[8];
+        var d: i32 = column[12];
+        var t = a + c; c = a - c; a = t; // sum and difference of a and c
+        t = b + d; d = b - d; b = t;     // of b and d
+        t = a + b; b = a - b; a = t;     // of a and b
+        t = c + d; d = c - d; c = t;     // of c and d
+        var row = &tmp[4 * i];
+        row[0] = wrap_i16(a);
+        row[1] = wrap_i16(c);
+        row[2] = wrap_i16(d);
+        row[3] = wrap_i16(b);
+    }
+    for (var i: i32 = 0; i < 4; i++) {
+        var column = &tmp[i];
+        var a: i32 = column[0];
+        var b: i32 = column[4];
+        var c: i32 = column[8];
+        var d: i32 = column[12];
+        var t = a + c; c = a - c; a = t; // sum and difference of a and c
+        t = b + d; d = b - d; b = t;     // of b and d
+        t = a + b; b = a - b; a = t;     // of a and b
+        t = c + d; d = c - d; c = t;     // of c and d
+        var out = x + i;
+        out[0] = wrap_i16(a);
+        out[4] = wrap_i16(c);
+        out[8] = wrap_i16(d);
+        out[12] = wrap_i16(b);
+    }
+}
+
+// q[k].dq[0] = qval[k] * dequant for k below n, all in 16 bits
+fn dequant_dc(q: QuantizedBlock*, qval: i16*, dequant: i32, n: i32): void {
+    var dequant16: i32 = wrap_i16(dequant);
+    loop {
+        q.dq[0] = wrap_i16(convert(i32, qval[0]) * dequant16);
+        q += 1;
+        qval += 1;
+        n--;
+        if n == 0 {
+            break;
+        }
+    }
+}
+
+fn quant_dc(qval: i16*, deq: i16*, quant: i16, n: i32, round_q18: i32): void {
+    var r_minus = (1 << 18) - round_q18;
+    loop {
+        var v: i32 = qval[0];
+        var r = v < 0 ? r_minus : round_q18;
+        var value = wrap_i16(((v * convert(i32, quant) + r) >> 18));
+        qval[0] = value;
+        deq[0] = value;
+        qval += 1;
+        deq += 1;
+        n--;
+        if n == 0 {
+            break;
+        }
+    }
+}
+
+// The 2x2 Hadamard transform in place, as butterflies: each sum and difference of a pair is taken once
+fn hadamard_2x2(x: i16*): void {
+    var a: i32 = x[0];
+    var b: i32 = x[1];
+    var c: i32 = x[2];
+    var d: i32 = x[3];
+    var ab = a + b;
+    var a_b = a - b;
+    var cd = c + d;
+    var c_d = c - d;
+    x[0] = wrap_i16(ab + cd);
+    x[1] = wrap_i16(a_b + c_d);
+    x[2] = wrap_i16(ab - cd);
+    x[3] = wrap_i16(a_b - c_d);
+}
+
+fn quant_luma_dc(q: QuantizedBlock*, deq: i16*, qdat: u16*): void {
+    var tmp: i16* = bits(i16*, q) - 16;
+    hadamard_4x4(tmp);
+    quant_dc(tmp, deq, bits(i16, qdat[0]), 16, 0x20000);
+    hadamard_4x4(tmp);
+    // The dequantizer is a multiple of 4 for QP 10 and up, so the shift loses nothing
+    dequant_dc(q, tmp, qdat[1] >> 2, 16);
+}
+
+fn quant_chroma_dc(q: QuantizedBlock*, deq: i16*, qdat: u16*): i32 {
+    var tmp: i16* = bits(i16*, q) - 16;
+    hadamard_2x2(tmp);
+    quant_dc(tmp, deq, wrap_i16(convert(i32, qdat[0]) << 1), 4, 0xAAAA);
+    hadamard_2x2(tmp);
+    dequant_dc(q, tmp, qdat[1] >> 1, 4);
+    return (tmp[0] | tmp[1] | tmp[2] | tmp[3]) != 0 ? 1 : 0;
+}
+
+// The forward 4-point transform of x0 to x3 into p[0], p[s], p[2*s], p[3*s]
+fn forward_transform_4(x0: i32, x1: i32, x2: i32, x3: i32, p: i16*, s: i32): void {
+    var t0 = x0 + x3;
+    var t1 = x0 - x3;
+    var t2 = x1 + x2;
+    var t3 = x1 - x2;
+    p[0] = wrap_i16(t0 + t2);
+    p[s] = wrap_i16(t1 * 2 + t3);
+    p[2 * s] = wrap_i16(t0 - t2);
+    p[3 * s] = wrap_i16(t1 - t3 * 2);
+}
+
+// The forward transform of the 4x4 difference of inp and pred (stride 16), transposed into out.
+fn forward_transform_4x4(inp: u8*, pred: u8*, inp_stride: u32, out: i16*): void {
+    var tmp: i16[16];
+
+    // Columns
+    for (var i: i32 = 0; i < 4; i++) {
+        var f0 = convert(i32, inp[0]) - convert(i32, pred[0]);
+        var f1 = convert(i32, inp[1 * inp_stride]) - convert(i32, pred[1 * 16]);
+        var f2 = convert(i32, inp[2 * inp_stride]) - convert(i32, pred[2 * 16]);
+        var f3 = convert(i32, inp[3 * inp_stride]) - convert(i32, pred[3 * 16]);
+        forward_transform_4(f0, f1, f2, f3, &tmp[i * 4], 1);
+        pred += 1;
+        inp += 1;
+    }
+    // Rows
+    for (var i: i32 = 0; i < 4; i++) {
+        var d0: i32 = tmp[i + 0];
+        var d1: i32 = tmp[i + 4];
+        var d2: i32 = tmp[i + 8];
+        var d3: i32 = tmp[i + 12];
+        forward_transform_4(d0, d1, d2, d3, out + i, 4);
+    }
+}
+
+// The inverse transform in place, with the final rounding shift.
+fn inverse_transform_4x4(pSrc: i16*): void {
+    var tmp: i16[16];
+
+    // Rows
+    for (var i: i32 = 0; i < 16; i += 4) {
+        var column = pSrc + (i >> 2);   // row i / 4 of the block, which is stored transposed
+        var d0: i32 = column[0];
+        var d1: i32 = column[4];
+        var d2: i32 = column[8];
+        var d3: i32 = column[12];
+        var e0 = d0 + d2;
+        var e1 = d0 - d2;
+        var e2 = (d1 >> 1) - d3;
+        var e3 = d1 + (d3 >> 1);
+        var f0 = e0 + e3;
+        var f1 = e1 + e2;
+        var f2 = e1 - e2;
+        var f3 = e0 - e3;
+        var row = &tmp[i];
+        row[0] = wrap_i16(f0);
+        row[1] = wrap_i16(f1);
+        row[2] = wrap_i16(f2);
+        row[3] = wrap_i16(f3);
+    }
+
+    // Columns
+    for (var i: i32 = 0; i < 4; i++) {
+        var column = &tmp[i];
+        var f0: i32 = column[0];
+        var f1: i32 = column[4];
+        var f2: i32 = column[8];
+        var f3: i32 = column[12];
+        var g0 = f0 + f2;
+        var g1 = f0 - f2;
+        var g2 = (f1 >> 1) - f3;
+        var g3 = f1 + (f3 >> 1);
+        var h0 = g0 + g3;
+        var h1 = g1 + g2;
+        var h2 = g1 - g2;
+        var h3 = g0 - g3;
+        var out = pSrc + i;
+        out[0] = wrap_i16(((h0 + 32) >> 6));
+        out[4] = wrap_i16(((h1 + 32) >> 6));
+        out[8] = wrap_i16(((h2 + 32) >> 6));
+        out[12] = wrap_i16(((h3 + 32) >> 6));
+    }
+}
+
+// The eight zero thresholds of is_zero_with and twice them, read once for all the blocks of a macroblock
+struct ZeroThresholds {
+    thr: i32[8];
+    twice: u32[8];
+}
+
+fn zero_thresholds(thr: u16*): ZeroThresholds {
+    var z: ZeroThresholds;
+    for (var k: i32 = 0; k < 8; k++) {
+        z.thr[k] = thr[k];
+        z.twice[k] = 2 * convert(u32, thr[k]);
+    }
+    return z;
+}
+
+// Whether coefficients i0..15 all lie within plus or minus thr[i & 7] (i0 is 0 or 1).
+[optimize(OptimizeAlwaysInline)]
+fn is_zero_with(dat: i16*, i0: i32, z: ZeroThresholds*): bool {
+    if i0 == 0 && bits(u32, convert(i32, dat[0]) + z.thr[0]) > z.twice[0] {
+        return false;
+    }
+    for (var i: i32 = 1; i < 16; i++) {
+        if bits(u32, convert(i32, dat[i]) + z.thr[i & 7]) > z.twice[i & 7] {
+            return false;
+        }
+    }
+    return true;
+}
+
+// is_zero_with for the four blocks of an 8x8 quarter (blocks 0, 1, 4 and 5 from q)
+[optimize(OptimizeAlwaysInline)]
+fn is_zero4_with(q: QuantizedBlock*, i0: i32, z: ZeroThresholds*): bool {
+    return is_zero_with(&q[0].dq[0], i0, z) &&
+           is_zero_with(&q[1].dq[0], i0, z) &&
+           is_zero_with(&q[4].dq[0], i0, z) &&
+           is_zero_with(&q[5].dq[0], i0, z);
+}
+
+// Blocks whose coefficients are all below the zero thresholds, as a mask with block i in bit i.
+fn zero_smallq(q: QuantizedBlock*, mode: i32, qdat: u16*): i32 {
+    var zmask = 0;
+    var i0 = mode & 1;
+    var n = mode >> 1;
+    if mode == QDQ_MODE_INTER || mode == QDQ_MODE_CHROMA {
+        var z1 = zero_thresholds(qdat + OFFS_THR_1_OFF);
+        for (var i: i32 = 0; i < n * n; i++) {
+            if is_zero_with(&q[i].dq[0], i0, &z1) {
+                zmask |= (1 << i);
+            }
+        }
+        if mode == QDQ_MODE_INTER {
+            var z2 = zero_thresholds(qdat + OFFS_THR_2_OFF);
+            if (~zmask & 0x0033) != 0 && is_zero4_with(q + 0, i0, &z2) {
+                zmask |= 0x33;
+            }
+            if (~zmask & 0x00CC) != 0 && is_zero4_with(q + 2, i0, &z2) {
+                zmask |= (0x33 << 2);
+            }
+            if (~zmask & 0x3300) != 0 && is_zero4_with(q + 8, i0, &z2) {
+                zmask |= (0x33 << 8);
+            }
+            if (~zmask & 0xCC00) != 0 && is_zero4_with(q + 10, i0, &z2) {
+                zmask |= (0x33 << 10);
+            }
+        }
+    }
+    return zmask;
+}
+
+// Quantizes and dequantizes every block, reading the factors of each coefficient from qdat as it goes. Blocks in zmask
+// become zero. Returns which blocks have a nonzero coefficient, the first block in the highest bit.
+fn quantize_in_order(q: QuantizedBlock*, mode: i32, qdat: u16*, zmask: i32): i32 {
+    var i0 = mode & 1;
+    var nz_block_mask = 0;
+    var ccol = mode >> 1;
+    var crow = ccol;
+    for (; crow > 0; crow--) {
+        for (; ccol > 0; ccol--) {
+            var nz_mask = 0;
+
+            if (zmask & 1) != 0 {
+                var p = bits(i32*, &q.qv[0]);
+                p[0] = 0; p[1] = 0; p[2] = 0; p[3] = 0;
+                p[4] = 0; p[5] = 0; p[6] = 0; p[7] = 0;
+            } else {
+                for (var i = i0; i < 16; i++) {
+                    var off: i32 = g_idx2quant[i];
+                    var round: i32 = qdat[OFFS_RND_INTER];
+
+                    if q.dq[i] < 0 {
+                        round = 0xFFFF - round;
+                    }
+
+                    var v = ((convert(i32, q.dq[i]) * convert(i32, qdat[off]) + round) >> 16);
+                    if v != 0 {
+                        nz_mask |= 1 << i;
+                    }
+                    q.qv[i] = wrap_i16(v);
+                    q.dq[i] = wrap_i16(v * convert(i32, qdat[off + 1]));
+                }
+            }
+
+            zmask >>= 1;
+            nz_block_mask <<= 1;
+            if nz_mask != 0 {
+                nz_block_mask |= 1;
+            }
+            q += 1;
+        }
+        ccol = mode >> 1;
+    }
+    return nz_block_mask;
+}
+
+// v = (dq * quant + round) >> 16 into qv and v * dequant into dq, for coefficient i; returns v.
+[optimize(OptimizeAlwaysInline)]
+fn quantize_coefficient(q: QuantizedBlock*, i: i32, quant: i32, dequant: i32, round_pos: i32, round_neg: i32): i32 {
+    var d: i32 = q.dq[i];
+    var v = ((d * quant + (d < 0 ? round_neg : round_pos)) >> 16);
+    q.qv[i] = wrap_i16(v);
+    q.dq[i] = wrap_i16(v * dequant);
+    return v;
+}
+
+// The same results as quantize_in_order. The rounding and the factors of the three classes of g_idx2quant
+// (qdat[0], qdat[2] and qdat[4], each with its dequantizer after it) are read once, and the sixteen coefficients are
+// unrolled with their class; only whether a block has a nonzero level matters, so the levels are ORed. Reading the
+// factors first is right only when the blocks do not overlap them, which holds in the encoder (qdat is the
+// rate control's table, q the scratch blocks); it is checked, and overlapping input takes quantize_in_order.
+fn quantize(q: QuantizedBlock*, mode: i32, qdat: u16*, zmask: i32): i32 {
+    var q_start = bits(usize, q);
+    var q_end = q_start + convert(usize, (mode >> 1) * (mode >> 1)) * sizeof(QuantizedBlock);
+    var qdat_start = bits(usize, qdat);
+    var qdat_end = bits(usize, qdat + (OFFS_RND_INTER + 1));
+    if qdat_start < q_end && q_start < qdat_end {
+        return quantize_in_order(q, mode, qdat, zmask);
+    }
+    var i0 = mode & 1;
+    var nz_block_mask = 0;
+    var ccol = mode >> 1;
+    var crow = ccol;
+    var round_pos: i32 = qdat[OFFS_RND_INTER];
+    var round_neg = 0xFFFF - round_pos;
+    var q0: i32 = qdat[0];
+    var d0: i32 = qdat[1];
+    var q2: i32 = qdat[2];
+    var d2: i32 = qdat[3];
+    var q4: i32 = qdat[4];
+    var d4: i32 = qdat[5];
+    loop {
+        loop {
+            var nz_mask = 0;
+
+            if (zmask & 1) != 0 {
+                var p = bits(i32*, &q.qv[0]);
+                p[0] = 0; p[1] = 0; p[2] = 0; p[3] = 0;
+                p[4] = 0; p[5] = 0; p[6] = 0; p[7] = 0;
+            } else {
+                // g_idx2quant: 0 2 0 2 / 2 4 2 4 / 0 2 0 2 / 2 4 2 4
+                if i0 == 0 {
+                    nz_mask |= quantize_coefficient(q, 0, q0, d0, round_pos, round_neg);
+                }
+                nz_mask |= quantize_coefficient(q, 1, q2, d2, round_pos, round_neg);
+                nz_mask |= quantize_coefficient(q, 2, q0, d0, round_pos, round_neg);
+                nz_mask |= quantize_coefficient(q, 3, q2, d2, round_pos, round_neg);
+                nz_mask |= quantize_coefficient(q, 4, q2, d2, round_pos, round_neg);
+                nz_mask |= quantize_coefficient(q, 5, q4, d4, round_pos, round_neg);
+                nz_mask |= quantize_coefficient(q, 6, q2, d2, round_pos, round_neg);
+                nz_mask |= quantize_coefficient(q, 7, q4, d4, round_pos, round_neg);
+                nz_mask |= quantize_coefficient(q, 8, q0, d0, round_pos, round_neg);
+                nz_mask |= quantize_coefficient(q, 9, q2, d2, round_pos, round_neg);
+                nz_mask |= quantize_coefficient(q, 10, q0, d0, round_pos, round_neg);
+                nz_mask |= quantize_coefficient(q, 11, q2, d2, round_pos, round_neg);
+                nz_mask |= quantize_coefficient(q, 12, q2, d2, round_pos, round_neg);
+                nz_mask |= quantize_coefficient(q, 13, q4, d4, round_pos, round_neg);
+                nz_mask |= quantize_coefficient(q, 14, q2, d2, round_pos, round_neg);
+                nz_mask |= quantize_coefficient(q, 15, q4, d4, round_pos, round_neg);
+            }
+
+            zmask >>= 1;
+            nz_block_mask <<= 1;
+            if nz_mask != 0 {
+                nz_block_mask |= 1;
+            }
+            q += 1;
+            ccol--;
+            if ccol == 0 {
+                break;
+            }
+        }
+        ccol = mode >> 1;
+        crow--;
+        if crow == 0 {
+            break;
+        }
+    }
+    return nz_block_mask;
+}
+
+// The forward transforms of all blocks of a macroblock part: one block (intra 4x4), 2x2 (chroma) or 4x4.
+fn transform(inp: Pixel*, pred: Pixel*, inp_stride: i32, mode: i32, q: QuantizedBlock*): void {
+    var crow = mode >> 1;
+    var ccol = crow;
+
+    loop {
+        loop {
+            forward_transform_4x4(inp, pred, bits(u32, inp_stride), &q.dq[0]);
+            q += 1;
+            inp += 4;
+            pred += 4;
+            ccol--;
+            if ccol == 0 {
+                break;
+            }
+        }
+        ccol = mode >> 1;
+        inp += 4 * (inp_stride - ccol);
+        pred += 4 * (16 - ccol);
+        crow--;
+        if crow == 0 {
+            break;
+        }
+    }
+}
+
+fn transform_sub_quant_dequant(inp: Pixel*, pred: Pixel*, inp_stride: i32, mode: i32, q: QuantizedBlock*, qdat: u16*): i32 {
+    transform(inp, pred, inp_stride, mode, q);
+    if (mode & 1) != 0 { // QDQ_MODE_INTRA_16 or QDQ_MODE_CHROMA
+        var cloop = (mode >> 1) * (mode >> 1);
+        var dc: i16* = bits(i16*, q) - 16;
+        var pq = q;
+        loop {
+            dc[0] = pq.dq[0];
+            dc += 1;
+            pq += 1;
+            cloop--;
+            if cloop == 0 {
+                break;
+            }
+        }
+    }
+    var zmask = zero_smallq(q, mode, qdat);
+    return quantize(q, mode, qdat, zmask);
+}
+
+// Adds the inverse transform of each coded block to its prediction; a block whose bit in mask (from the top
+// bit down) is clear is the prediction.
+fn transform_add(out: Pixel*, out_stride: i32, pred: Pixel*, q: QuantizedBlock*, side: i32, mask: i32): void {
+    var crow = side;
+    var ccol = crow;
+
+    loop {
+        loop {
+            if mask >= 0 {
+                // Not coded: copy the prediction
+                var dst = out;
+                store_u32(dst, load_u32(pred + 0 * 16));
+                dst += out_stride;
+                store_u32(dst, load_u32(pred + 1 * 16));
+                dst += out_stride;
+                store_u32(dst, load_u32(pred + 2 * 16));
+                dst += out_stride;
+                store_u32(dst, load_u32(pred + 3 * 16));
+            } else {
+                inverse_transform_4x4(&q.dq[0]);
+                for (var j: i32 = 0; j < 4; j++) {
+                    var residual = &q.dq[j * 4];
+                    var prediction = pred + j * 16;
+                    var row = out + j * out_stride;
+                    for (var i: i32 = 0; i < 4; i++) {
+                        var Value = convert(i32, residual[i]) + convert(i32, prediction[i]);
+                        row[i] = wrap_u8(clip_byte(Value));
+                    }
+                }
+            }
+            mask <<= 1;
+            q += 1;
+            out += 4;
+            pred += 4;
+            ccol--;
+            if ccol == 0 {
+                break;
+            }
+        }
+        ccol = side;
+        out += 4 * (out_stride - ccol);
+        pred += 4 * (16 - ccol);
+        crow--;
+        if crow == 0 {
+            break;
+        }
+    }
+}

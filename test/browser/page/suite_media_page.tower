@@ -1,0 +1,249 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import library.js_async;
+import library.bytes;
+import library.bytes_types;
+import library.js.values;
+import helpers;
+
+// The parts of test/browser/suite_sources.tower that run in the page and play files or add sound.
+
+// ---------------------------------------------------------------- colors in a <video>
+
+fn video_canvas_sync_add(context: usize, encoder: JsValue, i: i32): JsValue {
+    return encoder.call1("addFrameCanvas", js_value(convert(u32, context))).must();
+}
+fn video_canvas_worker_add(context: usize, encoder: JsValue, i: i32): JsValue {
+    return encoder.call1("addFrame", js_value(convert(u32, context))).must();
+}
+
+// Colors in a <video> (issue #14): rectangles of `colors`, encoded both ways and played back at
+// the points given: { sync, worker } of playBack.
+fn suite_video_colors(context: usize, argument: JsValue): JsValue {
+    var width = argument.get_i32("width");
+    var height = argument.get_i32("height");
+    var colors = argument.get("colors");
+    var canvas = create_canvas("dom", width, height);
+    var drawing = canvas.call1("getContext", js_literal("2d")).must();
+    var w = convert(f64, width) / 4.0;
+    var h = convert(f64, height) / 3.0;
+    var count = colors.length();
+    for (var i: u32 = 0; i < count; i++) {
+        drawing.set("fillStyle", fmt("rgb({})").v(colors.at(i)).js());
+        var box: JsValue[4] = {js_number(convert(f64, i % 4) * w), js_number(convert(f64, i / 4) * h), js_number(w), js_number(h)};
+        drawing.call("fillRect", &box[0], 4).must();
+    }
+    var settings = js_object().with_number("width", convert(f64, width)).with_number("height", convert(f64, height))
+        .with_number("frames", 10.0).with_number("quantizationParameter", 20.0);
+    var points = argument.get("points");
+    var only = js_array();
+    for (var k: u32 = 0; k < points.length(); k++) { only.push(points.at(k).get("point")); }
+    var options = js_object().spread(argument.get("video")).with_number("time", 0.15).with("points", only);
+    var result = js_object();
+    result.set("sync", play_back(encode_sync(video_canvas_sync_add, convert(usize, canvas.handle), settings), options));
+    result.set("worker", play_back(encode_worker(video_canvas_worker_add, convert(usize, canvas.handle), settings), options));
+    return result;
+}
+
+// ---------------------------------------------------------------- a WebCodecs AudioEncoder
+
+struct AudioRun { codec: JsValue; config: JsValue; chunks: i32; failure: JsValue; failed: bool; encoder: JsValue; }
+
+// output(chunk, metadata) of the AudioEncoder.
+fn audio_output(context: usize, arguments: JsValue): JsValue {
+    var run = bits(AudioRun*, context);
+    var first = run.chunks == 0;
+    run.chunks++;
+    if first {
+        var description = arguments.at(1).get("decoderConfig").get("description");
+        var track = js_object().with("codec", run.codec).with_number("sampleRate", 48000.0).with_number("numberOfChannels", 2.0)
+            .with("description", description);
+        run.encoder.call1("addAudioTrack", track).must();
+    }
+    run.encoder.call1("addAudioChunk", arguments.at(0)).must();
+    return js_undefined();
+}
+fn audio_error(context: usize, error: JsValue): JsValue {
+    var run = bits(AudioRun*, context);
+    run.failure = error.dup().keep();
+    run.failed = true;
+    return js_undefined();
+}
+
+// Math.sin(((at % 48000) * 2 * Math.PI * 440) / 48000) / 2 for both channels of a second.
+fn tone_samples(): JsValue {
+    var math = js_global("Math");
+    var pi = math.get_number("PI");
+    var samples = alloc(f32, 96000);
+    defer free(samples);
+    var scope = js_scope_open();
+    for (var at = 0; at < 48000; at++) {
+        var angle = convert(f64, at) * 2.0 * pi * 440.0 / 48000.0;
+        var value = convert(f32, math.call1("sin", js_number(angle)).number() / 2.0);
+        samples[at] = value;
+        samples[at + 48000] = value;
+    }
+    scope.close();
+    return js_typed_copy(JsArray.Float32, samples, 96000);
+}
+
+fn audio_encoder_add(context: usize, encoder: JsValue, i: i32): JsValue {
+    var run = bits(AudioRun*, context);
+    if i == 0 {
+        run.encoder = encoder;
+        var callbacks = js_object().with("output", js_function_arguments(audio_output, context)).with("error", js_function(audio_error, context));
+        var audio = js_new1("AudioEncoder", callbacks).must();
+        audio.call1("configure", run.config).must();
+        var described = js_parse('{ format: "f32-planar", sampleRate: 48000, numberOfFrames: 48000, numberOfChannels: 2, timestamp: 0 }').with("data", tone_samples());
+        var data = js_new1("AudioData", described).must();
+        audio.call1("encode", data).must();
+        data.call0("close");
+        js_await(audio.call0("flush")).must();
+        audio.call0("close");
+        if run.failed { js_throw(run.failure).must(); }
+    }
+    var frame = js_object().with("data", expected_rgba(i % 8)).with("format", js_literal("rgba"));
+    js_await(encoder.call1("addFrame", frame)).must();
+    return js_undefined();
+}
+
+// aac/opus from a WebCodecs AudioEncoder: { file, chunks, played }.
+fn suite_audio_encoder(context: usize, argument: JsValue): JsValue {
+    var codec = argument.get("codec");
+    var config = js_object().with("codec", argument.get("webCodec")).with_number("sampleRate", 48000.0).with_number("numberOfChannels", 2.0)
+        .with_number("bitrate", 96000.0);
+    var encoder_class = js_global("AudioEncoder");
+    if encoder_class.is_undefined() { return js_object().with("skip", js_literal("no AudioEncoder")); }
+    if !js_await(encoder_class.call1("isConfigSupported", config)).must().get("supported").truthy() {
+        return js_object().with("skip", fmt("AudioEncoder has no {}").v(codec).js());
+    }
+    var run: AudioRun = {codec: codec, config: config, chunks: 0, failure: js_undefined(), failed: false, encoder: js_undefined()};
+    var file = encode_worker(audio_encoder_add, bits(usize, &run), js_parse('{ frames: 30 }'));
+    if run.failed { run.failure.release(); }
+    var points = js_parse("[[40, 30]]");
+    var options = js_object().with_number("width", convert(f64, scene.width)).with_number("height", convert(f64, scene.height))
+        .with_number("time", 0.5).with("points", points);
+    var played = play_back(file, options);
+    return js_object().with("file", to_base64(file)).with_number("chunks", convert(f64, run.chunks)).with("played", played);
+}
+
+// ---------------------------------------------------------------- raw audio of every kind
+
+struct RawAudioRun { track: JsValue; source: JsValue; }
+fn raw_audio_add(context: usize, encoder: JsValue, i: i32): JsValue {
+    var run = bits(RawAudioRun*, context);
+    if i == 0 {
+        encoder.call1("addAudioTrack", run.track).must();
+        js_await(encoder.call1("addAudio", run.source)).must();
+    }
+    var frame = js_object().with("data", expected_rgba(i % 8)).with("format", js_literal("rgba"));
+    js_await(encoder.call1("addFrame", frame)).must();
+    return js_undefined();
+}
+
+fn float_samples(array: JsValue): ByteBuffer {
+    var buffer: ByteBuffer = default;
+    array.bytes_into(&buffer);
+    return buffer;
+}
+
+// The browser's own decoder must hear the same, at the same time: the best signal to noise ratio
+// over offsets of up to 3000 samples, { ratio, late, length }.
+fn hearing(decoded: JsValue, original: JsValue): JsValue {
+    var sound_bytes = float_samples(decoded.call1("getChannelData", js_int(0)).must());
+    defer bytes_dispose(&sound_bytes);
+    var original_bytes = float_samples(original);
+    defer bytes_dispose(&original_bytes);
+    var sound = bits(f32*, sound_bytes.data);
+    var source = bits(f32*, original_bytes.data);
+    var sound_count = convert(i32, sound_bytes.length / 4);
+    var math = js_global("Math");
+    var best = js_object().with_number("ratio", -1.0 / 0.0);
+    var best_ratio = -1.0 / 0.0;
+    for (var late = -3000; late <= 3000; late++) {
+        var signal = 0.0;
+        var noise = 0.0;
+        for (var at = 5000; at < 39000; at += 7) {
+            var value = convert(f64, source[at]);
+            signal += value * value;
+            var index = at + late;
+            var heard = index >= 0 && index < sound_count ? convert(f64, sound[index]) : 0.0 / 0.0;
+            var difference = value - heard;
+            noise += difference * difference;
+        }
+        var ratio = 10.0 * math.call1("log10", js_number(signal / noise)).number();
+        if ratio > best_ratio {
+            best_ratio = ratio;
+            best = js_object().with_number("ratio", ratio).with_number("late", convert(f64, late));
+        }
+    }
+    return best.with("length", decoded.get("length"));
+}
+
+// Raw audio of every kind the browser has: { file, same, played, heard }.
+fn suite_raw_audio(context: usize, codec: JsValue): JsValue {
+    if js_global("OfflineAudioContext").is_undefined() { return js_object().with("skip", js_literal("no Web Audio")); }
+    var audio_context = js_new3("OfflineAudioContext", js_int(2), js_int(44100), js_int(44100)).must();
+    var frequencies: i32[2] = {440, 1000};
+    for (var channel = 0; channel < 2; channel++) {
+        var frequency = frequencies[channel];
+        var oscillator = js_new2("OscillatorNode", audio_context, js_object().with_number("frequency", convert(f64, frequency))).must();
+        var panner = js_new2("StereoPannerNode", audio_context, js_object().with_number("pan", channel != 0 ? 1.0 : -1.0)).must();
+        var gain = js_new2("GainNode", audio_context, js_parse('{ gain: 0.5 }')).must();
+        oscillator.call1("connect", gain).call1("connect", panner).call1("connect", audio_context.get("destination")).must();
+        // It never repeats, so there is only one time at which it fits.
+        oscillator.get("frequency").call2("linearRampToValueAtTime", js_int(frequency * 3), js_int(1)).must();
+        oscillator.call0("start").must();
+    }
+    var buffer = js_await(audio_context.call0("startRendering")).must();
+    var channels = js_array2(buffer.call1("getChannelData", js_int(0)).must(), buffer.call1("getChannelData", js_int(1)).must());
+    var names = js_array();
+    var sources = js_array();
+    names.push(js_literal("AudioBuffer"));
+    sources.push(buffer);
+    names.push(js_literal("arrays"));
+    sources.push(js_object().with("data", channels).with_number("sampleRate", 44100.0));
+    if !js_global("AudioData").is_undefined() {
+        var data = js_new1("Float32Array", js_int(2 * 44100)).must();
+        data.call2("set", channels.at(0), js_int(0)).must();
+        data.call2("set", channels.at(1), js_int(44100)).must();
+        var described = js_parse('{ format: "f32-planar", sampleRate: 44100, numberOfFrames: 44100, numberOfChannels: 2, timestamp: 0 }').with("data", data);
+        names.push(js_literal("AudioData"));
+        sources.push(js_new1("AudioData", described).must());
+    }
+    var track = js_object().with("codec", codec).with_number("sampleRate", 44100.0).with_number("numberOfChannels", 2.0).with_number("bitrate", 128000.0);
+    var files = js_object();
+    for (var k: u32 = 0; k < sources.length(); k++) {
+        var run: RawAudioRun = {track: track, source: sources.at(k)};
+        files.set_key(names.at(k), encode_worker(raw_audio_add, bits(usize, &run), js_parse('{ frames: 30 }')));
+    }
+    var first = files.get("AudioBuffer");
+    var options = js_object().with_number("width", convert(f64, scene.width)).with_number("height", convert(f64, scene.height))
+        .with_number("time", 0.5).with("points", js_parse("[[40, 30]]"));
+    var played = play_back(first, options);
+    var decoder = js_new3("OfflineAudioContext", js_int(2), js_int(1), js_int(44100)).must();
+    var decoded = js_await(decoder.call1("decodeAudioData", first.call0("slice").get("buffer")));
+    var heard = js_undefined();
+    if decoded.failed() {
+        heard = js_object().with("error", js_text_of(js_exception()));
+    } else {
+        heard = hearing(decoded, channels.at(0));
+    }
+    var all_same = true;
+    for (var k: u32 = 0; k < names.length(); k++) {
+        if !same(files.get_key(names.at(k)), first) { all_same = false; }
+    }
+    return js_object().with("file", to_base64(first)).with("same", js_bool(all_same)).with("played", played).with("heard", heard);
+}
+
+fn suite_media_add(functions: JsValue, name: u8*, body: function(JsValue, usize, JsValue)): void {
+    functions.set(name, js_async_function(body, 0));
+}
+
+fn suite_media_page_functions(functions: JsValue): void {
+    suite_media_add(functions, "suite_video_colors", suite_video_colors);
+    suite_media_add(functions, "suite_audio_encoder", suite_audio_encoder);
+    suite_media_add(functions, "suite_raw_audio", suite_raw_audio);
+}

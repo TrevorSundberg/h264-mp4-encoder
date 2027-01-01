@@ -1,0 +1,25 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Native build on macOS arm64.
+import tower;
+import library.libc;
+import library.vector;
+import main;
+import system;
+import system_posix;
+import system_macos;
+
+extern fn opendir(path: u8*): void*;
+extern fn readdir(directory: void*): void*;
+extern fn lstat(path: u8*, data: void*): i32;
+
+export fn platform_status(path: u8*, status: FileStatus*): void {
+    macos_status(path, status, lstat);
+}
+
+export fn platform_directory_names(path: u8*, names: vector(u8*)*): bool {
+    // Darwin struct dirent.d_name starts at offset 21.
+    return posix_names(path, names, opendir, readdir, 21);
+}
+
+exit(build_main());

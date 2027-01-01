@@ -1,0 +1,202 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The package build, in Tower. scripts/build.mjs compiles it for the system it runs on (the entry linux.tower or
+// windows.tower: this module with that system's platform layer, see system.tower) and runs it in the repository's
+// root directory (see the comment at the top of scripts/build.mjs).
+//
+//   build --verify DIR   compare the generated package with another build, without rebuilding
+//   build [--cli] [--native] [--jobs N] [--names] [--only N] [--expect-arch ARCH]
+//     --expect-arch ARCH   require the requested Node architecture before selecting build tools
+//     --cli      also the command line encoder, the native test modules (build/cli.wasm, kernels, inter...)
+//                and the Tower tests (build/test, see tests.tower)
+//     --native   only the WebAssembly modules in build/ (npm run build:native), not the package files
+//     --jobs N   compile at most N modules at once (default: the number of processors, at most 6)
+//     --names    keep the name section in every module (for profiles and size lists; not for publishing)
+//     --only N   only the modules named N (comma-separated names of package_contents.tower), with --native
+//     --compile N   (internal) compile the module named N, logging to standard output: the processes of
+//                   wasm_compile_all
+//
+// Steps: the worker script (it becomes part of the library module), the WebAssembly modules, then the files of
+// the package from the public entry, Tower launchers, declarations and copies, then checks and sizes.
+// What goes where is in package_contents.tower.
+import tower;
+import library.bytes;
+import library.bytes_types;
+import library.vector;
+import library.libc;
+import system;
+import library.build_text;
+import wasm_build;
+import package_contents;
+import package_files;
+import tests;
+import verification;
+
+struct Options { cli: bool; native: bool; names: bool; jobs: i32; only: u8*; compile: u8*; verify: u8*; }
+
+fn options_read(options: Options*): void {
+    var arguments: vector(u8*) = default;
+    defer names_dispose(&arguments);
+    process_arguments(&arguments);
+    if arguments.length == 2 && text_equal(arguments.data[0], "--verify") {
+        if arguments.data[1][0] == 0 { fail("--verify requires a reference directory", null); }
+        options.verify = text_copy(arguments.data[1]);
+        return;
+    }
+    options.jobs = processor_count();
+    if options.jobs > 6 { options.jobs = 6; }
+    if options.jobs < 1 { options.jobs = 1; }
+    for (var i: usize = 0; i < arguments.length; i++) {
+        var argument = arguments.data[i];
+        if text_equal(argument, "--cli") { options.cli = true; }
+        else if text_equal(argument, "--native") { options.native = true; }
+        else if text_equal(argument, "--names") { options.names = true; }
+        else if text_equal(argument, "--expect-arch") && i + 1 < arguments.length {
+            i++;
+            verify_architecture(arguments.data[i]);
+        }
+        else if text_equal(argument, "--only") && i + 1 < arguments.length {
+            i++;
+            options.only = text_copy(arguments.data[i]);
+        }
+        else if text_equal(argument, "--compile") && i + 1 < arguments.length {
+            i++;
+            options.compile = text_copy(arguments.data[i]);
+        }
+        else if text_equal(argument, "--jobs") && i + 1 < arguments.length {
+            i++;
+            var jobs = text_unsigned(arguments.data[i]);
+            if jobs < 1 || jobs > 64 { fail("--jobs takes a number from 1 to 64", null); }
+            options.jobs = convert(i32, jobs);
+        } else {
+            fail("unknown argument ", argument);
+        }
+    }
+    if options.only != null && !options.native { fail("--only goes with --native (the package needs every module)", null); }
+}
+
+// Whether `name` is one of the comma-separated names in `list`.
+fn name_listed(list: u8*, name: u8*): bool {
+    var length = strlen(name);
+    var at: usize = 0;
+    loop {
+        var end = at;
+        while list[end] != 0 && list[end] != b',' { end++; }
+        if end - at == length && memcmp(list + at, name, length) == 0 { return true; }
+        if list[end] == 0 { return false; }
+        at = end + 1;
+    }
+}
+
+// Ends the build if one of the comma-separated names in `list` is not that of a selected module.
+fn names_check(list: u8*, selected: WasmTarget*, count: usize): void {
+    var name: ByteBuffer = default;
+    defer bytes_dispose(&name);
+    var at: usize = 0;
+    loop {
+        var end = at;
+        while list[end] != 0 && list[end] != b',' { end++; }
+        text_clear(&name);
+        text_add_bytes(&name, list + at, end - at);
+        var found = false;
+        for (var i: usize = 0; i < count; i++) { found = found || text_equal(selected[i].name, name.data); }
+        if !found { fail("--only: no such module (or one that needs --cli): ", name.data); }
+        if list[end] == 0 { return; }
+        at = end + 1;
+    }
+}
+
+// A process of wasm_compile_all: the module named options.compile, with everything on standard output (its log).
+fn compile_one(options: Options*): i32 {
+    var toolchain: Toolchain = default;
+    defer toolchain_close(&toolchain);
+    toolchain_open(&toolchain, false);
+    toolchain.jobs = 1;
+    toolchain.names = options.names;
+    var all: WasmTarget[14];
+    wasm_targets(&all);
+    var tests: vector(WasmTarget*) = default;
+    defer vector_dispose(&tests);
+    test_targets(&tests);
+    var target: WasmTarget* = null;
+    for (var i: usize = 0; i < WasmTargetCount; i++) {
+        if text_equal(all[i].name, options.compile) { target = &all[i]; }
+    }
+    foreach (var test in &tests) {
+        if text_equal(test.name, options.compile) { target = test; }
+    }
+    if target == null { fail("there is no module named ", options.compile); }
+    return wasm_compile(&toolchain, target, platform_standard_output()) ? 0 : 1;
+}
+
+fn build_main(): i32 {
+    var started = milliseconds();
+    var options: Options = default;
+    options_read(&options);
+    if options.verify != null {
+        verify_outputs(options.verify);
+        free(options.verify);
+        return 0;
+    }
+    if options.compile != null { return compile_one(&options); }
+    var toolchain: Toolchain = default;
+    defer toolchain_close(&toolchain);
+    toolchain_open(&toolchain, true);
+    toolchain.jobs = options.jobs;
+    toolchain.names = options.names;
+    var version: ByteBuffer = default;
+    defer bytes_dispose(&version);
+    package_version(&version);
+    var library: ByteBuffer = default;
+    defer bytes_dispose(&library);
+    path_join(&library, toolchain.release.sdk, "library/js");
+
+    var worker: ByteBuffer = default;
+    defer bytes_dispose(&worker);
+    prepare_worker(library.data, &worker);
+
+    var all: WasmTarget[14];
+    wasm_targets(&all);
+    var tests: vector(WasmTarget*) = default;
+    defer vector_dispose(&tests);
+    if options.cli { test_targets(&tests); }
+    var selected = alloc(WasmTarget, WasmTargetCount + tests.length);
+    if selected == null { out_of_memory(); }
+    defer free(selected);
+    var count: usize = 0;
+    for (var i: usize = 0; i < WasmTargetCount; i++) {
+        if all[i].cli && !options.cli { continue; }
+        if options.only != null && !name_listed(options.only, all[i].name) { continue; }
+        selected[count] = all[i];
+        count++;
+    }
+    foreach (var test in &tests) {
+        if options.only != null && !name_listed(options.only, test.name) { continue; }
+        selected[count] = *test;
+        count++;
+    }
+    if options.only != null { names_check(options.only, selected, count); }
+    if options.cli { copy_test_javascript(library.data); }
+    var shaders: vector(u8*) = default;
+    defer names_dispose(&shaders);
+    generators(&shaders);
+    generate_sources(&toolchain, &shaders);
+    wasm_compile_all(&toolchain, selected, count);
+
+    if !options.native {
+        clean();
+        make_scripts(library.data, version.data, &worker);
+        copy_files();
+        check_markers(&worker);
+    }
+    size_report(options.native);
+    var line: ByteBuffer = default;
+    defer bytes_dispose(&line);
+    text_set(&line, "built h264-mp4-encoder ");
+    text_add(&line, version.data);
+    text_add(&line, " in ");
+    text_add_signed(&line, milliseconds() - started);
+    text_add(&line, " ms\n");
+    say(line.data);
+    return 0;
+}

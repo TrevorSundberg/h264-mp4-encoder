@@ -1,0 +1,50 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The residual of P frames. Every block is predicted and quantized by itself; then `decide` looks
+// at whole macroblocks, and `finish` adds what is left to the predictions. This is what `luma` and
+// `chroma` share.
+import tower;
+import library.float_vectors;
+import library.vector_lanes;
+import library.vector_bits;
+import library.graphics.shader_modules;
+import shader_common;
+import shader_transform;
+
+/// Besides the levels, estimates their bits, and how much of the error they remove, in 16ths of the
+/// squared step between levels.
+[private] var lengths: i32_4;
+[private] var gain: f32_4;
+[private] var last_place: i32_4;
+
+fn note_column(c: i32_4, level: i32_4, f: i32_4, places: i32_4, shift: u32): void {
+    var l = abs(level);
+    var some = not_equal_lanes(l, splat4i(0));
+    lengths = lengths + select_lanes(splat4i(0), first_leading_bit(l) * 2 + 2, some);
+    var levels_f = convert_lanes(f32_4, l);
+    gain = gain + levels_f * (convert_lanes(f32_4, abs(c) * f) * (2.0 / convert(f32, convert(u32, 1) << shift)) - levels_f);
+    last_place = max(last_place, select_lanes(splat4i(-1), places, some));
+}
+
+fn describe(m: Block, found: Block, f: i32_4, first: i32, shift: u32): u32 {
+    var nonzero = count_block(found);
+    if nonzero == 0 { return 0; }
+    lengths = splat4i(0);
+    gain = splat4f(0.0);
+    last_place = splat4i(-1);
+    note_column(m.rows[0], found.rows[0], f.xzxz, {0, 2, 3, 9}, shift);
+    note_column(m.rows[1], found.rows[1], f.zyzy, {1, 4, 8, 10}, shift);
+    note_column(m.rows[2], found.rows[2], f.xzxz, {5, 7, 11, 14}, shift);
+    note_column(m.rows[3], found.rows[3], f.zyzy, {6, 12, 13, 15}, shift);
+    var zeros = max(max(last_place.x, last_place.y), max(last_place.z, last_place.w)) + 1 - first - bits(i32, nonzero);
+    var total = lengths.x + lengths.y + lengths.z + lengths.w + 2 + zeros / 2;
+    var removed = clamp((gain.x + gain.y + gain.z + gain.w) * 16.0, 0.0, 65535.0);
+    return nonzero | (bits(u32, clamp(total, 1, 255)) << 8) | (convert(u32, removed) << 16);
+}
+
+fn store_block(at: u32, m: Block): void {
+    levels[at] = pack_vector(m.rows[0].xy); levels[at + 1] = pack_vector(m.rows[0].zw);
+    levels[at + 2] = pack_vector(m.rows[1].xy); levels[at + 3] = pack_vector(m.rows[1].zw);
+    levels[at + 4] = pack_vector(m.rows[2].xy); levels[at + 5] = pack_vector(m.rows[2].zw);
+    levels[at + 6] = pack_vector(m.rows[3].xy); levels[at + 7] = pack_vector(m.rows[3].zw);
+}

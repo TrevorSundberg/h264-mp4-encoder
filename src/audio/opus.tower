@@ -1,0 +1,2283 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// An Opus encoder for music and any other sound: the CELT layer of RFC 6716 (with RFC 8251) at 48 kHz, in
+// packets of 20 ms with a variable size. More than two channels are several streams in a packet (RFC 7845).
+//
+// A frame is transformed as one long block, or as eight short ones where a sound starts, and divided into
+// 21 bands. For each band the level is coded, and the shape: the direction of the vector of its coefficients,
+// as a number of pulses at places in the band. How many pulses there are follows from rules that the decoder
+// repeats, from a tilt and from boosts of single bands. So most of this file has to do exactly what the format
+// says. What is left to choose is chosen like this: a model of what the ear cannot hear says how many bits each
+// band needs. That sets the size of the packet, and tilt and boosts bring the rules near to it.
+//
+// The bytes of a packet depend on the order and the precision of the floating-point operations. Conversions of
+// floats to integers saturate (the *_trunc_sat_* functions), and those of integers keep the low bits (`bits`
+// between equal widths, masks before `convert` to narrower ones). The build without SIMD gives the same bytes,
+// as it calculates the four lanes of a vector in the same way.
+//
+// Every user downloads this, and it is fast enough without unrolled loops and copies of functions: every
+// function is optimized for size (OptimizeMinSize). Those that are used in many places that need not be fast
+// stay out of line (OptimizeNoInline), and those that run a few times in a frame are also cold (OptimizeCold).
+import tower;
+import common;
+import library.mdct;
+import library.optimization;
+import library.simd128;
+import {abs, clz32} from library.c_integers;
+import library.float_math;
+import library.log2f;
+import library.exp2f;
+import library.atan2f;
+import library.trigonometry;
+
+// Samples per channel in a packet.
+var OpusFrame: u32 = 960;
+
+var Frame: u32 = 960;
+var Levels: u32 = 3;
+var Blocks: u32 = 8;            // Short blocks in a frame: 1 << Levels.
+var Short: u32 = 120;           // Frame / Blocks
+var Overlap: u32 = 120;         // Of a block with the next, which is also the delay.
+var Bands: u32 = 21;
+var MaxWidth: u32 = 176;        // Coefficients of the widest band: 22 * Blocks.
+var Coded: u32 = 800;           // Coefficients below 20 kHz, which is all that the format codes: 100 * Blocks.
+var Bit: i32 = 8;               // Bits are often counted in eighths.
+var MaxFine: i32 = 8;           // Bits that refine a level.
+var MaxFrameBytes: u32 = 1275;
+var MinPeriod: i32 = 15;
+var MaxPeriod: i32 = 1022;
+var History: u32 = 1032;        // Samples that the pitch filter looks back.
+var Qualities: i32 = 11;
+var Smearing: u32 = 10;         // The usual one of the four values that the format has.
+var PulseSteps: u32 = 40;       // The numbers of pulses that the format knows for a vector.
+var CombinationRows: u32 = 15;
+var CombinationColumns: u32 = 178;
+var SignalSize: u32 = 2112;     // History + Overlap + Frame
+var ReadySize: u32 = 1080;      // Overlap + Frame
+
+// ---------------------------------------------------------------------------------------
+// What this encoder chooses, by measurements with 15 different sounds.
+// ---------------------------------------------------------------------------------------
+
+// How much the size of packets follows what the ear needs: 0 is not at all.
+var Variation: f32 = 0.5;
+// How much the needs of the ear change the usual shares of the bands.
+var Adaption: f32 = 0.25;
+// The noise that a band masks is so many dB below it, for the lowest and the highest band.
+var MaskingLow: f32 = 18.0;
+var MaskingHigh: f32 = 6.0;
+// How much louder noise would be than where the signal is even, from which on short blocks are used.
+var Attack: f32 = 5.0;
+// Tones mask so many dB less noise than noise does.
+var Tonality: f32 = 16.0;
+// The least correlation at which the pitch filter is used, and how much of the best strength it gets.
+var PitchLeast: f32 = 0.4;
+var PitchPart: f32 = 0.5;
+
+// pi / 4, 2 / pi and the square root of 1 / 2.
+var QuarterPi: f32 = 0.78539816339744830962;
+var TwoOverPi: f32 = 0.63661977236758134308;
+var SquareRootHalf: f32 = 0.70710678118654752440;
+
+// ---------------------------------------------------------------------------------------
+// Numbers that the format prescribes. They are from RFC 6716 and the reference code in it, whose license
+// is in THIRD_PARTY_LICENSES.md (constants from RFC 6716, BSD).
+// ---------------------------------------------------------------------------------------
+
+// Where the bands start, in units of 200 Hz.
+var Edges: u8[22] = {
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 34, 40, 48, 60, 78, 100,
+};
+
+// Bits for each band at eleven qualities, in 1/32 bit per coefficient.
+var AllocationTable: u8[21][11] = {
+    {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {90, 80, 75, 69, 63, 56, 49, 40, 34, 29, 20, 18, 10, 0, 0, 0, 0, 0, 0, 0, 0},
+    {110, 100, 90, 84, 78, 71, 65, 58, 51, 45, 39, 32, 26, 20, 12, 0, 0, 0, 0, 0, 0},
+    {118, 110, 103, 93, 86, 80, 75, 70, 65, 59, 53, 47, 40, 31, 23, 15, 4, 0, 0, 0, 0},
+    {126, 119, 112, 104, 95, 89, 83, 78, 72, 66, 60, 54, 47, 39, 32, 25, 17, 12, 1, 0, 0},
+    {134, 127, 120, 114, 103, 97, 91, 85, 78, 72, 66, 60, 54, 47, 41, 35, 29, 23, 16, 10, 1},
+    {144, 137, 130, 124, 113, 107, 101, 95, 88, 82, 76, 70, 64, 57, 51, 45, 39, 33, 26, 15, 1},
+    {152, 145, 138, 132, 123, 117, 111, 105, 98, 92, 86, 80, 74, 67, 61, 55, 49, 43, 36, 20, 1},
+    {162, 155, 148, 142, 133, 127, 121, 115, 108, 102, 96, 90, 84, 77, 71, 65, 59, 53, 46, 30, 1},
+    {172, 165, 158, 152, 143, 137, 131, 125, 118, 112, 106, 100, 94, 87, 81, 75, 69, 63, 56, 45, 20},
+    {200, 200, 200, 200, 200, 200, 200, 200, 198, 193, 188, 183, 178, 173, 168, 163, 158, 153, 148, 129, 104},
+};
+
+// The most that a band can use, for mono and stereo, in 1/32 bit per coefficient less 64.
+var Caps: u8[21][2] = {
+    {193, 193, 193, 193, 193, 193, 193, 193, 193, 193, 193, 193, 194, 194, 194, 184, 184, 173, 139, 65, 39},
+    {204, 204, 204, 204, 204, 204, 204, 204, 201, 201, 201, 201, 198, 198, 198, 187, 187, 175, 140, 66, 40},
+};
+
+// The usual level of each band, in 1/16 of a factor of two.
+var Means: u8[21] = {
+    103, 100, 92, 85, 81, 77, 72, 70, 78, 75, 73, 71, 78, 74, 69, 72, 70, 74, 76, 71, 60,
+};
+
+// Coarse levels: the probability of 0 in 1/256 and how fast the others fall, with and without the last frame.
+var Laplace: u8[2][21][2] = {
+    {{42, 121}, {96, 66}, {108, 43}, {111, 40}, {117, 44}, {123, 32}, {120, 36}, {119, 33}, {127, 33}, {134, 34},
+     {139, 21}, {147, 23}, {152, 20}, {158, 25}, {154, 26}, {166, 21}, {173, 16}, {184, 13}, {184, 10},
+     {150, 13}, {139, 15}},
+    {{22, 178}, {63, 114}, {74, 82}, {84, 83}, {92, 82}, {103, 62}, {96, 72}, {96, 67}, {101, 73}, {107, 72}, {113, 55},
+     {118, 52}, {125, 52}, {118, 52}, {117, 55}, {135, 49}, {137, 39}, {157, 32}, {145, 29}, {97, 33}, {77, 40}},
+};
+
+// The changes of resolution that a band can choose from, by [short blocks][tf_select][tf_change].
+var ResolutionTable: i8[2][2][2] = {{{0, -2}, {0, -3}}, {{3, 0}, {1, -1}}};
+
+// The taps of the pitch filter: at the period, and one and two samples beside it.
+var Taps: f32[3] = {0.3066406250, 0.2170410156, 0.1296386719};
+
+// Cumulative probabilities of the tilt.
+var Trims: u8[12] = {0, 2, 4, 9, 19, 41, 87, 109, 119, 124, 126, 128};
+
+// 2^(14 + i / 8), for angle_steps.
+var AngleRoots: u16[8] = {16384, 17866, 19483, 21247, 23170, 25267, 27554, 30048};
+
+// The order in time of the blocks that exchange_resolution makes, for 4 and for 8 blocks.
+var TimeOrders: u8[8][2] = {{3, 0, 2, 1, 0, 0, 0, 0}, {7, 0, 4, 3, 6, 1, 5, 2}};
+
+// ---------------------------------------------------------------------------------------
+// Small helpers.
+// ---------------------------------------------------------------------------------------
+
+[optimize(OptimizeMinSize)]
+fn min_i(a: i32, b: i32): i32 { return a < b ? a : b; }
+[optimize(OptimizeMinSize)]
+fn max_i(a: i32, b: i32): i32 { return a > b ? a : b; }
+[optimize(OptimizeMinSize)]
+fn clamp_i(v: i32, low: i32, high: i32): i32 { return min_i(max_i(v, low), high); }
+[optimize(OptimizeMinSize)]
+fn min_f(a: f32, b: f32): f32 { return a < b ? a : b; }
+[optimize(OptimizeMinSize)]
+fn max_f(a: f32, b: f32): f32 { return a > b ? a : b; }
+[optimize(OptimizeMinSize)]
+fn clamp_f(v: f32, low: f32, high: f32): f32 { return min_f(max_f(v, low), high); }
+
+// The low 32 bits.
+[optimize(OptimizeMinSize)]
+fn wrap_u32(v: u64): u32 { return convert(u32, v & 0xFFFFFFFF); }
+
+// 1 for true and 0 for false.
+[optimize(OptimizeMinSize)]
+fn as_u32(flag: bool): u32 { return flag ? 1 : 0; }
+[optimize(OptimizeMinSize)]
+fn as_i32(flag: bool): i32 { return flag ? 1 : 0; }
+
+// The number of bits of v, without leading zeros. 0 for 0.
+[optimize(OptimizeMinSize)]
+fn bit_length(v: u32): u32 { return 32 - clz32(v); }
+
+[optimize(OptimizeMinSize)]
+fn width_of(band: u32): u32 { return (convert(u32, Edges[band + 1]) - Edges[band]) * Blocks; }
+
+// Where a band starts, in coefficients.
+[optimize(OptimizeMinSize)]
+fn start_of(band: u32): u32 { return convert(u32, Edges[band]) * Blocks; }
+
+// 8 log2(v), rounded up in the way of the format: from 16 bits of v, which are rounded up as well.
+[optimize(OptimizeMinSize | OptimizeNoInline)]
+fn log2_eighths(v: u32): u32 {
+    var log = bit_length(v) - 1;
+    var m = log > 15 ? ((v - 1) >> (log - 15)) + 1 : v << (15 - log);
+    for (var i = 0; i < 3; i++) {
+        m = wrap_u32((convert(u64, m) * m + 0x7FFF) >> 15);
+        log *= 2;
+        if m >= 0x10000 {
+            m = (m + 1) >> 1;
+            log++;
+        }
+    }
+    return log + as_u32(m > 0x8000);
+}
+
+// The sum of four lanes. Vectors of library.simd128 hold four floats: where there is no SIMD (scalar.wasm), the
+// compiler takes them apart, and both calculate the same. Always inlined, as a v128 argument would go through memory.
+[optimize(OptimizeMinSize | OptimizeAlwaysInline)]
+fn sum4(v: v128): f32 {
+    return (f32x4_extract_lane(v, 0) + f32x4_extract_lane(v, 2)) + (f32x4_extract_lane(v, 1) + f32x4_extract_lane(v, 3));
+}
+
+[optimize(OptimizeMinSize | OptimizeNoInline)]
+fn dot(a: f32*, b: f32*, n: u32): f32 {
+    var i: u32 = 0;
+    var sums = f32x4_splat(0.0);
+    while i + 4 <= n {
+        sums = f32x4_add(sums, f32x4_mul(v128_load(a + i), v128_load(b + i)));
+        i += 4;
+    }
+    var sum = sum4(sums);
+    while i < n {
+        sum += a[i] * b[i];
+        i++;
+    }
+    return sum;
+}
+
+// ---------------------------------------------------------------------------------------
+// The range coder. Symbols fill a packet from its start, and plain bits from its end.
+// ---------------------------------------------------------------------------------------
+struct Coder {
+    low: u32;
+    range: u32;
+    used: u32;       // Whole bits so far, with a few that the last symbol has not settled yet.
+    held: i32;       // The last byte, which can still get a carry, or -1.
+    full: u32;       // Bytes of 255 after it, through which a carry would pass.
+    head_size: u32;
+    tail_size: u32;
+    tail: u32;
+    tail_bits: u32;
+    head_bytes: u8*;
+    tail_bytes: u8*;
+}
+
+[optimize(OptimizeMinSize)]
+fn Coder_start(c: Coder*, head: u8*, tail: u8*): void {
+    *c = {range: 0x80000000, used: 33, held: -1, head_bytes: head, tail_bytes: tail, ..default};
+}
+
+// Bits that a decoder will have read so far, rounded up, and the same in eighths.
+[optimize(OptimizeMinSize)]
+fn Coder_bits(c: Coder*): u32 { return c.used - bit_length(c.range); }
+
+[optimize(OptimizeMinSize | OptimizeNoInline)]
+fn Coder_eighths(c: Coder*): u32 {
+    var log = bit_length(c.range);
+    var m = c.range >> (log - 16);
+    for (var i = 0; i < 3; i++) {
+        m = m * m >> 15;
+        log = log * 2 + (m >> 16);
+        m >>= m >> 16;
+    }
+    return c.used * 8 - log;
+}
+
+// Takes nine bits: a carry for the bytes before, and the next byte.
+[optimize(OptimizeMinSize | OptimizeNoInline)]
+fn Coder_shift(c: Coder*, value: u32): void {
+    if value == 255 {
+        c.full++;
+        return;
+    }
+    var carry = value >> 8;
+    if c.held >= 0 {
+        c.head_bytes[c.head_size] = convert(u8, (bits(u32, c.held) + carry) & 255);
+        c.head_size++;
+    }
+    while c.full != 0 {
+        c.head_bytes[c.head_size] = convert(u8, (255 + carry) & 255);
+        c.head_size++;
+        c.full--;
+    }
+    c.held = convert(i32, value & 255);
+}
+
+[optimize(OptimizeMinSize | OptimizeNoInline)]
+fn Coder_settle(c: Coder*): void {
+    while c.range <= 0x800000 {
+        c.shift(c.low >> 23);
+        c.low = c.low << 8 & 0x7FFFFFFF;
+        c.range <<= 8;
+        c.used += 8;
+    }
+}
+
+// A symbol that has the part from `from` to `to` of the probabilities, which sum to `total`.
+[optimize(OptimizeMinSize | OptimizeNoInline)]
+fn Coder_put_symbol(c: Coder*, from: u32, to: u32, total: u32): void {
+    var unit = c.range / total;
+    if from != 0 {
+        c.low += c.range - unit * (total - from);
+        c.range = unit * (to - from);
+    } else {
+        c.range -= unit * (total - to);
+    }
+    c.settle();
+}
+
+// A flag that is set with a probability of 1 / 2^rarity.
+[optimize(OptimizeMinSize | OptimizeNoInline)]
+fn Coder_put_flag(c: Coder*, flag: bool, rarity: u32): void {
+    var part = c.range >> rarity;
+    c.range -= part;
+    if flag {
+        c.low += c.range;
+        c.range = part;
+    }
+    c.settle();
+}
+
+[optimize(OptimizeMinSize | OptimizeNoInline)]
+fn Coder_put_bits(c: Coder*, value: u32, count: u32): void {
+    c.tail |= value << c.tail_bits;
+    c.tail_bits += count;
+    c.used += count;
+    while c.tail_bits >= 8 {
+        c.tail_bytes[c.tail_size] = convert(u8, c.tail & 255);
+        c.tail_size++;
+        c.tail >>= 8;
+        c.tail_bits -= 8;
+    }
+}
+
+// One of `total` values that are equally likely.
+[optimize(OptimizeMinSize | OptimizeNoInline)]
+fn Coder_put_uniform(c: Coder*, value: u32, total: u32): void {
+    var length = bit_length(total - 1);
+    if length <= 8 {
+        c.put_symbol(value, value + 1, total);
+        return;
+    }
+    var rest = length - 8;
+    var one: u32 = 1;
+    c.put_symbol(value >> rest, (value >> rest) + 1, ((total - 1) >> rest) + 1);
+    c.put_bits(value & ((one << rest) - 1), rest);
+}
+
+// Writes the packet: the shortest number that is inside the range, zeros, and the bits from the end.
+[optimize(OptimizeMinSize | OptimizeNoInline | OptimizeCold)]
+fn Coder_finish(c: Coder*, out: u8*, size: u32): void {
+    var count = 32 - bits(i32, bit_length(c.range));
+    var mask: u32 = 0x7FFFFFFF >> bits(u32, count);
+    var end = (c.low + mask) & ~mask;
+    if (end | mask) >= c.low + c.range {
+        count++;
+        mask >>= 1;
+        end = (c.low + mask) & ~mask;
+    }
+    while count > 0 {
+        c.shift(end >> 23);
+        end = end << 8 & 0x7FFFFFFF;
+        count -= 8;
+    }
+    c.shift(0); // Writes what was held back.
+    var head = bits(u32, min_i(bits(i32, c.head_size), bits(i32, size - c.tail_size)));
+    copy(out, c.head_bytes, head);
+    fill(out + head, 0, size - head);
+    for (var i: u32 = 0; i < c.tail_size; i++) {
+        out[size - 1 - i] = c.tail_bytes[i];
+    }
+    if c.tail_bits != 0 {
+        out[size - 1 - c.tail_size] |= convert(u8, c.tail & 255);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The encoder.
+// ---------------------------------------------------------------------------------------
+
+struct Pitch {
+    period: u32;
+    strength: u32; // 0 is off, 8 subtracts three quarters.
+}
+
+// One Opus stream: a channel, or two that are coded together.
+struct Stream {
+    channels: u32;
+    inputs: u32[2];   // Which channels of the caller it codes.
+    bands: u32;       // Fewer at low bitrates.
+    bandwidth: u32;   // As the first byte of a packet names it: 0 has the fewest bands, 3 has all.
+    budget: f32;      // The average size of a packet, in bits.
+
+    last: f32[2];                  // The last sample of the input.
+    signal: f32[SignalSize][2];    // Before the pitch filter: History + Overlap + Frame samples per channel.
+    filtered: f32[Overlap][2];     // The end of the last frame after it.
+    pitch: Pitch;                  // Of the last frame.
+    levels: f32[Bands][2];         // Of the last frame, as the decoder has them.
+    seed: u32;                     // The range at the end of the last frame, from which noise is made.
+    dual: u32;                     // Whether the channels were coded apart in the last frame,
+    shaped: u32;                   // and how many bands had a shape.
+}
+
+struct Opus {
+    channels: u32;
+    stream_count: u32;
+    pair_count: u32;
+    mapping: u8[AudioMaxChannels];
+    long_mdct: MdctWorkspace*;
+    short_mdct: MdctWorkspace*;
+    window: f32[Overlap];
+    // See half_of. It is the same with places and pulses exchanged, so the first index is the smaller one.
+    combinations: u32[CombinationColumns][CombinationRows];
+    // What a vector of a size costs with 0, 1, ... steps of pulses, and how many of those steps exist.
+    costs: u16[PulseSteps + 1][MaxWidth + 1];
+    step_counts: u8[MaxWidth + 1];
+    // Of each band: what the decoder's last filter does to its energy, how much of its sound masks what is in the
+    // next band above and below, and the noise that it masks itself and that cannot be heard in silence.
+    emphasis: f32[Bands];
+    upward: f32[Bands];
+    downward: f32[Bands];
+    share: f32[Bands];
+    quiet: f32[Bands];
+    streams: Stream*;
+}
+
+// The number of pulses after some steps: 1, 2, ... 8, then four, eight, ... times as coarse.
+[optimize(OptimizeMinSize)]
+fn pulses_of(step: u32): u32 { return step < 8 ? step : (8 + (step & 7)) << ((step >> 3) - 1); }
+
+// How many of the ways to put pulses into places have a positive number at the first place. With one pulse more
+// it is how many have none or a negative number there, so both together are all ways.
+[optimize(OptimizeMinSize)]
+fn Opus_half_of(o: Opus*, places: u32, pulses: u32): u32 {
+    return places < pulses ? o.combinations[places][pulses] : o.combinations[pulses][places];
+}
+
+[optimize(OptimizeMinSize)]
+fn Opus_codewords(o: Opus*, places: u32, pulses: u32): u32 {
+    return o.half_of(places, pulses) + o.half_of(places, pulses + 1);
+}
+
+[optimize(OptimizeMinSize | OptimizeNoInline | OptimizeCold)]
+fn Opus_prepare_pulses(o: Opus*): void {
+    // u(a, b) = u(a - 1, b) + u(a, b - 1) + u(a - 1, b - 1). Sums that do not fit stay at the largest number.
+    o.combinations[0][0] = 1;
+    for (var a: u32 = 1; a < CombinationRows; a++) {
+        for (var b = a; b < CombinationColumns; b++) {
+            var sum = convert(u64, o.half_of(a - 1, b)) + o.half_of(a, b - 1) + o.half_of(a - 1, b - 1);
+            o.combinations[a][b] = sum > 0xFFFFFFFF ? 0xFFFFFFFF : wrap_u32(sum);
+        }
+    }
+    for (var n: u32 = 2; n <= MaxWidth; n++) {
+        for (var step: u32 = 1; step <= PulseSteps; step++) {
+            var k = pulses_of(step);
+            if min_i(bits(i32, n), bits(i32, k) + 1) >= bits(i32, CombinationRows)
+                || o.half_of(n, k + 1) > 0xFFFFFFFF - o.half_of(n, k) {
+                break;
+            }
+            o.costs[n][step] = convert(u16, log2_eighths(o.codewords(n, k)) & 0xFFFF);
+            o.step_counts[n] = convert(u8, step & 255);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The shape of a band: a vector of length one, coded as a number of pulses at places of the band. If a
+// vector needs more codewords than 32 bits can count, it is halved, and the ratio of the two halves coded.
+//
+// Everything here also calculates what the decoder will get, which later bands are filled from when they
+// have no bits, and which shows how good a choice was.
+// ---------------------------------------------------------------------------------------
+struct Shape {
+    o: Opus*;
+    coder: Coder*;
+    left: i32;       // Eighths of a bit that shapes can still use.
+    band: u32;
+    intensity: u32;  // The first band in which a pair of channels has one shape.
+    seed: u32;
+    blocks: u32;     // 8 if they are short.
+}
+
+[optimize(OptimizeMinSize | OptimizeNoInline)]
+fn scale_to(x: f32*, n: u32, length: f32): void {
+    var energy = dot(x, x, n) + 1e-15;
+    var factor = length / f32_sqrt(energy);
+    for (var i: u32 = 0; i < n; i++) {
+        x[i] *= factor;
+    }
+}
+
+// Each step rotates a pair that is `stride` apart, up the vector and then down again. A step depends on the one
+// `stride` before it, so with a stride of 4 or more, four neighboring steps go at once, in the same order of groups;
+// the steps left over follow one by one.
+[optimize(OptimizeMinSize | OptimizeNoInline)]
+fn rotate_pairs(x: f32*, n: i32, stride: i32, c: f32, s: f32): void {
+    var i: i32 = 0;
+    if stride >= 4 {
+        var cs = f32x4_splat(c);
+        var ss = f32x4_splat(s);
+        while i + 4 <= n - stride {
+            var a = v128_load(x + i);
+            var b = v128_load(x + i + stride);
+            v128_store(x + i + stride, f32x4_add(f32x4_mul(cs, b), f32x4_mul(ss, a)));
+            v128_store(x + i, f32x4_sub(f32x4_mul(cs, a), f32x4_mul(ss, b)));
+            i += 4;
+        }
+    }
+    for (; i < n - stride; i++) {
+        var a = x[i];
+        var b = x[i + stride];
+        x[i + stride] = c * b + s * a;
+        x[i] = c * a - s * b;
+    }
+    i = n - 2 * stride - 1;
+    if stride >= 4 {
+        var cs = f32x4_splat(c);
+        var ss = f32x4_splat(s);
+        while i >= 3 {
+            var a = v128_load(x + i - 3);
+            var b = v128_load(x + i - 3 + stride);
+            v128_store(x + i - 3 + stride, f32x4_add(f32x4_mul(cs, b), f32x4_mul(ss, a)));
+            v128_store(x + i - 3, f32x4_sub(f32x4_mul(cs, a), f32x4_mul(ss, b)));
+            i -= 4;
+        }
+    }
+    for (; i >= 0; i--) {
+        var a = x[i];
+        var b = x[i + stride];
+        x[i + stride] = c * b + s * a;
+        x[i] = c * a - s * b;
+    }
+}
+
+// Smears few pulses over many places, so that they do not sound like tones. direction -1 is the decoder's.
+[optimize(OptimizeMinSize | OptimizeNoInline)]
+fn rotate(x: f32*, n: u32, blocks: u32, pulses: u32, direction: i32): void {
+    if 2 * pulses >= n {
+        return;
+    }
+    var gain = convert(f32, n) / convert(f32, n + Smearing * pulses);
+    var angle = QuarterPi * gain * gain;
+    var square = angle * angle;
+    var c = 1.0 - square / 2.0 * (1.0 - square / 12.0 * (1.0 - square / 30.0 * (1.0 - square / 56.0)));
+    var s = angle * (1.0 - square / 6.0 * (1.0 - square / 20.0 * (1.0 - square / 42.0)));
+    var stride: i32 = 0;
+    if n >= 8 * blocks {
+        // The square root of the size of a block, rounded.
+        stride = 1;
+        while bits(u32, stride * stride + stride) * blocks + (blocks >> 2) < n {
+            stride++;
+        }
+    }
+    var size = bits(i32, n / blocks);
+    var block = x;
+    for (var i: u32 = 0; i < blocks; i++) {
+        if direction < 0 {
+            if stride != 0 {
+                rotate_pairs(block, size, stride, s, c);
+            }
+            rotate_pairs(block, size, 1, c, s);
+        } else {
+            rotate_pairs(block, size, 1, c, -s);
+            if stride != 0 {
+                rotate_pairs(block, size, stride, s, -c);
+            }
+        }
+        block += size;
+    }
+}
+
+// Finds the point with `pulses` pulses whose direction is nearest to x, which has no negative values.
+// Returns its squared length. points has three more places after n, which the caller has set to 1e30.
+[optimize(OptimizeMinSize | OptimizeNoInline)]
+fn search_pulses(x: f32*, n: u32, pulses: u32, points: f32*): f32 {
+    var xy: f32 = 0.0;
+    var yy: f32 = 0.0;
+    var left = pulses;
+    fill(points, 0, n * 4);
+    if pulses > n / 2 {
+        // Most of the way is a projection, from which the pulses that rounding down has left are added.
+        var sum: f32 = 0.0;
+        for (var i: u32 = 0; i < n; i++) {
+            sum += x[i];
+        }
+        if sum > 1e-15 {
+            var factor = (convert(f32, pulses) + 0.8) / sum;
+            for (var i: u32 = 0; i < n; i++) {
+                points[i] = f32_floor(x[i] * factor);
+                yy += points[i] * points[i];
+                xy += points[i] * x[i];
+                left -= u32_trunc_sat_f32(points[i]);
+            }
+        }
+    }
+    if left > pulses || left > n + 3 { // Rounding has gone too far, or there is nothing to go by.
+        fill(points, 0, n * 4);
+        points[0] = convert(f32, pulses);
+        return convert(f32, pulses * pulses);
+    }
+    while left != 0 {
+        // The next pulse goes where (xy + x)^2 / (yy + 2y + 1) is the largest: four places at a time (see sum4),
+        // each lane keeping its best, and then the best of the lanes, the first on a tie.
+        yy += 1.0;
+        var lanes: f32[4];
+        var places: i32[4];
+        var best = f32x4_splat(-1.0);
+        var best_at = i32x4_splat(0);
+        var at = i32x4_make(0, 1, 2, 3);
+        for (var i: u32 = 0; i < n; i += 4) {
+            var p = f32x4_add(f32x4_splat(xy), v128_load(x + i));
+            var q = f32x4_add(f32x4_splat(yy), f32x4_mul(f32x4_splat(2.0), v128_load(points + i)));
+            var score = f32x4_div(f32x4_mul(p, p), q);
+            var better = f32x4_gt(score, best);
+            best = v128_bitselect(score, best, better);
+            best_at = v128_bitselect(at, best_at, better);
+            at = i32x4_add(at, i32x4_splat(4));
+        }
+        lanes = {f32x4_extract_lane(best, 0), f32x4_extract_lane(best, 1), f32x4_extract_lane(best, 2),
+                 f32x4_extract_lane(best, 3)};
+        places = {i32x4_extract_lane(best_at, 0), i32x4_extract_lane(best_at, 1), i32x4_extract_lane(best_at, 2),
+                  i32x4_extract_lane(best_at, 3)};
+        var lane: u32 = 0;
+        for (var i: u32 = 1; i < 4; i++) {
+            if lanes[i] > lanes[lane] {
+                lane = i;
+            }
+        }
+        var place = bits(u32, places[lane]);
+        xy += x[place];
+        yy += 2.0 * points[place];
+        points[place] += 1.0;
+        left--;
+    }
+    return yy;
+}
+
+// Codes a vector as pulses, and replaces it with what the decoder gets, which has the length `gain`.
+// Returns a bit for every block that is not empty.
+[optimize(OptimizeMinSize | OptimizeNoInline)]
+fn Shape_code_pulses(s: Shape*, x: f32*, n: u32, pulses: u32, blocks: u32, gain: f32): u32 {
+    var o = s.o;
+    var sizes: f32[MaxWidth + 4];
+    var points: f32[MaxWidth + 4];
+    rotate(x, n, blocks, pulses, 1);
+    for (var i: u32 = 0; i < n; i++) {
+        sizes[i] = f32_abs(x[i]);
+    }
+    for (var i = n; i < n + 3; i++) {
+        // Where the search looks at four places and there are fewer, the others are never the best.
+        sizes[i] = 0.0;
+        points[i] = 1e30;
+    }
+    var factor = gain / f32_sqrt(search_pulses(&sizes[0], n, pulses, &points[0]));
+
+    // Codewords are sorted by the first place, then by the second, and so on: first positive numbers, then none,
+    // then negative ones, and of each sign the larger ones first.
+    var index: u32 = 0;
+    var left = pulses;
+    var mask: u32 = 0;
+    var size = n / blocks;
+    for (var i: u32 = 0; i < n; i++) {
+        var count = u32_trunc_sat_f32(points[i]);
+        if x[i] < 0.0 && count != 0 {
+            index += o.half_of(n - i, left + 1);
+            points[i] = -points[i];
+        }
+        left -= count;
+        index += o.half_of(n - i, left);
+        mask |= as_u32(count > 0) << i / size;
+        x[i] = points[i] * factor;
+    }
+    s.coder.put_uniform(index, o.codewords(n, pulses));
+    rotate(x, n, blocks, pulses, -1);
+    return mask;
+}
+
+// cos(pi / 2 * angle / 16384) * 32768 with the polynomial of the format, which every decoder calculates in
+// integers because the number of bits depends on it.
+[optimize(OptimizeMinSize)]
+fn multiply_15(a: i32, b: i32): i32 { return (a * b + 16384) >> 15; }
+
+[optimize(OptimizeMinSize)]
+fn cosine_15(angle: i32): i32 {
+    var square = (angle * angle + 4096) >> 13;
+    return 32768 - square + multiply_15(square, multiply_15(square, 8277 + multiply_15(-626, square)) - 7651);
+}
+
+// log2(side / mid) * 2048.
+[optimize(OptimizeMinSize)]
+fn log2_ratio(side_value: i32, mid_value: i32): i32 {
+    var side = side_value;
+    var mid = mid_value;
+    var side_length = bits(i32, bit_length(bits(u32, side)));
+    var mid_length = bits(i32, bit_length(bits(u32, mid)));
+    side <<= 15 - side_length;
+    mid <<= 15 - mid_length;
+    return (side_length - mid_length) * 2048 + multiply_15(side, multiply_15(side, -2597) + 7932)
+        - multiply_15(mid, multiply_15(mid, -2597) + 7932);
+}
+
+// How two halves of a vector, or the mean and the difference of two channels, share the length and the bits.
+struct Split {
+    angle: i32;      // From 0, where all is in the first, to 16384, where all is in the second.
+    lengths: f32[2];
+    difference: i32; // Eighths of a bit that the second gets more than the first.
+}
+
+[optimize(OptimizeMinSize | OptimizeNoInline)]
+fn split_at(angle: i32, n: u32): Split {
+    if angle == 0 || angle == 16384 {
+        return {angle: angle, lengths: {angle == 0 ? 1.0 : 0.0, angle != 0 ? 1.0 : 0.0},
+                difference: angle != 0 ? 16384 : -16384};
+    }
+    var first = cosine_15(angle);
+    var second = cosine_15(16384 - angle);
+    return {angle: angle, lengths: {convert(f32, first) / 32768.0, convert(f32, second) / 32768.0},
+            difference: multiply_15(bits(i32, n - 1) << 7, log2_ratio(second, first))};
+}
+
+// The blocks that can be filled, if one of the two has nothing: the lower bits are for the first.
+[optimize(OptimizeMinSize)]
+fn split_fill(fill_bits: u32, blocks: u32, angle: i32): u32 {
+    var one: u32 = 1;
+    var all = (one << blocks) - 1;
+    return angle == 0 ? fill_bits & all : angle == 16384 ? fill_bits & all << blocks : fill_bits;
+}
+
+// The two parts are coded in the order of their bits, and what the first does not need, the second can have.
+[optimize(OptimizeMinSize)]
+fn pass_on(shares: i32*, from: u32, used: i32, angle: i32): void {
+    var spare = shares[from] - used;
+    if spare > 3 * Bit && angle != (from != 0 ? 16384 : 0) {
+        shares[1 - from] += spare - 3 * Bit;
+    }
+}
+
+// Into how many steps the angle is divided.
+[optimize(OptimizeMinSize | OptimizeNoInline)]
+fn angle_steps(band: u32, level: i32, n: u32, budget: i32): i32 {
+    var reserve = bits(i32, log2_eighths(convert(u32, Edges[band + 1]) - Edges[band])) + level * Bit;
+    var freedom = 2 * bits(i32, n) - 1;
+    var fair = (budget + freedom * (reserve / 2 - 4)) / freedom;
+    var share = min_i(min_i(budget - reserve - 4 * Bit, fair), 8 * Bit);
+    if share < Bit / 2 {
+        return 1;
+    }
+    return ((convert(i32, AngleRoots[share & 7]) >> (14 - (share >> 3))) + 1) >> 1 << 1;
+}
+
+[optimize(OptimizeMinSize | OptimizeNoInline)]
+fn angle_between(first: f32, second: f32): i32 {
+    return i32_trunc_sat_f32(f32_floor(0.5 + 16384.0 * TwoOverPi * atan2f(f32_sqrt(second), f32_sqrt(first))));
+}
+
+// Codes a vector of one channel. fold is what fills it if there are no bits, or null for noise; fill has a bit
+// for every block in which fold has something. Returns a bit for every block that is not empty.
+[optimize(OptimizeMinSize | OptimizeNoInline)]
+fn Shape_code_part(s: Shape*, x: f32*, n: u32, budget: i32, blocks_in: u32, fold: f32*, level_in: i32, gain: f32,
+                   fill_in: u32): u32 {
+    var bits_left = budget;
+    var blocks = blocks_in;
+    var level = level_in;
+    var fill_bits = fill_in;
+    var costs = &s.o.costs[n][0];
+    var most = convert(u32, s.o.step_counts[n]);
+    if level >= 0 && n > 2 && bits_left > convert(i32, costs[most]) + 11 {
+        var half = n / 2;
+        var blocks_before = blocks;
+        level--;
+        if blocks == 1 {
+            fill_bits = (fill_bits & 1) | fill_bits << 1;
+        }
+        blocks = (blocks + 1) >> 1;
+
+        var steps = angle_steps(s.band, level, half, bits_left);
+        var exact = steps * angle_between(dot(x, x, half), dot(x + half, x + half, half));
+        var step = steps == 1 ? 0 : (exact + 8192) >> 14;
+        var before = s.coder.eighths();
+        if steps > 1 {
+            if blocks_before > 1 {
+                s.coder.put_uniform(bits(u32, step), bits(u32, steps) + 1);
+            } else {
+                // Equal halves are the most likely, and the probability falls to both sides in a line.
+                var middle = steps / 2;
+                var total = (middle + 1) * (middle + 1);
+                var above = steps + 1 - step;
+                var weight = step <= middle ? step + 1 : above;
+                var from = step <= middle ? step * (step + 1) / 2 : total - above * (above + 1) / 2;
+                s.coder.put_symbol(bits(u32, from), bits(u32, from + weight), bits(u32, total));
+            }
+        }
+        var split = split_at(step * 16384 / steps, half);
+        var used = bits(i32, s.coder.eighths() - before);
+        bits_left -= used;
+        s.left -= used;
+        fill_bits = split_fill(fill_bits, blocks, split.angle);
+        if blocks_before > 1 && split.angle % 16384 != 0 {
+            // Blocks that are quieter get more than they would deserve, as little masks their noise.
+            split.difference = split.angle > 8192 ? split.difference - (split.difference >> (4 - level))
+                : min_i(0, split.difference + (bits(i32, half) * Bit >> (5 - level)));
+        }
+        var shares: i32[2] = {clamp_i((bits_left - split.difference) / 2, 0, bits_left), 0};
+        shares[1] = bits_left - shares[0];
+        var first = as_u32(shares[0] < shares[1]);
+        var mask: u32 = 0;
+        for (var i: u32 = 0; i < 2; i++) {
+            var part = first ^ i;
+            var left = s.left;
+            mask |= s.code_part(x + part * half, half, shares[part], blocks, fold != null ? fold + part * half : null,
+                                level, gain * split.lengths[part], fill_bits >> part * blocks)
+                << part * (blocks_before / 2);
+            pass_on(&shares[0], part, left - s.left, split.angle);
+        }
+        return mask;
+    }
+
+    // The number of pulses whose cost is nearest to the bits.
+    var step: u32 = 0;
+    while step < most && convert(i32, costs[step]) < bits_left {
+        step++;
+    }
+    if step != 0 && bits_left - convert(i32, costs[step - 1]) <= convert(i32, costs[step]) - bits_left {
+        step--;
+    }
+    while step != 0 && s.left < convert(i32, costs[step]) {
+        step--;
+    }
+    if step != 0 {
+        s.left -= convert(i32, costs[step]);
+        return s.code_pulses(x, n, pulses_of(step), blocks, gain);
+    }
+
+    var one: u32 = 1;
+    var all = (one << blocks) - 1;
+    fill_bits &= all;
+    if fill_bits == 0 {
+        fill(x, 0, n * 4);
+        return 0;
+    }
+    for (var i: u32 = 0; i < n; i++) {
+        // What fills a band gets a little noise too, in case that it is empty.
+        s.seed = s.seed * 1664525 + 1013904223;
+        if fold != null {
+            x[i] = fold[i] + ((s.seed & 0x8000) != 0 ? 1.0 / 256.0 : -1.0 / 256.0);
+        } else {
+            x[i] = convert(f32, bits(i32, s.seed) >> 20);
+        }
+    }
+    scale_to(x, n, gain);
+    return fold != null ? fill_bits : all;
+}
+
+// Sums and differences of neighbors that are `stride` apart: half of the resolution in frequency becomes
+// twice that in time, or the other way round. It is its own inverse.
+//
+// Four pairs at a time where it can, with the same products and sums: for strides of 4 and more four neighbors, for 1
+// and 2 the two pairs within four floats, whose second members are added negated (a + -b is a - b in IEEE
+// arithmetic).
+[optimize(OptimizeMinSize | OptimizeNoInline)]
+fn exchange_resolution(x: f32*, n: u32, stride: u32): void {
+    var total = n * stride;
+    var half = f32x4_splat(SquareRootHalf);
+    if stride % 4 == 0 {
+        for (var i: u32 = 0; i < total; i += 2 * stride) {
+            for (var j = i; j < i + stride; j += 4) {
+                var a = f32x4_mul(half, v128_load(x + j));
+                var b = f32x4_mul(half, v128_load(x + j + stride));
+                v128_store(x + j, f32x4_add(a, b));
+                v128_store(x + j + stride, f32x4_sub(a, b));
+            }
+        }
+        return;
+    }
+    if stride == 1 && total % 4 == 0 {
+        // [a0 b0 a1 b1] gives [a0+b0 a0-b0 a1+b1 a1-b1].
+        var negate = u32x4_make(0, 0x80000000, 0, 0x80000000);
+        for (var i: u32 = 0; i < total; i += 4) {
+            var v = f32x4_mul(half, v128_load(x + i));
+            v128_store(x + i, f32x4_add(i32x4_shuffle(v, v, 0, 0, 2, 2), v128_xor(i32x4_shuffle(v, v, 1, 1, 3, 3), negate)));
+        }
+        return;
+    }
+    if stride == 2 && total % 4 == 0 {
+        // [a0 a1 b0 b1] gives [a0+b0 a1+b1 a0-b0 a1-b1].
+        var negate = u32x4_make(0, 0, 0x80000000, 0x80000000);
+        for (var i: u32 = 0; i < total; i += 4) {
+            var v = f32x4_mul(half, v128_load(x + i));
+            v128_store(x + i, f32x4_add(i32x4_shuffle(v, v, 0, 1, 0, 1), v128_xor(i32x4_shuffle(v, v, 2, 3, 2, 3), negate)));
+        }
+        return;
+    }
+    for (var i: u32 = 0; i < total; i += 2 * stride) {
+        for (var j = i; j < i + stride; j++) {
+            var a = SquareRootHalf * x[j];
+            var b = SquareRootHalf * x[j + stride];
+            x[j] = a + b;
+            x[j + stride] = a - b;
+        }
+    }
+}
+
+// Moves coefficients from the order of frequency to that of time, or back. If the blocks come from
+// exchange_resolution, their order is not that of time, and the table has it.
+[optimize(OptimizeMinSize | OptimizeNoInline)]
+fn order_by_time(x: f32*, n: u32, blocks: u32, exchanged: bool, back: bool): void {
+    var saved: f32[MaxWidth];
+    copy(&saved[0], x, n * blocks * 4);
+    for (var i: u32 = 0; i < blocks; i++) {
+        var block = (exchanged ? convert(u32, TimeOrders[blocks == 8 ? 1 : 0][i]) : i) * n;
+        // x[j * blocks + i] and saved[j * blocks + i], as a pointer that steps by blocks.
+        if back {
+            var to = x + i;
+            for (var j: u32 = 0; j < n; j++) {
+                *to = saved[block + j];
+                to = to + blocks;
+            }
+        } else {
+            var from = &saved[i];
+            for (var j: u32 = 0; j < n; j++) {
+                x[block + j] = *from;
+                from = from + blocks;
+            }
+        }
+    }
+}
+
+// Codes a band of one channel, or of mid or side. resolution is one of ResolutionTable. filler gets what later
+// bands can be filled from, if not null.
+[optimize(OptimizeMinSize | OptimizeNoInline)]
+fn Shape_code_band(s: Shape*, x: f32*, n: u32, budget: i32, fold_in: f32*, resolution: i32, filler: f32*,
+                   gain: f32, fill_in: u32): u32 {
+    var changed: f32[MaxWidth];
+    var fold = fold_in;
+    var fill_bits = fill_in;
+    var blocks = s.blocks;
+    var size = n / blocks;
+    var joined = bits(u32, max_i(resolution, 0));
+    var divided = size % 2 != 0 ? 0 : bits(u32, max_i(-resolution, 0)); // Single coefficients stay.
+    if fold != null && (resolution != 0 || blocks > 1) {
+        copy(&changed[0], fold, n * 4);
+        fold = &changed[0];
+    }
+    var one: u32 = 1;
+    for (var i: u32 = 0; i < joined; i++) {
+        exchange_resolution(x, n >> i, one << i);
+        if fold != null {
+            exchange_resolution(&changed[0], n >> i, one << i);
+        }
+        // One bit for each two blocks.
+        fill_bits |= fill_bits >> 1;
+        fill_bits = (fill_bits & 1) | (fill_bits >> 1 & 2) | (fill_bits >> 2 & 4) | (fill_bits >> 3 & 8);
+    }
+    blocks >>= joined;
+    size <<= joined;
+    for (var i: u32 = 0; i < divided; i++) {
+        exchange_resolution(x, size, blocks);
+        if fold != null {
+            exchange_resolution(&changed[0], size, blocks);
+        }
+        fill_bits |= fill_bits << blocks;
+        blocks <<= 1;
+        size >>= 1;
+    }
+    var interleaved = blocks << joined;
+    var exchanged = s.blocks == 1;
+    if blocks > 1 {
+        order_by_time(x, n / interleaved, interleaved, exchanged, false);
+        if fold != null {
+            order_by_time(&changed[0], n / interleaved, interleaved, exchanged, false);
+        }
+    }
+
+    var mask = s.code_part(x, n, budget, blocks, fold, bits(i32, Levels), gain, fill_bits);
+
+    if blocks > 1 {
+        order_by_time(x, n / interleaved, interleaved, exchanged, true);
+    }
+    for (var i: u32 = 0; i < divided; i++) {
+        blocks >>= 1;
+        size <<= 1;
+        mask |= mask >> blocks;
+        exchange_resolution(x, size, blocks);
+    }
+    for (var i: u32 = 0; i < joined; i++) {
+        // Two bits for each block that was joined.
+        mask = (mask & 1) | (mask & 2) << 1 | (mask & 4) << 2 | (mask & 8) << 3;
+        mask |= mask << 1;
+        exchange_resolution(x, n >> i, one << i);
+    }
+    if filler != null {
+        var factor = f32_sqrt(convert(f32, n));
+        for (var i: u32 = 0; i < n; i++) {
+            filler[i] = factor * x[i];
+        }
+    }
+    return mask & ((one << s.blocks) - 1);
+}
+
+// Two channels are coded as their mean and difference, whose lengths follow from an angle, which is a number of
+// steps, or in the upper bands as one shape for both.
+[optimize(OptimizeMinSize | OptimizeNoInline)]
+fn Shape_code_pair(s: Shape*, x: f32*, y: f32*, n: u32, budget: i32, fold: f32*, resolution: i32, filler: f32*,
+                   fill_in: u32, loudness: f32*, step: i32, steps: i32): u32 {
+    var bits_left = budget;
+    var before = s.coder.eighths();
+    var opposite = false;
+    if steps > 1 {
+        // More difference than mean is three times less likely than the other way round.
+        var half = steps / 2;
+        var common = 3 * (half + 1);
+        var from = step <= half ? 3 * step : common + step - half - 1;
+        s.coder.put_symbol(bits(u32, from), bits(u32, from + (step <= half ? 3 : 1)), bits(u32, common + half));
+    } else if bits_left > 2 * Bit && s.left > 2 * Bit {
+        opposite = dot(x, y, n) < 0.0;
+        s.coder.put_flag(opposite, 2);
+    }
+    var split = split_at(step * 16384 / steps, n);
+    var sign: f32 = opposite ? -1.0 : 1.0;
+    for (var i: u32 = 0; i < n; i++) {
+        // One shape for both is most like that of the louder channel.
+        var a = x[i];
+        var b = y[i];
+        x[i] = split.angle != 0 ? a + b : loudness[0] * a + sign * loudness[1] * b;
+        y[i] = b - a;
+    }
+    var used = bits(i32, s.coder.eighths() - before);
+    bits_left -= used;
+    s.left -= used;
+    var fill_bits = split_fill(fill_in, s.blocks, split.angle);
+    var shares: i32[2] = {clamp_i((bits_left - split.difference) / 2, 0, bits_left), 0};
+    shares[1] = bits_left - shares[0];
+    var first = as_u32(shares[0] < shares[1]);
+    var mask: u32 = 0;
+    for (var i: u32 = 0; i < 2; i++) {
+        // Only the mean can be filled, and fills later bands.
+        var part = first ^ i;
+        var left = s.left;
+        mask |= s.code_band(part != 0 ? y : x, n, shares[part], part != 0 ? null : fold, resolution,
+                            part != 0 ? null : filler, part != 0 ? split.lengths[1] : 1.0, fill_bits >> part * s.blocks);
+        pass_on(&shares[0], part, left - s.left, split.angle);
+    }
+
+    var length = split.lengths[0];
+    var mixed = 2.0 * length * dot(x, y, n);
+    var both = length * length + dot(y, y, n);
+    var alike = both - mixed < 6e-4 || both + mixed < 6e-4;
+    var x_factor: f32 = alike ? 1.0 : 1.0 / f32_sqrt(both - mixed);
+    var y_factor: f32 = alike ? 1.0 : 1.0 / f32_sqrt(both + mixed);
+    for (var i: u32 = 0; i < n; i++) {
+        var a = alike ? x[i] : length * x[i];
+        var b: f32 = alike ? 0.0 : y[i];
+        x[i] = x_factor * (a - b);
+        y[i] = sign * y_factor * (a + b);
+    }
+    return mask;
+}
+
+// ---------------------------------------------------------------------------------------
+// How the bits of a packet are shared. The decoder repeats this, so every rounding is prescribed.
+// ---------------------------------------------------------------------------------------
+struct Allocation {
+    // Set by the caller.
+    channels: u32;
+    bands: u32;
+    boosts: i32[Bands]; // Extra eighths of a bit.
+    tilt: i32;          // 0 (more for low bands) to 10.
+    intensity: u32;     // The first band with one shape for both channels: at first the end, as others gain nothing.
+    dual: u32;          // Channels are coded apart below that.
+    usual: u32;         // The number of bands that had a shape in the last frame.
+    // The result.
+    shape: i32[Bands];  // Eighths of a bit for all channels.
+    fine: i32[Bands];   // Bits per channel that refine the level.
+    late: u32[Bands];   // Whether a band comes second when the last bits are given to levels.
+    balance: i32;       // What is left, in eighths.
+    shaped: u32;        // The number of bands that have a shape.
+}
+
+// What a band gets at a quality, in steps of 1/64 between those of the table, before limits.
+[optimize(OptimizeMinSize | OptimizeNoInline)]
+fn Allocation_share_at(a: Allocation*, band: u32, quality: i32): i32 {
+    var size = bits(i32, a.channels * width_of(band));
+    var row = quality >> 6;
+    var tilt = bits(i32, a.channels * (convert(u32, Edges[band + 1]) - Edges[band]) * (a.bands - 1 - band))
+        * (a.tilt - 5 - bits(i32, Levels));
+    var low = size * convert(i32, AllocationTable[row][band]) >> 2;
+    var high = size * (row + 1 < Qualities ? convert(i32, AllocationTable[row + 1][band])
+        : convert(i32, Caps[a.channels - 1][band]) + 64) >> 2;
+    low = low != 0 ? max_i(0, low + tilt) : 0;
+    high = high != 0 ? max_i(0, high + tilt) : 0;
+    low += row != 0 ? a.boosts[band] : 0;
+    high += a.boosts[band];
+    return low + (max_i(0, high - low) * (quality & 63) >> 6);
+}
+
+// The first step that a boost has, and each further one.
+[optimize(OptimizeMinSize)]
+fn Allocation_boost_step(a: Allocation*, band: u32): i32 {
+    var n = bits(i32, a.channels * width_of(band));
+    return min_i(n * Bit, max_i(6 * Bit, n));
+}
+
+// With less than this a band gets no shape.
+[optimize(OptimizeMinSize)]
+fn Allocation_least_share(a: Allocation*, band: u32): i32 {
+    return max_i(bits(i32, a.channels) * Bit, bits(i32, width_of(band)) * 3 * Bit >> 4);
+}
+
+[optimize(OptimizeMinSize)]
+fn Allocation_most_share(a: Allocation*, band: u32): i32 {
+    return bits(i32, a.channels * width_of(band)) * (convert(i32, Caps[a.channels - 1][band]) + 64) >> 2;
+}
+
+// Fills `shape` for a quality, and returns the sum. From the top, bands get at most a bit for the level until
+// one of them has enough for a shape.
+[optimize(OptimizeMinSize | OptimizeNoInline)]
+fn Allocation_share_all(a: Allocation*, quality: i32): i32 {
+    var level = bits(i32, a.channels) * Bit;
+    var sum: i32 = 0;
+    var enough = false;
+    for (var band = bits(i32, a.bands) - 1; band >= 0; band--) {
+        var share = a.share_at(bits(u32, band), quality);
+        var shaped = share >= a.least_share(bits(u32, band));
+        enough = enough || shaped;
+        if !enough {
+            share = share >= level ? level : 0;
+        }
+        a.shape[band] = min_i(share, a.most_share(bits(u32, band)));
+        sum += a.shape[band];
+    }
+    return sum;
+}
+
+// What share_at and share_all calculate for a band that does not change with the quality.
+struct BandTerms {
+    size: i32;  // Coefficients of all channels.
+    tilt: i32;  // What the tilt adds.
+    cap: i32;   // Caps less 64, in the table's units.
+    least: i32; // least_share
+    most: i32;  // most_share
+    boost: i32;
+}
+
+// The best quality for which `total` eighths of a bit are enough. A binary search over share_all, which it
+// calculates as share_all and share_at do, with the terms that do not change with the quality worked out once
+// for all bands. It leaves `shape` as the last share_all would.
+[optimize(OptimizeMinSize | OptimizeNoInline)]
+fn Allocation_find_quality(a: Allocation*, total: i32): i32 {
+    var terms: BandTerms[Bands];
+    for (var band: u32 = 0; band < a.bands; band++) {
+        terms[band] = {
+            size: bits(i32, a.channels * width_of(band)),
+            tilt: bits(i32, a.channels * (convert(u32, Edges[band + 1]) - Edges[band]) * (a.bands - 1 - band))
+                * (a.tilt - 5 - bits(i32, Levels)),
+            cap: convert(i32, Caps[a.channels - 1][band]) + 64,
+            least: a.least_share(band),
+            most: a.most_share(band),
+            boost: a.boosts[band],
+        };
+    }
+    var level = bits(i32, a.channels) * Bit;
+    var low: i32 = 0;
+    var high = Qualities * 64 - 1;
+    while low < high {
+        var middle = (low + high + 1) >> 1;
+        var row = middle >> 6;
+        var sum: i32 = 0;
+        var enough = false;
+        for (var band = bits(i32, a.bands) - 1; band >= 0; band--) {
+            var t = &terms[band];
+            var low_share = t.size * convert(i32, AllocationTable[row][band]) >> 2;
+            var high_share = t.size * (row + 1 < Qualities ? convert(i32, AllocationTable[row + 1][band]) : t.cap) >> 2;
+            low_share = low_share != 0 ? max_i(0, low_share + t.tilt) : 0;
+            high_share = high_share != 0 ? max_i(0, high_share + t.tilt) : 0;
+            low_share += row != 0 ? t.boost : 0;
+            high_share += t.boost;
+            var share = low_share + (max_i(0, high_share - low_share) * (middle & 63) >> 6);
+            enough = enough || share >= t.least;
+            if !enough {
+                share = share >= level ? level : 0;
+            }
+            a.shape[band] = min_i(share, t.most);
+            sum += a.shape[band];
+        }
+        if sum > total {
+            high = middle - 1;
+        } else {
+            low = middle;
+        }
+    }
+    return low;
+}
+
+// Spreads `total` eighths of a bit over the bands, and codes the choices that belong to it.
+[optimize(OptimizeMinSize | OptimizeNoInline | OptimizeCold)]
+fn Allocation_allocate(a: Allocation*, total_in: i32, coder: Coder*): void {
+    var channels = bits(i32, a.channels);
+    var level = channels * Bit;
+    var total = max_i(total_in, 0);
+    var skip_cost = total >= Bit ? Bit : 0;
+    total -= skip_cost;
+    var intensity_cost: i32 = 0;
+    var dual_cost: i32 = 0;
+    if channels == 2 {
+        intensity_cost = bits(i32, log2_eighths(a.bands + 1));
+        if intensity_cost > total {
+            intensity_cost = 0;
+        } else {
+            total -= intensity_cost;
+            dual_cost = total >= Bit ? Bit : 0;
+            total -= dual_cost;
+        }
+    }
+
+    var sum = a.share_all(a.find_quality(total));
+
+    // Bands at the top that have too few bits for a good shape can give them to the others. Those below the
+    // last boosted one must stay.
+    var last_boosted: u32 = 0;
+    var shaped = a.bands;
+    for (var band: u32 = 1; band < a.bands; band++) {
+        last_boosted = a.boosts[band] > 0 ? band : last_boosted;
+    }
+    for (;; shaped--) {
+        var band = shaped - 1;
+        if band <= last_boosted {
+            total += skip_cost;
+            break;
+        }
+        var units = convert(i32, Edges[shaped]);
+        var start = convert(i32, Edges[band]);
+        var width = units - start;
+        var each = (total - sum) / units;
+        var rest = (total - sum) - each * units;
+        var share = a.shape[band] + each * width + max_i(rest - start, 0);
+        if share >= max_i(a.least_share(band), level + Bit) {
+            var wanted = (band < a.usual ? 7 : 9) * width * bits(i32, Blocks) * Bit >> 4;
+            coder.put_flag(share > wanted, 1);
+            if share > wanted {
+                break;
+            }
+            sum += Bit;
+            share -= Bit;
+        }
+        sum -= a.shape[band] + intensity_cost;
+        if intensity_cost != 0 {
+            intensity_cost = bits(i32, log2_eighths(band + 1));
+        }
+        a.shape[band] = share >= level ? level : 0;
+        sum += intensity_cost + a.shape[band];
+    }
+    a.shaped = shaped;
+
+    if intensity_cost != 0 {
+        a.intensity = bits(u32, min_i(bits(i32, a.intensity), bits(i32, shaped)));
+        coder.put_uniform(a.intensity, shaped + 1);
+    } else {
+        a.intensity = 0;
+    }
+    if a.intensity == 0 {
+        total += dual_cost;
+        dual_cost = 0;
+    }
+    if dual_cost != 0 {
+        coder.put_flag(a.dual != 0, 1);
+    } else {
+        a.dual = 0;
+    }
+
+    var units = convert(i32, Edges[shaped]);
+    var each = (total - sum) / units;
+    var rest = (total - sum) - each * units;
+    var carried: i32 = 0;
+    for (var band: u32 = 0; band < shaped; band++) {
+        var width = convert(i32, Edges[band + 1]) - convert(i32, Edges[band]);
+        var n = width * bits(i32, Blocks);
+        var extra = min_i(rest, width);
+        rest -= extra;
+        var share = a.shape[band] + each * width + extra + carried;
+        var excess = max_i(share - a.most_share(band), 0);
+        share -= excess;
+
+        // Split between the refinement of the level and the shape. A pair has one more degree of freedom.
+        var freedom = channels * n + as_i32(channels == 2 && a.dual == 0 && band < a.intensity);
+        var log = freedom * (bits(i32, log2_eighths(bits(u32, width))) + bits(i32, Levels) * Bit);
+        var offset = (log >> 1) - freedom * 21;
+        if share + offset < freedom * 2 * Bit {
+            offset += log >> 2;
+        } else if share + offset < freedom * 3 * Bit {
+            offset += log >> 3;
+        }
+        var fine = max_i(0, (share + offset + freedom * Bit / 2) / (freedom * Bit));
+        if channels * fine > share >> 3 {
+            fine = share / channels >> 3;
+        }
+        fine = min_i(fine, MaxFine);
+        a.late[band] = as_u32(fine * freedom * Bit >= share + offset);
+        share -= fine * level;
+
+        // What does not fit goes to the level, and then to the next band.
+        if excess > 0 {
+            var more = min_i(excess / level, MaxFine - fine);
+            fine += more;
+            a.late[band] = as_u32(more * level >= excess - carried);
+            excess -= more * level;
+        }
+        carried = excess;
+        a.shape[band] = share;
+        a.fine[band] = fine;
+    }
+    a.balance = carried;
+    for (var band = shaped; band < a.bands; band++) {
+        a.fine[band] = a.shape[band] / level;
+        a.shape[band] = 0;
+        a.late[band] = as_u32(a.fine[band] < 1);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The levels of the bands: logarithms to the base of 2, less what is usual for the band.
+// ---------------------------------------------------------------------------------------
+
+// Codes a difference that is most likely 0. If it is so large that the probabilities have an end, it is
+// changed to the largest that can be coded.
+[optimize(OptimizeMinSize | OptimizeNoInline | OptimizeCold)]
+fn Coder_put_difference(c: Coder*, value: i32, zero: u32, decay: u32): i32 {
+    if value == 0 {
+        c.put_symbol(0, zero, 32768);
+        return value;
+    }
+    var negative = as_u32(value < 0);
+    var size = bits(u32, negative != 0 ? -value : value);
+    var from = zero;
+    var part = (convert(u32, 32768 - 32) - zero) * (16384 - decay) >> 15;
+    var i: u32 = 1;
+    while part != 0 && i < size {
+        from += 2 * part + 2;
+        part = 2 * part * decay >> 15;
+        i++;
+    }
+    if part == 0 {
+        var further = bits(u32, min_i(bits(i32, size - i), bits(i32, (32768 - from + negative) >> 1) - 1));
+        from += 2 * further;
+        i += further;
+    }
+    from += negative != 0 ? 0 : part + 1;
+    c.put_symbol(from, from + part + 1, 32768);
+    return negative != 0 ? -bits(i32, i) : bits(i32, i);
+}
+
+// Codes levels in steps of 6 dB. `levels` has those of the last frame, and gets the new ones; `errors` gets what
+// is missing. alone: without a prediction from the last frame.
+[optimize(OptimizeMinSize | OptimizeNoInline | OptimizeCold)]
+fn Coder_code_levels(c: Coder*, channels: u32, bands: u32, wanted: f32[Bands]*, levels: f32[Bands]*,
+                     errors: f32[Bands]*, alone: u32, size: u32): void {
+    var before_factor: f32 = alone != 0 ? 0.0 : 0.5;
+    var below_factor = 1.0 - convert(f32, alone != 0 ? 4915 : 6554) / 32768.0;
+    var budget = bits(i32, size) * 8;
+    var below: f32[2] = {0.0, 0.0};
+    if bits(i32, c.bits()) + 3 <= budget {
+        c.put_flag(alone != 0, 3);
+    }
+    for (var band: u32 = 0; band < bands; band++) {
+        for (var channel: u32 = 0; channel < channels; channel++) {
+            var before = max_f(levels[channel][band], -9.0);
+            var predicted = before_factor * before + below[channel];
+            var difference = wanted[channel][band] - predicted;
+            var left = budget - bits(i32, c.bits());
+            var value = i32_trunc_sat_f32(f32_floor(difference + 0.5));
+            var spare = left - 3 * bits(i32, channels * (bands - band));
+            if band != 0 && spare < 30 {
+                value = min_i(value, spare < 24 ? 1 : value);
+                value = max_i(value, spare < 16 ? -1 : value);
+            }
+            if left >= 15 {
+                value = c.put_difference(value, convert(u32, Laplace[alone][band][0]) * 128,
+                                         convert(u32, Laplace[alone][band][1]) * 64);
+            } else if left >= 2 {
+                value = clamp_i(value, -1, 1);
+                var from: u32 = value == 0 ? 0 : value < 0 ? 2 : 3;
+                c.put_symbol(from, value != 0 ? from + 1 : 2, 4);
+            } else if left >= 1 {
+                value = clamp_i(value, -1, 0);
+                c.put_flag(value < 0, 1);
+            } else {
+                value = -1;
+            }
+            errors[channel][band] = difference - convert(f32, value);
+            levels[channel][band] = predicted + convert(f32, value);
+            below[channel] += below_factor * convert(f32, value);
+        }
+    }
+}
+
+[optimize(OptimizeMinSize | OptimizeNoInline | OptimizeCold)]
+fn Coder_refine_level(c: Coder*, level: f32*, error: f32*, done: i32, count: i32): void {
+    var steps = convert(f32, 1 << count);
+    var scale = 1.0 / convert(f32, 1 << done);
+    var value = clamp_i(i32_trunc_sat_f32(f32_floor((*error / scale + 0.5) * steps)), 0, (1 << count) - 1);
+    c.put_bits(bits(u32, value), bits(u32, count));
+    var offset = ((convert(f32, value) + 0.5) / steps - 0.5) * scale;
+    *level += offset;
+    *error -= offset;
+}
+
+// ---------------------------------------------------------------------------------------
+// The pitch filter. It subtracts what repeats after a period, and the decoder adds it again, which also moves
+// noise from between the harmonics of a sound to where they are.
+// ---------------------------------------------------------------------------------------
+
+var PitchPart4: u32 = 4;          // The coarse search looks at every fourth sample,
+var PitchSize: u32 = 270;         // (Overlap + Frame) / PitchPart4 of them,
+var PitchBefore: u32 = 258;       // and History / PitchPart4 before them.
+
+// signal has History samples before those that matter.
+[optimize(OptimizeMinSize | OptimizeNoInline | OptimizeCold)]
+fn find_pitch(signal: f32*): Pitch {
+    // First at a quarter of the rate, which is enough to find about where it is.
+    var coarse: f32[PitchBefore + PitchSize];
+    for (var i: u32 = 0; i < PitchBefore + PitchSize; i++) {
+        var x = signal + i * PitchPart4;
+        coarse[i] = x[0] + x[1] + x[2] + x[3];
+    }
+    var x = &coarse[PitchBefore];
+    var values: f32[256];   // MaxPeriod / PitchPart4 + 1
+    fill(&values[0], 0, 256 * 4);
+    var best: f32 = 0.0;
+    var square = dot(x - 4, x - 4, PitchSize) + 1.0;
+    var at: i32 = 0;
+    for (var period: i32 = 4; period < MaxPeriod / 4; period++) {
+        var across = max_f(dot(x, x - period, PitchSize), 0.0);
+        values[period] = across * across / square;
+        if values[period] > best {
+            best = values[period];
+            at = period;
+        }
+        var leaving = *(x - (period + 1));
+        var entering = x[bits(i32, PitchSize) - period - 1];
+        square = max_f(square + leaving * leaving - entering * entering, 1.0);
+    }
+    if best < (dot(x, x, PitchSize) + 1.0) * PitchLeast * PitchLeast {
+        return {period: 0, strength: 0};
+    }
+
+    // Then exactly. Multiples of a period fit as well, so shorter ones only have to be about as good.
+    x = signal + History;
+    var energy = dot(x, x, ReadySize) + 1.0;
+    var pitch: Pitch = {period: 0, strength: 0};
+    var found: f32 = 0.0;
+    var found_gain: f32 = 0.0;
+    for (var divisor: i32 = 1; divisor <= 8 && at * 4 / divisor >= MinPeriod; divisor++) {
+        var middle = at * 4 / divisor;
+        var last = min_i(MaxPeriod, middle + 4 - 1);
+        var near = middle / 4;
+        var most: f32 = 0.0;
+        var gain: f32 = 0.0;
+        var period: u32 = 0;
+        if max_f(values[near], values[near + 1]) < best * 0.6 {
+            continue;
+        }
+        for (var i = max_i(MinPeriod, middle - 4 + 1); i <= last; i++) {
+            var across = max_f(dot(x, x - i, ReadySize), 0.0);
+            var before = dot(x - i, x - i, ReadySize) + 1.0;
+            var value = across * across / before;
+            if value > most {
+                most = value;
+                gain = across / before;
+                period = bits(u32, i);
+            }
+        }
+        if most > found * 0.8 {
+            found = max_f(found, most);
+            found_gain = gain;
+            pitch.period = period;
+        }
+    }
+    if found >= energy * PitchLeast * PitchLeast {
+        pitch.strength = bits(u32, clamp_i(i32_trunc_sat_f32(found_gain * PitchPart / 0.09375 + 0.5), 0, 8));
+    }
+    return pitch;
+}
+
+// Filters the new samples of a frame, first more and more with the new filter and less and less with the last.
+[optimize(OptimizeMinSize | OptimizeNoInline | OptimizeCold)]
+fn Opus_filter_pitch(o: Opus*, x: f32*, y: f32*, last: Pitch, next: Pitch): void {
+    var last_gain = 0.09375 * convert(f32, last.strength);
+    var next_gain = 0.09375 * convert(f32, next.strength);
+    // p and q start two samples before the periods, so that the taps beside them have no negative index.
+    var p = x - bits(u32, max_i(bits(i32, last.period), MinPeriod)) - 2;
+    var q = x - bits(u32, max_i(bits(i32, next.period), MinPeriod)) - 2;
+    // Four samples at a time (Frame and Overlap are multiples of 4), each lane calculating this for one sample, also
+    // the term with 1 - rise where rise is 1:
+    //   rise = i < Overlap ? window[i] * window[i] : 1
+    //   before = Taps[0] * p[i + 2] + Taps[1] * (p[i + 1] + p[i + 3]) + Taps[2] * (p[i] + p[i + 4])
+    //   after = the same of q
+    //   y[i] = x[i] - next_gain * rise * after - last_gain * (1 - rise) * before
+    var taps0 = f32x4_splat(Taps[0]);
+    var taps1 = f32x4_splat(Taps[1]);
+    var taps2 = f32x4_splat(Taps[2]);
+    var gains_last = f32x4_splat(last_gain);
+    var gains_next = f32x4_splat(next_gain);
+    var one = f32x4_splat(1.0);
+    for (var i: u32 = 0; i < Frame; i += 4) {
+        var rise = one;
+        if i < Overlap {
+            var w = v128_load(&o.window[i]);
+            rise = f32x4_mul(w, w);
+        }
+        var before = f32x4_add(f32x4_add(f32x4_mul(taps0, v128_load(p + i + 2)),
+            f32x4_mul(taps1, f32x4_add(v128_load(p + i + 1), v128_load(p + i + 3)))),
+            f32x4_mul(taps2, f32x4_add(v128_load(p + i), v128_load(p + i + 4))));
+        var after = f32x4_add(f32x4_add(f32x4_mul(taps0, v128_load(q + i + 2)),
+            f32x4_mul(taps1, f32x4_add(v128_load(q + i + 1), v128_load(q + i + 3)))),
+            f32x4_mul(taps2, f32x4_add(v128_load(q + i), v128_load(q + i + 4))));
+        var filtered = f32x4_sub(f32x4_sub(v128_load(x + i), f32x4_mul(f32x4_mul(gains_next, rise), after)),
+            f32x4_mul(f32x4_mul(gains_last, f32x4_sub(one, rise)), before));
+        v128_store(y + i, filtered);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The spectrum, and in which resolution of time and frequency each band has the fewest large coefficients.
+// ---------------------------------------------------------------------------------------
+
+// One long block, or eight short ones, whose coefficients are interleaved.
+[optimize(OptimizeMinSize | OptimizeNoInline | OptimizeCold)]
+fn Opus_transform(o: Opus*, signal_in: f32*, blocks: u32, spectrum: f32*): void {
+    var n = Frame / blocks;
+    var silent = (n - Overlap) / 2;
+    var windowed: f32[2 * Frame];
+    var coefficients: f32[Frame];
+    var signal = signal_in;
+    for (var block: u32 = 0; block < blocks; block++) {
+        fill(&windowed[0], 0, 2 * n * 4);
+        copy(&windowed[silent], signal, (n + Overlap) * 4);
+        for (var i: u32 = 0; i < Overlap; i++) {
+            windowed[silent + i] *= o.window[i];
+            windowed[silent + n + i] *= o.window[Overlap - 1 - i];
+        }
+        mdct_forward(blocks > 1 ? o.short_mdct : o.long_mdct, &windowed[0], &coefficients[0]);
+        for (var i: u32 = 0; i < n; i++) {
+            spectrum[i * blocks + block] = coefficients[i] * (2.0 / convert(f32, n));
+        }
+        signal += n;
+    }
+}
+
+var UnevenStep: u32 = 24;
+var UnevenSteps: u32 = 45;   // (Overlap + Frame) / UnevenStep
+
+// How much louder the noise of a long block would be, on average, than where the signal is even: the noise
+// spreads over the whole block, and is heard where the signal is weak.
+[optimize(OptimizeMinSize | OptimizeNoInline | OptimizeCold)]
+fn unevenness(signal: f32*): f32 {
+    var energies: f32[UnevenSteps];
+    var a: f32 = 0.0;
+    var b: f32 = 0.0;
+    var sum: f32 = 0.0;
+    var mask: f32 = 0.0;
+    var ratio: f32 = 0.0;
+    for (var i: u32 = 0; i < UnevenSteps; i++) {
+        var energy: f32 = 1.0;
+        for (var j: u32 = 0; j < UnevenStep; j++) {
+            // The second difference, as only high frequencies start at once.
+            var x = signal[i * UnevenStep + j];
+            var y = x - 2.0 * a + b;
+            b = a;
+            a = x;
+            energy += y * y;
+        }
+        energies[i] = energy;
+    }
+    energies[0] = energies[1]; // Its first differences are with nothing.
+    // A loud sound masks what comes within a few milliseconds after it, and much less of what was before.
+    for (var i: u32 = 0; i < UnevenSteps; i++) {
+        sum += energies[i];
+        mask = max_f(energies[i], mask * 0.7);
+        energies[i] = mask;
+    }
+    mask = 0.0;
+    for (var i = UnevenSteps; i > 0; i--) {
+        mask = max_f(energies[i - 1], mask * 0.25);
+        ratio += min_f(sum / 45.0 / mask, 1000.0);
+    }
+    return ratio / 45.0;
+}
+
+var NegativeThird: f32 = -1.0 / 3.0;
+var TwoThirds: f32 = 2.0 / 3.0;
+
+// About how many bits a vector needs if its noise has the energy 1 / fineness in every place, four places at a
+// time (see sum4). n is a multiple of 4.
+[optimize(OptimizeMinSize | OptimizeNoInline)]
+fn shape_cost(x: f32*, n: u32, fineness: f32): f32 {
+    var sum = f32x4_splat(0.0);
+    for (var i: u32 = 0; i < n; i += 4) {
+        // log2 from the exponent, and a parabola for the rest.
+        var v = v128_load(x + i);
+        var y = f32x4_add(f32x4_splat(1.0), f32x4_mul(f32x4_mul(v, v), f32x4_splat(fineness)));
+        var exponent = i32x4_sub(i32x4_shr(y, 23), i32x4_splat(128));
+        var m = v128_or(v128_and(y, i32x4_splat(0x7FFFFF)), i32x4_splat(0x3F800000));
+        var parabola = f32x4_mul(f32x4_add(f32x4_mul(f32x4_splat(NegativeThird), m), f32x4_splat(2.0)), m);
+        sum = f32x4_add(sum, f32x4_sub(f32x4_add(f32x4_convert_i32x4(exponent), parabola), f32x4_splat(TwoThirds)));
+    }
+    return 0.5 * sum4(sum);
+}
+
+// What the format says of the resolutions: a set for the frame, and one of two choices for each band.
+struct Resolutions {
+    set: u32;
+    choices: u8[Bands];
+}
+
+[optimize(OptimizeMinSize | OptimizeNoInline | OptimizeCold)]
+fn choose_resolutions(shapes: f32[Coded]*, channels: u32, bands: u32, blocks: u32, result: Resolutions*): void {
+    var costs: f32[2][2][Bands];
+    var transient = as_u32(blocks > 1);
+    var lowest: i32 = transient != 0 ? -1 : -3;
+    var highest: i32 = transient != 0 ? 3 : 0;
+    for (var band: u32 = 0; band < bands; band++) {
+        var n = width_of(band);
+        var start = start_of(band);
+        var fineness = 4.0 * convert(f32, n);
+        var by_change: f32[5] = {0.0, 0.0, 0.0, 0.0, 0.0}; // From the lowest to the highest change.
+        for (var c: u32 = 0; c < channels; c++) {
+            var original: f32[MaxWidth];
+            var x: f32[MaxWidth];
+            for (var i: u32 = 0; i < n; i++) {
+                var a = shapes[0][start + i];
+                var b: f32 = channels == 2 ? shapes[1][start + i] : 0.0;
+                original[i] = c != 0 ? a - b : a + b;
+            }
+            copy(&x[0], &original[0], n * 4);
+            by_change[-lowest] += shape_cost(&x[0], n, fineness);
+            var size = n / blocks;
+            var now = blocks;
+            for (var change: i32 = -1; change >= lowest; change--) {
+                if size % 2 == 0 {
+                    exchange_resolution(&x[0], size, now);
+                    size /= 2;
+                    now *= 2;
+                }
+                by_change[change - lowest] += shape_cost(&x[0], n, fineness);
+            }
+            copy(&x[0], &original[0], n * 4);
+            var one: u32 = 1;
+            for (var change: i32 = 1; change <= highest; change++) {
+                exchange_resolution(&x[0], n >> bits(u32, change - 1), one << bits(u32, change - 1));
+                by_change[change - lowest] += shape_cost(&x[0], n, fineness);
+            }
+        }
+        for (var i: u32 = 0; i < 4; i++) {
+            costs[band][i / 2][i % 2] = by_change[convert(i32, ResolutionTable[transient][i / 2][i % 2]) - lowest];
+        }
+    }
+
+    // The cheapest path through the bands, as a choice is coded as a change from the band before.
+    var best: f32 = 1e30;
+    for (var set: u32 = 0; set < 2; set++) {
+        var turned: u8[2][Bands];
+        var turn: f32 = transient != 0 ? 4.0 : 5.0;
+        var stay: f32 = 0.1;
+        var paths: f32[2] = {costs[0][set][0], costs[0][set][1] + turn - 1.0};
+        for (var band: u32 = 1; band < bands; band++) {
+            var before: f32[2] = {paths[0], paths[1]};
+            for (var to: u32 = 0; to < 2; to++) {
+                var turning = before[1 - to] + turn < before[to] + stay;
+                turned[band][to] = turning ? 1 : 0;
+                paths[to] = costs[band][set][to] + (turning ? before[1 - to] + turn : before[to] + stay);
+            }
+        }
+        var at = as_u32(paths[1] < paths[0]);
+        if paths[at] < best {
+            best = paths[at];
+            result.set = set;
+            for (var band = bands - 1; band >= 1; band--) {
+                result.choices[band] = convert(u8, at);
+                at ^= turned[band][at];
+            }
+            result.choices[0] = convert(u8, at);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// What the ear needs, and how to get the bits to where it needs them.
+// ---------------------------------------------------------------------------------------
+
+// The quietest sound that can be heard in each band, in dB, if full scale is played at 96 dB (after Terhardt).
+var Quiet: i8[21] = {15, 8, 6, 4, 3, 3, 2, 1, 0, -2, -4, -5, -5, -3, 0, 2, 3, 5, 11, 26, 73};
+
+[optimize(OptimizeMinSize)]
+fn from_decibels(v: f32): f32 { return exp2f(v * 0.33219281); }
+
+[optimize(OptimizeMinSize | OptimizeNoInline | OptimizeCold)]
+fn Opus_prepare_masks(o: Opus*): void {
+    var before: f32 = 0.0;
+    for (var band: u32 = 0; band < Bands; band++) {
+        // The distance to the band below in Bark, after Traunmueller. Sounds mask more of what is above them.
+        var middle = 100.0 * convert(f32, convert(u32, Edges[band]) + Edges[band + 1]);
+        var bark = 26.81 * middle / (1960.0 + middle);
+        o.upward[band] = from_decibels(-12.0 * (bark - before));
+        o.downward[band] = from_decibels(-27.0 * (bark - before));
+        before = bark;
+        // The division is one of f32, and the sum one of f64.
+        o.emphasis[band] = 1.0 / (1.7225 - 1.7 * convert(f32, sine_turns(convert(f64, middle / 48000.0) + 0.25)));
+        o.share[band] = from_decibels(-MaskingLow + (MaskingLow - MaskingHigh) * convert(f32, band) / 20.0);
+        o.quiet[band] = from_decibels(convert(f32, Quiet[band]) - 6.0);
+    }
+}
+
+// The noise that is masked in each band, as a part of the energy of the band, for the channel where it is less.
+[optimize(OptimizeMinSize | OptimizeNoInline | OptimizeCold)]
+fn Opus_find_masks(o: Opus*, amplitudes: f32[Bands]*, channels: u32, masks: f32*): void {
+    for (var c: u32 = 0; c < channels; c++) {
+        var energies: f32[Bands];
+        var sums: f32[Bands];
+        var spread: f32 = 0.0;
+        for (var band: u32 = 0; band < Bands; band++) {
+            energies[band] = amplitudes[c][band] * amplitudes[c][band] * o.emphasis[band] + 1e-9;
+            spread *= o.upward[band];
+            sums[band] = energies[band] + spread;
+            spread += energies[band];
+        }
+        spread = 0.0;
+        for (var band = Bands; band > 0; band--) {
+            var at = band - 1;
+            var mask = ((sums[at] + spread) * o.share[at] + o.quiet[at]) / energies[at];
+            spread = (spread + energies[at]) * o.downward[at];
+            masks[at] = c != 0 ? min_f(masks[at], mask) : mask;
+        }
+    }
+}
+
+// How far the shares are from what is wanted, in squared bits per coefficient, summed over the bands.
+[optimize(OptimizeMinSize | OptimizeNoInline)]
+fn Allocation_misfit(a: Allocation*, wanted: f32*, total_in: f32, quality: i32*): f32 {
+    // The first boost costs 6 bits, the next ones less, and each further step a bit.
+    var total = total_in;
+    var price: i32 = 6;
+    for (var band: u32 = 0; band < a.bands; band++) {
+        if a.boosts[band] != 0 {
+            total -= convert(f32, price - 1 + a.boosts[band] / a.boost_step(band));
+            price = max_i(price - 1, 2);
+        }
+    }
+    *quality = a.find_quality(i32_trunc_sat_f32(total * 8.0));
+    var sum: f32 = 0.0;
+    for (var band: u32 = 0; band < a.bands; band++) {
+        var share = convert(f32, min_i(a.share_at(band, *quality), a.most_share(band))) / 8.0;
+        var off = (share - wanted[band]) / convert(f32, a.channels * width_of(band));
+        sum += off * off;
+    }
+    return sum;
+}
+
+// Finds the tilt and the boosts with which the shares come nearest to the bits that are wanted.
+[optimize(OptimizeMinSize | OptimizeNoInline | OptimizeCold)]
+fn Allocation_fit(a: Allocation*, wanted: f32*, total: f32): void {
+    var best = *a;
+    var least: f32 = 1e30;
+    var quality: i32 = 0;
+    var now: i32 = 0;
+    for (a.tilt = 3; a.tilt <= 7; a.tilt++) {
+        var off = a.misfit(wanted, total, &now);
+        if off < least {
+            least = off;
+            best = *a;
+            quality = now;
+        }
+    }
+    // Boosts are what is missing at a lower quality.
+    a.tilt = best.tilt;
+    for (var lower = quality; lower > quality - 96; lower -= 24) {
+        for (var band: u32 = 0; band < a.bands; band++) {
+            var step = a.boost_step(band);
+            a.boosts[band] = 0;
+            var missing = wanted[band] * 8.0 - convert(f32, a.share_at(band, max_i(lower, 0)));
+            a.boosts[band] = i32_trunc_sat_f32(max_f(missing, 0.0) / convert(f32, step) + 0.3) * step;
+        }
+        var off = a.misfit(wanted, total, &now);
+        if off < least {
+            least = off;
+            best = *a;
+        }
+    }
+    *a = best;
+}
+
+// Chooses the size of the packet, whether channels are coded apart, the tilt, and the boosts. `side` is about how
+// many bits are not for shapes. Returns the size in bytes.
+[optimize(OptimizeMinSize | OptimizeNoInline | OptimizeCold)]
+fn Opus_plan_bits(o: Opus*, s: Stream*, shapes: f32[Coded]*, amplitudes: f32[Bands]*, transient: u32, side: f32,
+                  a: Allocation*): u32 {
+    var channels = s.channels;
+    var masks: f32[Bands];
+    o.find_masks(amplitudes, channels, &masks[0]);
+    var usual = max_f(s.budget - 47.5 * convert(f32, channels * s.bands) / 21.0, s.budget / 4.0);
+    // How far noise has to be below what is masked so that sounds need the usual bits on average, from a parabola
+    // that was fitted to measurements.
+    var finer = exp2f((f32_sqrt(max_f(convert(f32, channels == 2 ? 72 : 124) * usual - 8840.0, 0.0)) - 250.0) / 41.0);
+    var needs: f32[Bands][2];
+    var sums: f32[2] = {0.0, 0.0};
+    for (var band: u32 = 0; band < s.bands; band++) {
+        var n = width_of(band);
+        var start = start_of(band);
+        var x = &shapes[0][start];
+        var y = &shapes[1][start];
+        if transient == 0 {
+            // The fourth powers are 3 / n for noise, and much more if few coefficients have most of the energy.
+            var fourth: f32 = 0.0;
+            for (var i: u32 = 0; i < n; i++) {
+                fourth += x[i] * x[i] * x[i] * x[i] + (channels == 2 ? y[i] * y[i] * y[i] * y[i] : 0.0);
+            }
+            masks[band] *= from_decibels(-Tonality
+                * clamp_f(log2f(fourth * convert(f32, n) / convert(f32, 3 * channels)) / 4.0, 0.0, 1.0));
+        }
+        var fineness = convert(f32, n) * finer / masks[band];
+        needs[1][band] = shape_cost(x, n, fineness);
+        if channels == 2 {
+            var sum: f32[MaxWidth];
+            var difference: f32[MaxWidth];
+            for (var i: u32 = 0; i < n; i++) {
+                sum[i] = x[i] + y[i];
+                difference[i] = x[i] - y[i];
+            }
+            needs[1][band] += shape_cost(y, n, fineness);
+            needs[0][band] = shape_cost(&sum[0], n, fineness / 2.0) + shape_cost(&difference[0], n, fineness / 2.0);
+            sums[0] += needs[0][band];
+        }
+        sums[1] += needs[1][band];
+    }
+    // Channels that have little in common are coded apart. It should not change too often.
+    a.dual = as_u32(channels == 2 && sums[1] < sums[0] * (s.dual != 0 ? 0.96 : 0.9));
+    var apart = as_u32(a.dual != 0 || channels == 1);
+
+    var target = clamp_f(usual + Variation * (sums[apart] - usual), usual / 2.0, usual * 3.0);
+    var size = u32_trunc_sat_f32(clamp_f((target + side) / 8.0, 2.0, min_f(1275.0, s.budget * 3.0 / 8.0)));
+    var total = max_f(convert(f32, size) * 8.0 - side, 0.0);
+    var quality = a.find_quality(i32_trunc_sat_f32(total * 8.0));
+    var wanted: f32[Bands];
+    for (var band: u32 = 0; band < s.bands; band++) {
+        var share = convert(f32, min_i(a.share_at(band, quality), a.most_share(band))) / 8.0;
+        wanted[band] = share + Adaption * (needs[apart][band] * total / max_f(sums[apart], 1.0) - share);
+    }
+    a.fit(&wanted[0], total);
+    return size;
+}
+
+// ---------------------------------------------------------------------------------------
+// A frame.
+// ---------------------------------------------------------------------------------------
+
+[optimize(OptimizeMinSize | OptimizeNoInline | OptimizeCold)]
+fn Opus_code_shapes(o: Opus*, s: Stream*, coder: Coder*, blocks: u32, a: Allocation*, resolutions: i8*,
+                    total: i32, shapes: f32[Coded]*, amplitudes: f32[Bands]*): void {
+    var fillers: f32[Coded][2];
+    var masks: u8[2][Bands];
+    var shape: Shape = {o: o, coder: coder, left: 0, band: 0, intensity: a.intensity, seed: s.seed, blocks: blocks};
+    var channels = s.channels;
+    var one: u32 = 1;
+    var all = (one << blocks) - 1;
+    var balance = a.balance;
+    var dual = a.dual;
+    var source: u32 = 0;
+    var rich = true;
+    for (var band: u32 = 0; band < s.bands; band++) {
+        var start = start_of(band);
+        var n = width_of(band);
+        var used = bits(i32, coder.eighths());
+        balance -= band != 0 ? used : 0;
+        shape.band = band;
+        shape.left = total - used - 1;
+        var budget: i32 = 0;
+        if band < a.shaped {
+            var share = balance / min_i(3, bits(i32, a.shaped - band));
+            budget = clamp_i(min_i(shape.left + 1, a.shape[band] + share), 0, 16383);
+        }
+
+        // Bands without bits are filled from the last ones that had enough, or with noise.
+        if start >= n && (rich || source == 0) {
+            source = band;
+        }
+        var folds: f32*[2] = {null, null};
+        var fills: u32[2] = {all, all};
+        if source != 0 {
+            var from = bits(u32, max_i(0, bits(i32, start_of(source)) - bits(i32, n)));
+            fills[0] = 0;
+            fills[1] = 0;
+            for (var i: u32 = 0; i < band; i++) {
+                if bits(i32, start_of(i + 1)) > bits(i32, from) && bits(i32, start_of(i)) < bits(i32, from + n) {
+                    fills[0] |= masks[i][0];
+                    fills[1] |= masks[i][channels - 1];
+                }
+            }
+            folds[0] = &fillers[0][from];
+            folds[1] = &fillers[1][from];
+        }
+        if dual != 0 && band == a.intensity {
+            dual = 0;
+            for (var i: u32 = 0; i < start; i++) {
+                fillers[0][i] = 0.5 * (fillers[0][i] + fillers[1][i]);
+            }
+        }
+        if dual != 0 || channels == 1 {
+            for (var c: u32 = 0; c < channels; c++) {
+                masks[band][c] = convert(u8, shape.code_band(&shapes[c][start], n, budget / bits(i32, channels),
+                    folds[c], convert(i32, resolutions[band]), &fillers[c][start], 1.0, fills[c]) & 255);
+            }
+        } else {
+            // The angle of a pair also decides how the bits are shared, so the nearest step is not always the best. If
+            // another is about as near, it is tried first, and coded again if it was more like the original.
+            var x = &shapes[0][start];
+            var y = &shapes[1][start];
+            var original: f32[MaxWidth][2];
+            copy(&original[0][0], x, n * 4);
+            copy(&original[1][0], y, n * 4);
+            var loudness: f32[2] = {amplitudes[0][band], amplitudes[1][band]};
+            var left = loudness[0] * loudness[0];
+            var right = loudness[1] * loudness[1];
+            var sum = left + right;
+            var steps = band < a.intensity ? angle_steps(band, bits(i32, Levels), n, budget) : 1;
+            var across = 2.0 * dot(x, y, n);
+            var sizes = dot(x, x, n) + dot(y, y, n);
+            var exact = steps * angle_between(max_f(sizes + across, 0.0), max_f(sizes - across, 0.0));
+            var nearest = steps > 1 ? (exact + 8192) >> 14 : 0;
+            var off = exact - nearest * 16384;
+            var other = clamp_i(nearest + (off > 0 ? 1 : -1), 0, steps);
+            var coder_before = *coder;
+            var shape_before = shape;
+            var best: f32 = -1e30;
+            for (var attempt: u32 = steps > 1 && abs(i32, off) > 3000 ? 0 : 1; attempt < 3; attempt++) {
+                *coder = coder_before;
+                shape = shape_before;
+                copy(x, &original[0][0], n * 4);
+                copy(y, &original[1][0], n * 4);
+                var mask = convert(u8, shape.code_pair(x, y, n, budget, folds[0], convert(i32, resolutions[band]),
+                    &fillers[0][start], fills[0] | fills[1], &loudness[0], attempt == 1 ? nearest : other, steps) & 255);
+                masks[band][0] = mask;
+                masks[band][1] = mask;
+                // The weaker channel counts a bit more than its energy, as it can be heard on its own.
+                var alike = (left / sum + 0.2) * dot(&original[0][0], x, n) + (right / sum + 0.2) * dot(&original[1][0], y, n);
+                if attempt != 0 && alike >= best {
+                    break;
+                }
+                best = attempt != 0 ? -1e30 : alike;
+            }
+        }
+        balance += a.shape[band] + used;
+        rich = budget > bits(i32, n) * Bit;
+    }
+}
+
+// Codes the choices of resolution, and returns the change of each band.
+[optimize(OptimizeMinSize | OptimizeNoInline | OptimizeCold)]
+fn Coder_put_resolutions(c: Coder*, r: Resolutions*, bands: u32, transient: u32, budget: i32, changes: i8*): void {
+    var rarity: u32 = transient != 0 ? 2 : 4;
+    var last: u32 = 0;
+    var any: u32 = 0;
+    var coded: u8[Bands];
+    var set_cost = as_i32(bits(i32, c.bits() + rarity + 1) <= budget);
+    for (var band: u32 = 0; band < bands; band++) {
+        if bits(i32, c.bits() + rarity) <= budget - set_cost {
+            c.put_flag((convert(u32, r.choices[band]) ^ last) != 0, rarity);
+            last = r.choices[band];
+            any |= last;
+        }
+        coded[band] = convert(u8, last & 255);
+        rarity = transient != 0 ? 4 : 5;
+    }
+    var set: u32 = 0;
+    if set_cost != 0 && ResolutionTable[transient][0][any] != ResolutionTable[transient][1][any] {
+        set = r.set;
+        c.put_flag(set != 0, 1);
+    }
+    for (var band: u32 = 0; band < bands; band++) {
+        changes[band] = ResolutionTable[transient][set][coded[band]];
+    }
+}
+
+// Codes the boosts and the tilt, as far as there is space, and changes them to what was coded.
+[optimize(OptimizeMinSize | OptimizeNoInline | OptimizeCold)]
+fn Coder_put_boosts(c: Coder*, a: Allocation*, budget: i32): void {
+    var left = budget * Bit;
+    var rarity: i32 = 6;
+    for (var band: u32 = 0; band < a.bands; band++) {
+        var wanted = a.boosts[band];
+        var step = a.boost_step(band);
+        var most = a.most_share(band);
+        var boost: i32 = 0;
+        var cost = rarity;
+        while cost * Bit + bits(i32, c.eighths()) < left && boost < most {
+            c.put_flag(boost < wanted, bits(u32, cost));
+            if boost >= wanted {
+                break;
+            }
+            boost += step;
+            left -= step;
+            cost = 1;
+        }
+        rarity = boost != 0 ? max_i(2, rarity - 1) : rarity;
+        a.boosts[band] = boost;
+    }
+    if bits(i32, c.eighths()) + 6 * Bit <= left {
+        c.put_symbol(Trims[a.tilt], Trims[a.tilt + 1], 128);
+    } else {
+        a.tilt = 5;
+    }
+}
+
+// Takes the new samples, with high frequencies made louder. Returns whether there is nothing but silence.
+[optimize(OptimizeMinSize)]
+fn Stream_take_samples(s: Stream*, samples: f32**): bool {
+    var loudest: f32 = 0.0;
+    for (var c: u32 = 0; c < s.channels; c++) {
+        var signal = &s.signal[c][0];
+        var added = signal + History + Overlap;
+        copy(signal, signal + Frame, (History + Overlap) * 4);
+        var input = samples[s.inputs[c]];
+        for (var i: u32 = 0; i < Frame; i++) {
+            // What is not a number or absurdly loud becomes silence.
+            var sample = input[i];
+            var x: f32 = f32_abs(sample) < 65536.0 ? 32768.0 * sample : 0.0;
+            added[i] = x - 0.85000610 * s.last[c];
+            s.last[c] = x;
+        }
+        for (var i: u32 = 0; i < ReadySize; i++) {
+            loudest = max_f(loudest, f32_abs(signal[History + i]));
+        }
+    }
+    return loudest == 0.0;
+}
+
+// Returns the size of the frame, which is at least 2: decoders take less than that for a lost packet.
+[optimize(OptimizeMinSize)]
+fn Opus_encode_frame(o: Opus*, s: Stream*, samples: f32**, out: u8*): u32 {
+    var channels = s.channels;
+    var bands = s.bands;
+    var head: u8[MaxFrameBytes + 16];
+    var tail: u8[MaxFrameBytes + 16];
+    var coder: Coder = default;
+    coder.start(&head[0], &tail[0]);
+    if s.take_samples(samples) && s.pitch.strength == 0 {
+        coder.put_flag(true, 15);
+        coder.finish(out, 2);
+        s.seed = coder.range;
+        s.filtered = default;
+        for (var band: u32 = 0; band < Bands; band++) {
+            s.levels[0][band] = -28.0;
+            s.levels[1][band] = -28.0;
+        }
+        return 2;
+    }
+
+    var mixed: f32[SignalSize];
+    for (var i: u32 = 0; i < SignalSize; i++) {
+        mixed[i] = s.signal[0][i] + (channels == 2 ? s.signal[1][i] : 0.0);
+    }
+    var pitch = find_pitch(&mixed[0]);
+    var ready: f32[ReadySize][2];
+    var transient: u32 = 0;
+    for (var c: u32 = 0; c < channels; c++) {
+        copy(&ready[c][0], &s.filtered[c][0], Overlap * 4);
+        o.filter_pitch(&s.signal[c][History + Overlap], &ready[c][Overlap], s.pitch, pitch);
+        copy(&s.filtered[c][0], &ready[c][Frame], Overlap * 4);
+        transient |= as_u32(unevenness(&ready[c][0]) > Attack);
+    }
+    s.pitch = pitch;
+
+    var blocks = transient != 0 ? Blocks : 1;
+    var shapes: f32[Coded][2];
+    var wanted: f32[Bands][2];
+    var amplitudes: f32[Bands][2];
+    for (var c: u32 = 0; c < channels; c++) {
+        var spectrum: f32[Frame];
+        o.transform(&ready[c][0], blocks, &spectrum[0]);
+        for (var band: u32 = 0; band < Bands; band++) {
+            var start = start_of(band);
+            var n = width_of(band);
+            var x = &spectrum[start];
+            var amplitude = f32_sqrt(1e-20 + dot(x, x, n));
+            amplitudes[c][band] = amplitude;
+            wanted[c][band] = max_f(-9.0, log2f(amplitude) - convert(f32, Means[band]) / 16.0);
+            for (var i: u32 = 0; i < n; i++) {
+                shapes[c][start + i] = x[i] / amplitude;
+            }
+        }
+    }
+    var resolutions: Resolutions = default;
+    choose_resolutions(&shapes[0], channels, bands, blocks, &resolutions);
+
+    // Levels are coded with or without the last frame, whichever needs fewer bits.
+    var costs: f32[2] = {0.0, 0.0};
+    var errors: f32[Bands][2];
+    for (var alone: u32 = 0; alone < 2; alone++) {
+        var levels = s.levels;
+        coder.code_levels(channels, bands, &wanted[0], &levels[0], &errors[0], alone, MaxFrameBytes);
+        costs[alone] = convert(f32, coder.eighths()) / 8.0;
+        coder.start(&head[0], &tail[0]);
+    }
+    var alone = as_u32(costs[1] < costs[0]);
+    var a: Allocation = {channels: channels, bands: bands, tilt: 5, intensity: bands, usual: s.shaped, ..default};
+    var size = o.plan_bits(s, &shapes[0], &amplitudes[0], transient, costs[alone] + 20.0, &a);
+    s.dual = a.dual;
+
+    // From here on, everything is in the order of the format, and is only coded if there is space for it.
+    var budget = bits(i32, size) * 8;
+    coder.put_flag(false, 15);
+    coder.put_flag(pitch.strength > 0, 1);
+    if pitch.strength != 0 {
+        var octave = bit_length(pitch.period + 1) - 5;
+        coder.put_uniform(octave, 6);
+        coder.put_bits(pitch.period + 1 - (convert(u32, 16) << octave), 4 + octave);
+        coder.put_bits(pitch.strength - 1, 3);
+        coder.put_symbol(0, 2, 4); // The first of three sets of taps.
+    }
+    if bits(i32, coder.bits()) + 3 <= budget {
+        coder.put_flag(transient != 0, 3);
+    }
+    coder.code_levels(channels, bands, &wanted[0], &s.levels[0], &errors[0], alone, size);
+    var changes: i8[Bands];
+    coder.put_resolutions(&resolutions, bands, transient, budget, &changes[0]);
+    if bits(i32, coder.bits()) + 4 <= budget {
+        coder.put_symbol(9, 30, 32); // How much pulses are smeared: Smearing.
+    }
+    coder.put_boosts(&a, budget);
+    // A decoder can fill short blocks that got nothing, so that a sound does not have holes.
+    var rest = budget * Bit - bits(i32, coder.eighths()) - 1;
+    var filling = transient != 0 && rest >= (bits(i32, Levels) + 2) * Bit ? Bit : 0;
+    a.allocate(rest - filling, &coder);
+    s.shaped = a.shaped;
+    for (var band: u32 = 0; band < bands; band++) {
+        for (var c: u32 = 0; c < channels && a.fine[band] != 0; c++) {
+            coder.refine_level(&s.levels[c][band], &errors[c][band], 0, a.fine[band]);
+        }
+    }
+    o.code_shapes(s, &coder, blocks, &a, &changes[0], budget * Bit - filling, &shapes[0], &amplitudes[0]);
+    if filling != 0 {
+        coder.put_bits(1, 1);
+    }
+    var left = budget - bits(i32, coder.bits());
+    for (var late: u32 = 0; late < 2; late++) {
+        for (var band: u32 = 0; band < bands && left >= bits(i32, channels); band++) {
+            if a.fine[band] < MaxFine && a.late[band] == late {
+                for (var c: u32 = 0; c < channels; c++) {
+                    coder.refine_level(&s.levels[c][band], &errors[c][band], a.fine[band], 1);
+                    left--;
+                }
+            }
+        }
+    }
+    s.seed = coder.range;
+    coder.finish(out, size);
+    return size;
+}
+
+// ---------------------------------------------------------------------------------------
+// The public functions, and several streams in a packet.
+// ---------------------------------------------------------------------------------------
+
+var StreamBands: u8[4] = {13, 17, 19, 21};
+
+// Shares the bitrate between the streams, and chooses what of the spectrum they code.
+[optimize(OptimizeMinSize | OptimizeNoInline | OptimizeCold)]
+fn Opus_prepare_streams(o: Opus*, bitrate: u32): void {
+    // The channel for low frequencies is always the last stream. It needs little, and nothing above 4 kHz.
+    var low = o.channels >= 6 ? o.stream_count - 1 : o.stream_count;
+    var weights: f32 = 0.0;
+    for (var i: u32 = 0; i < o.stream_count; i++) {
+        o.streams[i].channels = i < o.pair_count ? 2 : 1;
+        weights += i == low ? 0.2 : convert(f32, o.streams[i].channels);
+    }
+    for (var i: u32 = 0; i < o.stream_count; i++) {
+        var s = &o.streams[i];
+        var rate = clamp_f(convert(f32, bitrate) * (i == low ? 0.2 : convert(f32, s.channels)) / weights,
+                           6000.0, 510000.0);
+        var each = s.channels == 2 ? rate / 1.6 : rate;
+        s.bandwidth = i == low || each < 9000.0 ? 0 : each < 14000.0 ? 1 : each < 20000.0 ? 2 : 3;
+        s.bands = StreamBands[s.bandwidth];
+        s.budget = rate * 960.0 / 48000.0;
+    }
+}
+
+// The channels of all streams, pairs first, are numbered, and this is the one that each input channel is.
+var ChannelMappings: u8[8][8] = {
+    {0, 0, 0, 0, 0, 0, 0, 0}, {0, 1, 0, 0, 0, 0, 0, 0}, {0, 2, 1, 0, 0, 0, 0, 0}, {0, 1, 2, 3, 0, 0, 0, 0},
+    {0, 4, 1, 2, 3, 0, 0, 0}, {0, 4, 1, 2, 3, 5, 0, 0}, {0, 4, 1, 2, 3, 5, 6, 0}, {0, 6, 1, 2, 3, 4, 5, 7},
+};
+var ChannelPairs: u8[8] = {0, 1, 1, 2, 2, 2, 3, 3};
+
+// Opus, always at 48 kHz in packets of 20 ms. Channels are in the order of Vorbis: M; L R; L C R;
+// L R Ls Rs; L C R Ls Rs; L C R Ls Rs LFE; L C R Ls Rs Cs LFE; L C R Ls Rs Lb Rb LFE. bitrate is in bits per
+// second, for all channels together. Null for 0 or more than AudioMaxChannels channels, or without memory.
+[optimize(OptimizeMinSize)]
+fn opus_create(channels: u32, bitrate: u32): Opus* {
+    if channels == 0 || channels > AudioMaxChannels {
+        return null;
+    }
+    var o = alloc(Opus, 1);
+    if o == null {
+        return null;
+    }
+    *o = default;
+    o.channels = channels;
+    o.pair_count = ChannelPairs[channels - 1];
+    o.stream_count = channels - o.pair_count;
+    o.mapping = ChannelMappings[channels - 1];
+    o.long_mdct = mdct_create(Frame);
+    o.short_mdct = mdct_create(Short);
+    o.streams = alloc(Stream, o.stream_count);
+    if o.streams != null {
+        fill(o.streams, 0, o.stream_count * sizeof(Stream));
+    }
+    if o.long_mdct == null || o.short_mdct == null || o.streams == null {
+        opus_destroy(o);
+        return null;
+    }
+    for (var i: u32 = 0; i < Overlap; i++) {
+        var rise = sine_turns((convert(f64, i) + 0.5) / 120.0 / 4.0);
+        o.window[i] = convert(f32, sine_turns(rise * rise / 4.0));
+    }
+    o.prepare_pulses();
+    o.prepare_masks();
+    o.prepare_streams(bitrate);
+    for (var i: u32 = 0; i < channels; i++) {
+        var at = convert(u32, o.mapping[i]);
+        var paired = at < 2 * o.pair_count;
+        o.streams[paired ? at / 2 : at - o.pair_count].inputs[paired ? at % 2 : 0] = i;
+    }
+    return o;
+}
+
+[optimize(OptimizeMinSize)]
+fn opus_destroy(o: Opus*): void {
+    if o != null {
+        mdct_destroy(o.long_mdct);
+        mdct_destroy(o.short_mdct);
+        free(o.streams);
+        free(o);
+    }
+}
+
+// Samples at 48 kHz by which decoded sound is late: the pre-skip.
+[optimize(OptimizeMinSize)]
+fn opus_delay(o: Opus*): u32 { return Overlap; }
+
+// The OpusHead packet. Returns its size, at most 21 + AudioMaxChannels bytes; writes 21 bytes in any case.
+[optimize(OptimizeMinSize)]
+fn opus_config(o: Opus*, input_rate: u32, out: u8*): u32 {
+    // The last three bytes and the mapping are only there for more than two channels.
+    var head: u8[21] = {
+        b'O', b'p', b'u', b's', b'H', b'e', b'a', b'd', 1, convert(u8, o.channels & 255), convert(u8, Overlap), 0,
+        convert(u8, input_rate & 255), convert(u8, input_rate >> 8 & 255), convert(u8, input_rate >> 16 & 255),
+        convert(u8, input_rate >> 24 & 255),
+        0, 0, o.channels > 2 ? 1 : 0, convert(u8, o.stream_count & 255), convert(u8, o.pair_count & 255),
+    };
+    copy(out, &head[0], 21);
+    if o.channels <= 2 {
+        return 19;
+    }
+    copy(out + 21, &o.mapping[0], o.channels);
+    return 21 + o.channels;
+}
+
+// The largest packet that opus_encode can return.
+[optimize(OptimizeMinSize)]
+fn opus_max_packet(o: Opus*): u32 { return o.stream_count * (3 + MaxFrameBytes); }
+
+// Encodes OpusFrame samples per channel into one packet. Returns its size.
+[optimize(OptimizeMinSize)]
+fn opus_encode(o: Opus*, samples: f32**, out: u8*): u32 {
+    var size: u32 = 0;
+    for (var i: u32 = 0; i < o.stream_count; i++) {
+        var s = &o.streams[i];
+        var frame: u8[MaxFrameBytes];
+        var bytes = o.encode_frame(s, samples, &frame[0]);
+        out[size] = convert(u8, ((16 + 4 * s.bandwidth + 3) << 3 | (s.channels - 1) << 2) & 255);
+        size++;
+        if i + 1 < o.stream_count {
+            // All but the last have their size in front, in one byte or two.
+            var first = bytes < 252 ? bytes : 252 + (bytes & 3);
+            out[size] = convert(u8, first & 255);
+            size++;
+            if bytes >= 252 {
+                out[size] = convert(u8, (bytes - first) >> 2 & 255);
+                size++;
+            }
+        }
+        copy(out + size, &frame[0], bytes);
+        size += bytes;
+    }
+    return size;
+}

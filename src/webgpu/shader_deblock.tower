@@ -1,0 +1,193 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Clause 8.7, the deblocking filter. The standard goes through the macroblocks one by one, and
+// through the vertical edges of each before the horizontal ones. But what a filter does to the
+// pixels after an edge does not depend on pixels that an earlier edge of the same kind changed,
+// other than through the pixel next to the edge. So the order only matters within a few
+// pixels, and every macroblock can be finished by itself, by filtering a window around it that
+// starts 8 pixels before and ends 4 (right) or 8 (below) after it, in the order of the standard.
+// The idea is from "Parallel Deblocking Filtering in MPEG-4 AVC/H.264 on Massively Parallel
+// Architectures" (Pieters et al., 2011).
+// Which edges those are, and which of them can be filtered at the same time, is in deblocking.tower.
+import tower;
+import library.float_vectors;
+import library.vector_lanes;
+import library.vector_bits;
+import library.graphics.shader_modules;
+import shader_common;
+import layout;
+
+// 28x32 pixels from (-8, -8) on, and in each plane of chroma 16x12 from (-4, -2) on.
+// Packed, as some GPUs run fewer workgroups at once if they need more memory.
+[workgroup] var pixels: u32[320];
+// 7x8 blocks from (-2, -2) on: whether they exist (1), are intra (2) or have coefficients (4), in 4 bits each, and
+// their vectors.
+[workgroup] var notes: u32[7];
+[workgroup] var vectors: u32[56];
+/// Of the edge to the left of every block, then of the one above, in 4 bits each.
+[workgroup] var strengths: u32[14];
+/// The rounds that have anything to filter, see deblocking.tower, and in bit 15 whether that is an inner edge.
+[workgroup] var busy: u32;
+[workgroup] var rounds_found: u32;
+
+fn strength(p: u32, q: u32, is_outer: bool): i32 {
+    var a = atomic_load(&notes[p / 8]) >> (p % 8 * 4);
+    var b = atomic_load(&notes[q / 8]) >> (q % 8 * 4);
+    if (a & b & 1) == 0 { return 0; }
+    if ((a | b) & 2) != 0 { return is_outer ? 4 : 3; }
+    if ((a | b) & 4) != 0 { return 2; }
+    return any(greater_equal_lanes(abs(unpack_vector(vectors[p]) - unpack_vector(vectors[q])), splat2i(4))) ? 1 : 0;
+}
+
+/// What comes after an edge, or before it, from the nearest pixel on
+struct Side { near: i32_4; far: i32_4; }
+fn filter_line(p: i32_4, q: i32_4, bs: i32, is_luma: bool): Side {
+    var edge = is_luma ? frame.luma_edge : frame.chroma_edge;
+    var result: Side = {near: p, far: q};
+    if abs(p.x - q.x) >= edge.x || abs(p.y - p.x) >= edge.y || abs(q.y - q.x) >= edge.y { return result; }
+    var near_p = is_luma && abs(p.z - p.x) < edge.y;
+    var near_q = is_luma && abs(q.z - q.x) < edge.y;
+    if bs < 4 {
+        var limit = lane(is_luma ? frame.luma_clip : frame.chroma_clip, bits(u32, bs));
+        var most = limit + (is_luma ? (near_p ? 1 : 0) + (near_q ? 1 : 0) : 1);
+        var delta = clamp((((q.x - p.x) << 2) + p.y - q.y + 4) >> 3, -most, most);
+        result.near.x = clamp(p.x + delta, 0, 255);
+        result.far.x = clamp(q.x - delta, 0, 255);
+        var mean = (p.x + q.x + 1) >> 1;
+        if near_p { result.near.y += clamp((p.z + mean - 2 * p.y) >> 1, -limit, limit); }
+        if near_q { result.far.y += clamp((q.z + mean - 2 * q.y) >> 1, -limit, limit); }
+        return result;
+    }
+    var is_flat = abs(p.x - q.x) < (edge.x >> 2) + 2;
+    var sum = p.x + q.x;
+    if is_flat && near_p {
+        result.near = {(p.z + 2 * p.y + 2 * sum + q.y + 4) >> 3, (p.z + p.y + sum + 2) >> 2, (2 * p.w + 3 * p.z + p.y + sum + 4) >> 3, p.w};
+    } else { result.near.x = (2 * p.y + p.x + q.y + 2) >> 2; }
+    if is_flat && near_q {
+        result.far = {(q.z + 2 * q.y + 2 * sum + p.y + 4) >> 3, (q.z + q.y + sum + 2) >> 2, (2 * q.w + 3 * q.z + q.y + sum + 4) >> 3, q.w};
+    } else { result.far.x = (2 * q.y + q.x + p.y + 2) >> 2; }
+    return result;
+}
+
+fn load(at: i32): u32 { return atomic_load(&pixels[at]); }
+/// Changes some bits of a word, while others may change the rest.
+fn change(at: i32, difference: u32): void { if difference != 0 { atomic_xor(&pixels[at], difference); } }
+/// Filters across an edge, before which there is a new word, or across one below which there is one, `row` words
+/// after the other.
+fn filter_at(pixel: i32, row: i32, is_upright: bool, bs: i32, is_luma: bool): void {
+    var at = pixel / 4;
+    var shift = bits(u32, pixel % 4) * 8;
+    var p = splat4u(0);
+    var q = splat4u(0);
+    if is_upright {
+        var before_shifts: u32_4 = {24, 16, 8, 0};
+        var after_shifts: u32_4 = {0, 8, 16, 24};
+        p = splat4u(load(at - 1)) >> before_shifts;
+        q = splat4u(load(at)) >> after_shifts;
+    } else {
+        var before_words: u32_4 = {load(at - row), load(at - 2 * row), load(at - 3 * row), load(at - 4 * row)};
+        var after_words: u32_4 = {load(at), load(at + row), load(at + 2 * row), load(at + 3 * row)};
+        p = before_words >> shift;
+        q = after_words >> shift;
+    }
+    var before = bits_lanes(i32_4, p & 255);
+    var after = bits_lanes(i32_4, q & 255);
+    var result = filter_line(before, after, bs, is_luma);
+    var a = bits_lanes(u32_3, (result.near ^ before).xyz);
+    var b = bits_lanes(u32_3, (result.far ^ after).xyz);
+    if is_upright {
+        change(at - 1, (a.x << 24) | (a.y << 16) | (a.z << 8));
+        change(at, b.x | (b.y << 8) | (b.z << 16));
+    } else {
+        change(at - row, a.x << shift); change(at - 2 * row, a.y << shift); change(at - 3 * row, a.z << shift);
+        change(at, b.x << shift); change(at + row, b.y << shift); change(at + 2 * row, b.z << shift);
+    }
+}
+
+[compute(64, 1, 1)]
+fn deblock(invocation: ComputeInvocation): void {
+    var group = invocation.workgroup_id;
+    var index = invocation.local_index;
+    var mb = bits_lanes(i32_2, group.xy);
+    var id = bits(i32, index);
+    var end = bits_lanes(i32_2, size()) * 4;
+    if id < 56 {
+        var block: i32_2 = {id % 7, id / 7};
+        var p = mb * 4 + block - 2;
+        if p.x >= 0 && p.y >= 0 && p.x < end.x && p.y < end.y {
+            var q = bits_lanes(u32_2, p);
+            var other = q.y / 4 * COLUMNS + q.x / 4;
+            var flags = blocks[other * BLOCK];
+            var coefficients = (blocks[other * BLOCK + COUNTS + q.y % 4] >> (q.x % 4 * 8)) & 255;
+            var note: u32 = 1 | ((flags & INTRA) != 0 ? 2 : 0) | (coefficients != 0 ? 4 : 0);
+            atomic_or(&notes[id / 8], note << (index % 8 * 4));
+            vectors[id] = motion[other * 4 + q.y / 2 % 2 * 2 + q.x / 2 % 2];
+        }
+    }
+    workgroup_barrier();
+    for (var i = index; i < 112; i += 64) {
+        var mask = tables[TABLE_DEBLOCKING + i];
+        if mask == 0 { continue; }
+        var q = i % 56;
+        var is_outer = (i < 56 ? q % 7 : q / 7) % 4 == 2;
+        var found = strength(q - (i < 56 ? 1 : 7), q, is_outer);
+        if found > 0 {
+            atomic_or(&strengths[i / 8], bits(u32, found) << (i % 8 * 4));
+            atomic_or(&busy, mask | (is_outer ? 0 : 1 << 15));
+        }
+    }
+    workgroup_barrier();
+    if id == 0 { rounds_found = atomic_load(&busy); }
+    var found = workgroup_uniform_load(&rounds_found);
+    var has_inner = (found & (1 << 15)) != 0;
+    var rounds = has_inner ? found & 0x7fff : found >> 16;
+    var parts = has_inner ? TABLE_DEBLOCKING + 112 : TABLE_DEBLOCKING + 112 + DEBLOCKING_ROUNDS * 16;
+    var pad = bits(u32, PAD);
+    var luma_to = (group.y * 16 + index / 4 + pad) * REF_LUMA + group.x * 4 + index % 4 + pad / 4;
+    var chroma_to = (id >= 16 ? REF_V : REF_U) + (group.y * 8 + index % 16 / 2 + pad / 2) * REF_CHROMA + group.x * 2 + index % 2 + pad / 8;
+    if rounds == 0 {
+        reference[luma_to] = recon[(group.y * 16 + index / 4) * LUMA + group.x * 4 + index % 4];
+        if id < 32 { reference[chroma_to] = recon[(id >= 16 ? V_AT : U_AT) + (group.y * 8 + index % 16 / 2) * CHROMA + group.x * 2 + index % 2]; }
+        return;
+    }
+
+    for (var i = id; i < 320; i += 64) {
+        // Words across, pixels down
+        var j = i - 224;
+        var is_luma = j < 0;
+        var luma_place: i32_2 = {i % 7 - 2, i / 7 - 8};
+        var chroma_place: i32_2 = {j % 4 - 1, j % 48 / 4 - 2};
+        var luma_scale: i32_2 = {4, 16};
+        var chroma_scale: i32_2 = {2, 8};
+        var p = is_luma ? mb * luma_scale + luma_place : mb * chroma_scale + chroma_place;
+        var luma_size: i32_2 = {1, 4};
+        var chroma_divisor: i32_2 = {2, 1};
+        var chroma_size: i32_2 = {1, 2};
+        var limits = is_luma ? end * luma_size : end / chroma_divisor * chroma_size;
+        if p.x >= 0 && p.y >= 0 && all(less_lanes(p, limits)) {
+            var row_at = is_luma ? bits(u32, p.y) * LUMA : (j >= 48 ? V_AT : U_AT) + bits(u32, p.y) * CHROMA;
+            atomic_store(&pixels[i], recon[row_at + bits(u32, p.x)]);
+        }
+    }
+    workgroup_barrier();
+
+    for (var round: u32 = 0; round < DEBLOCKING_ROUNDS; round++) {
+        if ((rounds >> round) & 1) == 0 { continue; }
+        var part = tables[parts + round * 16 + index / 4];
+        var line = id % 4;
+        var is_upright = (part & 2048) == 0;
+        // Two lines of chroma belong to a block.
+        var is_far = (part & 4096) != 0 && line > 1;
+        var edge = (part >> 14) + (is_far ? (is_upright ? 7 : 1) : 0);
+        var bs = bits(i32, (atomic_load(&strengths[edge / 8]) >> (edge % 8 * 4)) & 15);
+        if bs > 0 && part != 0 && (!is_far || (part & 8192) != 0) {
+            var is_luma = (part & 4096) == 0;
+            var row = is_luma ? 7 : 4;
+            filter_at(bits(i32, part & 2047) + line * (is_upright ? row * 4 : 1), row, is_upright, bs, is_luma);
+        }
+        workgroup_barrier();
+    }
+
+    reference[luma_to] = load((id / 4 + 8) * 7 + id % 4 + 2);
+    if id < 32 { reference[chroma_to] = load(224 + id / 16 * 48 + (id % 16 / 2 + 2) * 4 + id % 2 + 1); }
+}

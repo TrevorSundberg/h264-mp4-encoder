@@ -1,0 +1,314 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import {text_length} from library.byte_span;
+import library.js;
+import library.bytes;
+import library.bytes_types;
+import library.float_math;
+import library.js.values;
+
+// Raw sound in every format that addAudio accepts, and what is needed to compare it. The sines use the
+// engine's Math.sin; everything else follows JavaScript's arithmetic (doubles, and its conversions when
+// it stores into typed arrays).
+
+var SoundPi: f64 = 3.141592653589793;
+
+// A sine wave as a Float32Array: gain * Math.sin((2 * Math.PI * frequency * i) / sampleRate).
+fn sine_gain(sample_rate: f64, frequency: f64, length: u32, gain: f64): JsValue {
+    var count = convert(usize, length);
+    var values = alloc(f64, count + 1);
+    defer free(values);
+    for (var i: usize = 0; i < count; i++) {
+        values[i] = (2.0 * SoundPi * frequency * convert(f64, i)) / sample_rate;
+    }
+    // Math.sin of every angle at once: Float64Array.prototype.map with the engine's Math.sin.
+    var angles = js_typed_copy(JsArray.Float64, values, count);
+    var sines = angles.call1("map", js_global("Math").get("sin"));
+    sines.read_bytes(0, bits(u8*, values), count * 8);
+    var samples = alloc(f32, count + 1);
+    defer free(samples);
+    for (var i: usize = 0; i < count; i++) { samples[i] = convert(f32, gain * values[i]); }
+    return js_typed_copy(JsArray.Float32, samples, count);
+}
+fn sine(sample_rate: f64, frequency: f64, length: u32): JsValue { return sine_gain(sample_rate, frequency, length, 0.5); }
+
+// G.711, by looking for the code whose value is nearest. The values are those of all 256 codes, times 32768.
+fn alaw_value(code: i32): f64 {
+    var power = ((code ^ 85) >> 4) & 7;
+    var step = ((code ^ 85) & 15) * 2 + 1;
+    var sign = (code & 128) != 0 ? 8.0 : -8.0;
+    if power == 0 { return sign * convert(f64, step); }
+    return sign * (convert(f64, step + 32) * convert(f64, 1 << convert(u32, power - 1)));
+}
+fn ulaw_value(code: i32): f64 {
+    var power = ((~code) >> 4) & 7;
+    var step = ((~code) & 15) * 2 + 1;
+    var sign = (code & 128) != 0 ? 4.0 : -4.0;
+    return sign * (convert(f64, step + 32) * convert(f64, 1 << convert(u32, power)) - 33.0);
+}
+struct G711Tables { ready: bool; alaw: f64[256]; ulaw: f64[256]; }
+var g711_tables: G711Tables = default;
+
+fn g711_nearest(value: f64, mu: bool): u8 {
+    if !g711_tables.ready {
+        for (var code = 0; code < 256; code++) {
+            g711_tables.alaw[code] = alaw_value(code);
+            g711_tables.ulaw[code] = ulaw_value(code);
+        }
+        g711_tables.ready = true;
+    }
+    var values = mu ? &g711_tables.ulaw[0] : &g711_tables.alaw[0];
+    var scaled = value * 32768.0;
+    var best = 0;
+    for (var code = 1; code < 256; code++) {
+        if f64_abs(values[code] - scaled) < f64_abs(values[best] - scaled) { best = code; }
+    }
+    return convert(u8, best);
+}
+
+// Math.max(-(2 ** (bits - 1)), Math.min(2 ** (bits - 1) - 1, Math.round(value * 2 ** (bits - 1)))): NaN stays NaN.
+fn sound_clamp(value: f64, bits: u32): f64 {
+    var scale = convert(f64, convert(u64, 1) << convert(u64, bits - 1));
+    var rounded = js_round(value * scale);
+    if rounded != rounded { return rounded; }
+    var high = scale - 1.0;
+    var low = -scale;
+    var limited = rounded < high ? rounded : high;
+    return limited > low ? limited : low;
+}
+
+
+// JavaScript's ToInt32 of a double (what typed arrays and DataView store): NaN and infinities give 0.
+fn js_to_int32(value: f64): i32 {
+    if value != value || value == 1.0 / 0.0 || value == -1.0 / 0.0 { return 0; }
+    var whole = f64_trunc(value);
+    var wrapped = whole - f64_floor(whole / 4294967296.0) * 4294967296.0;
+    return bits(i32, convert(u32, wrapped));
+}
+
+// The bytes of one sample.
+fn sound_bytes(name: u8*): u32 {
+    if name == "u8" || name == "s8" || name == "alaw" || name == "ulaw" { return 1; }
+    if name == "s16" { return 2; }
+    if name == "s24" { return 3; }
+    if name == "s32" || name == "f32" { return 4; }
+    return 8;
+}
+
+fn sound_write(name: u8*, out: u8*, value: f64, little: bool): void {
+    if name == "u8" { out[0] = convert(u8, js_to_int32(sound_clamp(value, 8) + 128.0) & 255); return; }
+    if name == "s8" { out[0] = convert(u8, js_to_int32(sound_clamp(value, 8)) & 255); return; }
+    if name == "alaw" { out[0] = g711_nearest(value, false); return; }
+    if name == "ulaw" { out[0] = g711_nearest(value, true); return; }
+    var raw: u64 = 0;
+    var count: u32 = 0;
+    if name == "s16" { raw = convert(u64, bits(u32, js_to_int32(sound_clamp(value, 16)))); count = 2; }
+    else if name == "s24" { raw = convert(u64, bits(u32, js_to_int32(sound_clamp(value, 24)))); count = 3; }
+    else if name == "s32" { raw = convert(u64, bits(u32, js_to_int32(sound_clamp(value, 32)))); count = 4; }
+    else if name == "f32" { raw = convert(u64, bits(u32, convert(f32, value))); count = 4; }
+    else { raw = bits(u64, value); count = 8; }
+    for (var i: u32 = 0; i < count; i++) {
+        var byte = convert(u8, (raw >> convert(u64, 8 * i)) & 255);
+        out[little ? i : count - 1 - i] = byte;
+    }
+}
+
+// The 28 formats: u8, s8, alaw and ulaw, and s16, s24, s32, f32 and f64 in both byte orders, each also planar.
+fn sound_formats(): JsValue {
+    var names = js_parse('["u8", "s8", "alaw", "ulaw", "s16", "s24", "s32", "f32", "f64"]');
+    var all = js_array();
+    for (var i: u32 = 0; i < 9; i++) {
+        var name = names.at(i);
+        all.push(name);
+        all.push(fmt("{}-planar").v(name).js());
+        if i >= 4 {
+            all.push(fmt("{}be").v(name).js());
+            all.push(fmt("{}be-planar").v(name).js());
+        }
+    }
+    return all;
+}
+
+// The samples of a channel (a typed array or an array of numbers) as doubles; their count.
+fn sound_channel_values(channel: JsValue, out: f64**): u32 {
+    var length = channel.get_u32("length");
+    *out = alloc(f64, convert(usize, length) + 1);
+    if channel.instanceof("Float32Array") {
+        var floats = alloc(f32, convert(usize, length) + 1);
+        defer free(floats);
+        channel.read_bytes(0, bits(u8*, floats), convert(usize, length) * 4);
+        for (var i: u32 = 0; i < length; i++) { (*out)[i] = convert(f64, floats[i]); }
+    } else if channel.instanceof("Float64Array") {
+        channel.read_bytes(0, bits(u8*, *out), convert(usize, length) * 8);
+    } else {
+        for (var i: u32 = 0; i < length; i++) { (*out)[i] = channel.at(i).number(); }
+    }
+    return length;
+}
+
+// Splits "s16be-planar" into its name, byte order and layout.
+fn sound_parse_format(format: JsValue, name: u8*, big: bool*, planar: bool*): void {
+    var text: ByteBuffer = default;
+    defer bytes_dispose(&text);
+    format.utf8(&text);
+    var length = text.length;
+    *planar = length > 7 && bytes_compare(text.data + length - 7, 7, "-planar", 7) == 0;
+    if *planar { length -= 7; }
+    *big = length > 2 && text.data[length - 2] == b'b' && text.data[length - 1] == b'e';
+    if *big { length -= 2; }
+    for (var i: usize = 0; i < length && i < 7; i++) { name[i] = text.data[i]; }
+    name[length < 7 ? length : 7] = 0;
+}
+
+// Writes channels, given as arrays of numbers, in a format: a Uint8Array.
+fn pack(channels: JsValue, format: JsValue): JsValue {
+    var name: u8[8] = default;
+    var big = false;
+    var planar = false;
+    sound_parse_format(format, &name[0], &big, &planar);
+    var bytes = sound_bytes(&name[0]);
+    var count = channels.length();
+    var values = alloc(f64*, convert(usize, count) + 1);
+    defer free(values);
+    var length: u32 = 0;
+    for (var c: u32 = 0; c < count; c++) {
+        var channel_length = sound_channel_values(channels.at(c), &values[c]);
+        if c == 0 { length = channel_length; }
+    }
+    var size = convert(usize, length) * convert(usize, count) * convert(usize, bytes);
+    var data = alloc(u8, size + 1);
+    defer free(data);
+    for (var c: u32 = 0; c < count; c++) {
+        for (var i: u32 = 0; i < length; i++) {
+            var index = planar ? c * length + i : i * count + c;
+            sound_write(&name[0], data + convert(usize, index) * convert(usize, bytes), values[c][i], !big);
+        }
+        free(values[c]);
+    }
+    return js_bytes(data, size);
+}
+
+fn sound_little(out: ByteBuffer*, value: f64, count: u32): void {
+    // Math.floor(value / 256 ** i) % 256
+    var power = 1.0;
+    for (var i: u32 = 0; i < count; i++) {
+        var digit = f64_floor(value / power);
+        bytes_push(out, convert(u8, convert(u64, digit - f64_floor(digit / 256.0) * 256.0)));
+        power *= 256.0;
+    }
+}
+
+fn sound_text(out: ByteBuffer*, text: u8*): void { bytes_append(out, text, text_length(text)); }
+
+fn sound_push_array(out: ByteBuffer*, array: JsValue): void {
+    if array.is_undefined() { return; }
+    var count = array.length();
+    for (var i: u32 = 0; i < count; i++) { bytes_push(out, convert(u8, array.at(i).u32() & 255)); }
+}
+
+// A WAV file. Options (an object or undefined): `mask` or `extended` use the newer form of its header,
+// `extra` comes before the samples and `tail` after them. `size` is what a file says that was never
+// completed. `isLong` is the form for more than 4 GB.
+fn wav(channels: JsValue, sample_rate: f64, format: u8*, options: JsValue): JsValue {
+    var settings = options.is_undefined() ? js_object() : options;
+    var data = pack(channels, js_text(format));
+    var bytes = sound_bytes(format);
+    var tag = 1.0;
+    if format == "f32" || format == "f64" { tag = 3.0; }
+    if format == "alaw" { tag = 6.0; }
+    if format == "ulaw" { tag = 7.0; }
+    var mask = settings.get("mask");
+    var extended = settings.has("extended") && !settings.get("extended").is_undefined() ? settings.get("extended").truthy() : !mask.is_undefined();
+    var size = settings.get("size");
+    var is_long = settings.get("isLong").truthy();
+    var channel_count = convert(f64, channels.length());
+    var data_length = convert(f64, data.get_u32("length"));
+
+    var header: ByteBuffer = default;
+    defer bytes_dispose(&header);
+    sound_little(&header, extended ? 65534.0 : tag, 2);
+    sound_little(&header, channel_count, 2);
+    sound_little(&header, sample_rate, 4);
+    sound_little(&header, sample_rate * channel_count * convert(f64, bytes), 4);
+    sound_little(&header, channel_count * convert(f64, bytes), 2);
+    sound_little(&header, convert(f64, bytes * 8), 2);
+    if extended {
+        bytes_push(&header, 22);
+        bytes_push(&header, 0);
+        sound_little(&header, convert(f64, bytes * 8), 2);
+        sound_little(&header, mask.is_undefined() ? 0.0 : mask.number(), 4);
+        sound_little(&header, tag, 2);
+        var guid: u8[14] = {0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113};
+        bytes_append(&header, &guid[0], 14);
+    }
+    var chunks: ByteBuffer = default;
+    defer bytes_dispose(&chunks);
+    if is_long {
+        sound_text(&chunks, "ds64");
+        sound_little(&chunks, 28.0, 4);
+        sound_little(&chunks, 0.0, 8);
+        sound_little(&chunks, data_length, 8);
+        sound_little(&chunks, 0.0, 12);
+    }
+    sound_push_array(&chunks, settings.get("extra"));
+    sound_text(&chunks, "fmt ");
+    sound_little(&chunks, convert(f64, header.length), 4);
+    bytes_append(&chunks, header.data, header.length);
+    sound_text(&chunks, "data");
+    sound_little(&chunks, is_long ? 4294967295.0 : (size.is_undefined() ? data_length : size.number()), 4);
+    var tail = settings.get("tail");
+    var tail_length = tail.is_undefined() ? 0.0 : convert(f64, tail.length());
+    var whole = is_long ? 4294967295.0 : (size.is_undefined() ? 4.0 + convert(f64, chunks.length) + data_length + tail_length : size.number());
+
+    var file: ByteBuffer = default;
+    defer bytes_dispose(&file);
+    sound_text(&file, is_long ? "RF64" : "RIFF");
+    sound_little(&file, whole, 4);
+    sound_text(&file, "WAVE");
+    bytes_append(&file, chunks.data, chunks.length);
+    var samples = convert(usize, data.get_u32("length"));
+    var start = file.length;
+    bytes_reserve(&file, start + samples);
+    data.read_bytes(0, file.data + start, samples);
+    file.length = start + samples;
+    sound_push_array(&file, tail);
+    return js_bytes(file.data, file.length);
+}
+
+// One channel out of 16-bit samples, as numbers from -1 to 1: a Float32Array.
+fn channel_of(pcm: JsValue, channels: u32, channel: u32): JsValue {
+    var total = convert(usize, pcm.get_u32("length"));
+    var bytes = alloc(u8, total + 2);
+    defer free(bytes);
+    pcm.read_bytes(0, bytes, total);
+    var length = total / 2 / convert(usize, channels);
+    var samples = alloc(f32, length + 1);
+    defer free(samples);
+    for (var i: usize = 0; i < length; i++) {
+        var at = (i * convert(usize, channels) + convert(usize, channel)) * 2;
+        var value = bits(i16, convert(u16, bytes[at]) | (convert(u16, bytes[at + 1]) << 8));
+        samples[i] = convert(f32, convert(f64, value) / 32768.0);
+    }
+    return js_typed_copy(JsArray.Float32, samples, length);
+}
+
+// How much stronger `wanted` is than its difference to `actual`, in dB, between two sample numbers.
+fn signal_to_noise(actual: JsValue, wanted: JsValue, from: u32, to: u32): f64 {
+    var a: f64* = null;
+    var w: f64* = null;
+    var a_length = sound_channel_values(actual, &a);
+    var w_length = sound_channel_values(wanted, &w);
+    defer free(a);
+    defer free(w);
+    var signal = 0.0;
+    var noise_sum = 0.0;
+    for (var i = from; i < to; i++) {
+        // Outside an array, JavaScript reads undefined, which makes the sums NaN.
+        var x = i < w_length ? w[i] : 0.0 / 0.0;
+        var y = i < a_length ? a[i] : 0.0 / 0.0;
+        signal += x * x;
+        noise_sum += (y - x) * (y - x);
+    }
+    return 10.0 * js_global("Math").call1("log10", js_number(signal / noise_sum)).number();
+}

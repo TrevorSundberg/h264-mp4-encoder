@@ -1,0 +1,49 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The shaders of the WebGL scene of the browser benchmark (bench/browser_page.tower): a triangle that covers the
+// canvas, and a fragment shader that paints four octaves of value noise moving with the time t. The build emits
+// them as GLSL ES 3.00 (tower --emit glsl-module) into a generated Tower module that the page passes to WebGL 2.
+import tower;
+import library.float_vectors;
+import library.vector_lanes;
+import library.graphics.shader_modules;
+
+// The time: the frame number (uniform float t). The page sets it with gl.uniform1f under its emitted name.
+[uniform(0, 0)] var t: f32;
+
+struct Corners { points: f32_2[3]; }
+fn corners(): Corners { return {points: {{-1.0, -1.0}, {3.0, -1.0}, {-1.0, 3.0}}}; }
+var CORNERS: Corners = comptime(corners());
+
+// One corner of the triangle, by its number: there is no vertex buffer.
+[vertex]
+fn cover(input: VertexInput): f32_4 {
+    var p = CORNERS.points[input.vertex_index];
+    return {p.x, p.y, 0.0, 1.0};
+}
+
+fn hash(p: f32_2): f32 { return fract(sin(dot(p, {12.9898, 78.233})) * 43758.5453); }
+
+fn noise(p: f32_2): f32 {
+    var i = floor(p);
+    // smoothstep takes edges of the same type as its value.
+    var zero = convert_lanes(f32_2, 0.0);
+    var one = convert_lanes(f32_2, 1.0);
+    var f = smoothstep(zero, one, fract(p));
+    var right: f32_2 = {1.0, 0.0};
+    var up: f32_2 = {0.0, 1.0};
+    return mix(mix(hash(i), hash(i + right), f.x), mix(hash(i + up), hash(i + 1.0), f.x), f.y);
+}
+
+[fragment]
+fn scene(input: FragmentInput): f32_4 {
+    var p = input.position.xy / 90.0;
+    var v: f32 = 0.0;
+    var scale: f32 = 0.5;
+    for (var i: i32 = 0; i < 4; i++) {
+        v += scale * noise(p + t * 0.03 * convert(f32, i + 1));
+        p = p * 2.0;
+        scale *= 0.5;
+    }
+    return {v, v * v, 1.0 - v, 1.0};
+}

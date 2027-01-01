@@ -1,0 +1,479 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import {sleep, settle} from library.js.testing;
+import library.js_async;
+import library.bytes;
+import library.bytes_types;
+import library.js.values;
+import helpers;
+import gpu_helpers;
+
+// The parts of test/browser/suite_sources.tower that run in the page: canvases of every kind,
+// ImageData, raw data and ImageBitmap compared with the file of the same pixels as raw data, and
+// the pages that check a worker and a strict Content-Security-Policy.
+
+// { skip: reason }
+fn skip_result(reason: JsValue): JsValue { return js_object().with("skip", reason); }
+
+// [value]
+fn single(value: JsValue): JsValue {
+    var array = js_array();
+    array.push(value);
+    return array;
+}
+
+// A canvas of the test and what draws on it: paint[type](context, i).
+struct CanvasRun { type: JsValue; canvas: JsValue; context: JsValue; pending: JsValue; }
+
+fn canvas_sync_frame(context: usize, encoder: JsValue, i: i32): JsValue {
+    var run = bits(CanvasRun*, context);
+    paint(run.type, run.context, i);
+    encoder.call1("addFrameCanvas", run.canvas).must();
+    return js_undefined();
+}
+fn canvas_worker_frame(context: usize, encoder: JsValue, i: i32): JsValue {
+    var run = bits(CanvasRun*, context);
+    paint(run.type, run.context, i);
+    return encoder.call1("addFrame", run.canvas).must();
+}
+// The canvas is redrawn right after addFrame, without waiting for the frame.
+fn canvas_hasty_frame(context: usize, encoder: JsValue, i: i32): JsValue {
+    var run = bits(CanvasRun*, context);
+    paint(run.type, run.context, i);
+    run.pending.push(encoder.call1("addFrame", run.canvas).must());
+    paint(run.type, run.context, (i + 5) % 8);
+    return js_undefined();
+}
+
+// `${kind} canvas with ${type}, also redrawn right after addFrame`: argument [kind, type].
+fn suite_canvas(context: usize, argument: JsValue): JsValue {
+    var kind = argument.at(0);
+    var type = argument.at(1);
+    if kind.equals("offscreen") && js_global("OffscreenCanvas").is_undefined() { return skip_result(js_literal("no OffscreenCanvas")); }
+    var canvas = create_canvas_of(kind, scene.width, scene.height);
+    var drawing = canvas.call1("getContext", type).must();
+    if !drawing.truthy() { return skip_result(fmt("no {} on this canvas").v(type).js()); }
+    var run: CanvasRun = {type: type, canvas: canvas, context: drawing, pending: js_array()};
+    var wanted = reference();
+    var result = js_object();
+    result.set_bool("sync", same(encode_sync(canvas_sync_frame, bits(usize, &run), js_undefined()), wanted));
+    result.set_bool("worker", same(encode_worker(canvas_worker_frame, bits(usize, &run), js_undefined()), wanted));
+    result.set_bool("worker, canvas redrawn without waiting", same(encode_worker(canvas_hasty_frame, bits(usize, &run), js_undefined()), wanted));
+    return result;
+}
+
+// A canvas from an iframe, whose classes are not the page's own.
+fn suite_iframe_canvas(context: usize, argument: JsValue): JsValue {
+    var document = js_global("document");
+    var iframe = document.get("body").call1("appendChild", document.call1("createElement", js_literal("iframe"))).must();
+    var canvas = iframe.get("contentDocument").call1("createElement", js_literal("canvas")).must();
+    canvas.set_number("width", convert(f64, scene.width));
+    canvas.set_number("height", convert(f64, scene.height));
+    var run: CanvasRun = {type: js_literal("2d"), canvas: canvas, context: canvas.call1("getContext", js_literal("2d")).must(), pending: js_array()};
+    var wanted = reference();
+    var result = js_object();
+    result.set_bool("sync", same(encode_sync(canvas_sync_frame, bits(usize, &run), js_undefined()), wanted));
+    result.set_bool("worker", same(encode_worker(canvas_worker_frame, bits(usize, &run), js_undefined()), wanted));
+    return result;
+}
+
+// A WebGPU canvas, whose texture gets the raw pixels of each frame.
+struct GpuCanvasRun { device: JsValue; context: JsValue; canvas: JsValue; }
+
+fn gpu_canvas_draw(run: GpuCanvasRun*, i: i32): void {
+    var destination = js_object().with("texture", run.context.call0("getCurrentTexture").must());
+    var layout = js_object().with_number("bytesPerRow", convert(f64, scene.width * 4));
+    var parts: JsValue[4] = {destination, expected_rgba(i), layout, js_array2(js_int(scene.width), js_int(scene.height))};
+    run.device.get("queue").call("writeTexture", &parts[0], 4).must();
+}
+fn gpu_canvas_sync_frame(context: usize, encoder: JsValue, i: i32): JsValue {
+    var run = bits(GpuCanvasRun*, context);
+    gpu_canvas_draw(run, i);
+    encoder.call1("addFrameCanvas", run.canvas).must();
+    return js_undefined();
+}
+fn gpu_canvas_worker_frame(context: usize, encoder: JsValue, i: i32): JsValue {
+    var run = bits(GpuCanvasRun*, context);
+    gpu_canvas_draw(run, i);
+    return encoder.call1("addFrame", run.canvas).must();
+}
+
+fn suite_webgpu_canvas(context: usize, argument: JsValue): JsValue {
+    var gpu = js_global("navigator").get("gpu");
+    var adapter = js_await(gpu.is_nullish() ? js_undefined() : gpu.call0("requestAdapter")).must();
+    if !adapter.truthy() { return skip_result(js_literal("no WebGPU adapter")); }
+    var device = js_await(adapter.call0("requestDevice")).must();
+    var canvas = create_scene_canvas("dom");
+    var drawing = canvas.call1("getContext", js_literal("webgpu")).must();
+    if !drawing.truthy() { return skip_result(js_literal("no WebGPU canvas")); }
+    var usage = js_global("GPUTextureUsage");
+    var configuration = js_object().with("device", device).with("format", js_literal("rgba8unorm"))
+        .with_number("usage", convert(f64, usage.get_i32("COPY_DST") | usage.get_i32("RENDER_ATTACHMENT")));
+    drawing.call1("configure", configuration).must();
+    var run: GpuCanvasRun = {device: device, context: drawing, canvas: canvas};
+    var wanted = reference();
+    var result = js_object();
+    result.set_bool("sync", same(encode_sync(gpu_canvas_sync_frame, bits(usize, &run), js_undefined()), wanted));
+    result.set_bool("worker", same(encode_worker(gpu_canvas_worker_frame, bits(usize, &run), js_undefined()), wanted));
+    return result;
+}
+
+// formats[format](i) of "ImageData and raw data": the scene in each pixel format. The 3- and
+// 4-byte formats are Uint8ClampedArrays, as filter() keeps the type of expected(i).
+fn format_frame(format: u8*, i: i32): JsValue {
+    var width = scene.width;
+    var height = scene.height;
+    var count = convert(usize, width * height);
+    var rgba = expected_pixels(i);
+    defer free(rgba);
+    if text_equal(format, "rgba") { return js_typed_copy(JsArray.Uint8Clamped, rgba, count * 4); }
+    if text_equal(format, "bgra") || text_equal(format, "bgr") {
+        for (var at: usize = 0; at < count * 4; at += 4) {
+            var red = rgba[at];
+            rgba[at] = rgba[at + 2];
+            rgba[at + 2] = red;
+        }
+        if text_equal(format, "bgra") { return js_typed_copy(JsArray.Uint8Clamped, rgba, count * 4); }
+    }
+    if text_equal(format, "rgb") || text_equal(format, "bgr") {
+        var packed = alloc(u8, count * 3);
+        defer free(packed);
+        for (var pixel: usize = 0; pixel < count; pixel++) {
+            packed[pixel * 3] = rgba[pixel * 4];
+            packed[pixel * 3 + 1] = rgba[pixel * 4 + 1];
+            packed[pixel * 3 + 2] = rgba[pixel * 4 + 2];
+        }
+        return js_typed_copy(JsArray.Uint8Clamped, packed, count * 3);
+    }
+    var length = yuv_length(width, height);
+    var planar = alloc(u8, length);
+    defer free(planar);
+    to_yuv_into(rgba, width, height, "bt709", planar);
+    if text_equal(format, "i420") { return js_typed_copy(JsArray.Uint8, planar, length); }
+    // nv12: the chroma planes interleaved.
+    var u = count;
+    var v = (count + length) / 2;
+    var interleaved = alloc(u8, length);
+    defer free(interleaved);
+    for (var at: usize = 0; at < length; at++) {
+        interleaved[at] = at < u ? planar[at] : planar[((at - u) % 2 != 0 ? v : u) + ((at - u) >> 1)];
+    }
+    return js_typed_copy(JsArray.Uint8, interleaved, length);
+}
+
+fn image_data_frame(context: usize, encoder: JsValue, i: i32): JsValue {
+    var image = js_new3("ImageData", expected_rgba(i), js_int(scene.width), js_int(scene.height)).must();
+    return encoder.call1("addFrame", image).must();
+}
+fn transferred_frame(context: usize, encoder: JsValue, i: i32): JsValue {
+    var frame = js_object().with("data", expected_rgba(i)).with("format", js_literal("rgba")).with("transfer", js_bool(true));
+    return encoder.call1("addFrame", frame).must();
+}
+struct FormatRun { format: u8*; }
+fn format_sync_frame(context: usize, encoder: JsValue, i: i32): JsValue {
+    var run = bits(FormatRun*, context);
+    return encoder.call2("addFrame", format_frame(run.format, i), js_literal(run.format)).must();
+}
+fn format_worker_frame(context: usize, encoder: JsValue, i: i32): JsValue {
+    var run = bits(FormatRun*, context);
+    var frame = js_object().with("data", format_frame(run.format, i)).with("format", js_literal(run.format));
+    return encoder.call1("addFrame", frame).must();
+}
+
+fn suite_image_data(context: usize, argument: JsValue): JsValue {
+    var wanted = reference();
+    var result = js_object();
+    result.set_bool("ImageData", same(encode_worker(image_data_frame, 0, js_undefined()), wanted));
+    result.set_bool("rgba, transferred", same(encode_worker(transferred_frame, 0, js_undefined()), wanted));
+    var formats: u8*[6] = {"rgba", "bgra", "rgb", "bgr", "i420", "nv12"};
+    for (var k = 0; k < 6; k++) {
+        var run: FormatRun = {format: formats[k]};
+        result.set_key(fmt("{}, sync").s(formats[k]).js(), js_bool(same(encode_sync(format_sync_frame, bits(usize, &run), js_undefined()), wanted)));
+        result.set_key(fmt("{}, worker").s(formats[k]).js(), js_bool(same(encode_worker(format_worker_frame, bits(usize, &run), js_undefined()), wanted)));
+    }
+    return result;
+}
+
+// ImageBitmap, which stays open.
+fn bitmap_frame(context: usize, encoder: JsValue, i: i32): JsValue {
+    var bitmaps = js_value(convert(u32, context));
+    return encoder.call1("addFrame", bitmaps.at(convert(u32, i))).must();
+}
+
+fn suite_image_bitmap(context: usize, argument: JsValue): JsValue {
+    var wanted = reference();
+    var created = js_array();
+    for (var i = 0; i < scene.frames; i++) {
+        var image = js_new3("ImageData", expected_rgba(i), js_int(scene.width), js_int(scene.height)).must();
+        created.push(js_global_this().call1("createImageBitmap", image).must());
+    }
+    var bitmaps = js_await(js_global("Promise").call1("all", created)).must();
+    var result = js_object();
+    result.set_bool("ImageBitmap", same(encode_worker(bitmap_frame, convert(usize, bitmaps.handle), js_undefined()), wanted));
+    var open = true;
+    var count = bitmaps.length();
+    for (var k: u32 = 0; k < count; k++) {
+        if bitmaps.at(k).get_number("width") != convert(f64, scene.width) { open = false; }
+    }
+    result.set_bool("still open", open);
+    return result;
+}
+
+// 2D canvases that are opaque or live on the CPU.
+fn suite_opaque_canvases(context: usize, argument: JsValue): JsValue {
+    var wanted = reference();
+    var result = js_object();
+    var all: u8*[3] = {"{ alpha: false }", "{ willReadFrequently: true }", "{ alpha: false, willReadFrequently: true }"};
+    for (var k = 0; k < 3; k++) {
+        var attributes = js_parse(all[k]);
+        var canvas = create_scene_canvas("dom");
+        var run: CanvasRun = {type: js_literal("2d"), canvas: canvas, context: canvas.call2("getContext", js_literal("2d"), attributes).must(), pending: js_array()};
+        var title = js_json(attributes);
+        result.set_key(fmt("{}, sync").v(title).js(), js_bool(same(encode_sync(canvas_sync_frame, bits(usize, &run), js_undefined()), wanted)));
+        result.set_key(fmt("{}, worker").v(title).js(), js_bool(same(encode_worker(canvas_worker_frame, bits(usize, &run), js_undefined()), wanted)));
+    }
+    return result;
+}
+
+// `${error.name}: ${error.message}` of what `value` throws or rejects with, or "accepted".
+fn message_of(value: JsValue): JsValue {
+    var settled = value.failed() ? value : js_await(value);
+    if settled.ok() { return js_literal("accepted"); }
+    var error = js_exception();
+    return fmt("{}: {}").v(error.get("name")).v(error.get("message")).js();
+}
+
+// Sources of the wrong size are refused: the messages of each.
+fn suite_wrong_sizes(context: usize, argument: JsValue): JsValue {
+    var hme = js_global("HME");
+    var encoder = js_await(hme.call0("createH264MP4Encoder")).must().assign(js_parse('{ width: 320, height: 180 }'));
+    encoder.call0("initialize").must();
+    var parallel = js_await(hme.call1("createH264MP4WorkerEncoder", js_parse('{ width: 320, height: 180, workers: 1 }'))).must();
+    var small = create_canvas("dom", 300, 180);
+    var corner: JsValue[4] = {js_int(0), js_int(0), js_int(9), js_int(9)};
+    small.call1("getContext", js_literal("2d")).call("fillRect", &corner[0], 4).must();
+    var result = js_array();
+    result.push(message_of(encoder.call1("addFrameCanvas", small)));
+    result.push(message_of(parallel.call1("addFrame", small)));
+    var bitmap = js_await(js_global_this().call1("createImageBitmap", small));
+    result.push(message_of(bitmap.failed() ? bitmap : parallel.call1("addFrame", bitmap)));
+    result.push(message_of(parallel.call1("addFrame", js_new2("ImageData", js_int(320), js_int(182)))));
+    if !js_global("VideoFrame").is_undefined() {
+        var frame = js_new2("VideoFrame", small, js_parse('{ timestamp: 0 }'));
+        result.push(message_of(frame.failed() ? frame : parallel.call1("addFrame", frame)));
+    }
+    encoder.call0("delete").must();
+    parallel.call0("delete").must();
+    return result;
+}
+
+// Inside Vue's reactive() and a bare Proxy (issue #19).
+fn wrap_encoder(title: u8*, reactive: JsValue, encoder: JsValue): JsValue {
+    if text_equal(title, "reactive()") { return reactive.invoke1(js_object().with("encoder", encoder)).must().get("encoder"); }
+    return js_new2("Proxy", encoder, js_object()).must();
+}
+
+fn suite_vue(context: usize, argument: JsValue): JsValue {
+    var reactive = page_import(js_literal("/vue/reactivity.esm-browser.prod.js")).get("reactive");
+    var wanted = reference();
+    var canvas = create_scene_canvas("dom");
+    var drawing = canvas.call1("getContext", js_literal("2d")).must();
+    var hme = js_global("HME");
+    var result = js_object();
+    var titles: u8*[2] = {"reactive()", "new Proxy"};
+    for (var k = 0; k < 2; k++) {
+        var title = titles[k];
+        var encoder = wrap_encoder(title, reactive, js_await(hme.call0("createH264MP4Encoder")).must());
+        var settings = js_object().with_number("width", convert(f64, scene.width)).with_number("height", convert(f64, scene.height))
+            .with_number("quantizationParameter", 12.0).with_number("groupOfPictures", 3.0);
+        encoder.assign(settings);
+        encoder.call0("initialize").must();
+        for (var i = 0; i < scene.frames; i++) {
+            paint_2d(drawing, i);
+            encoder.call1("addFrameCanvas", canvas).must();
+        }
+        encoder.call0("finalize").must();
+        var file = encoder.get("FS").call1("readFile", encoder.get("outputFilename")).must();
+        result.set_key(fmt("sync in {}").s(title).js(), js_bool(same(file, wanted)));
+        encoder.call0("delete").must();
+
+        var options = settings.spread(js_parse('{ workers: 2 }'));
+        var parallel = wrap_encoder(title, reactive, js_await(hme.call1("createH264MP4WorkerEncoder", options)).must());
+        for (var i = 0; i < scene.frames; i++) {
+            paint_2d(drawing, i);
+            js_await(parallel.call1("addFrame", canvas)).must();
+        }
+        result.set_key(fmt("worker in {}").s(title).js(), js_bool(same(js_await(parallel.call0("finalize")).must(), wanted)));
+        parallel.call0("delete").must();
+    }
+    return result;
+}
+
+// The library inside a worker of the page: page/nested.js runs suite_nested in a module worker.
+fn suite_nested_worker(context: usize, argument: JsValue): JsValue {
+    if js_global("OffscreenCanvas").is_undefined() { return skip_result(js_literal("no OffscreenCanvas")); }
+    var worker = js_new2("Worker", js_literal("/page/nested.js"), js_parse('{ type: "module" }')).must();
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var arrived = js_promise(&resolve, &reject);
+    worker.call2("addEventListener", js_literal("message"), resolve);
+    worker.call2("addEventListener", js_literal("error"), reject);
+    var event = js_await(arrived);
+    if event.failed() {
+        var failure = js_exception();
+        var text = failure.get("message");
+        js_throw(js_new1("Error", text.truthy() ? text : js_literal("The worker did not start"))).must();
+    }
+    var message = event.get("data");
+    worker.call0("terminate");
+    if message.get("error").truthy() { return message; }
+    var wanted = reference();
+    var result = js_object();
+    result.set_bool("sync", same(message.get("sync"), wanted));
+    result.set_bool("worker", same(message.get("worker"), wanted));
+    return result;
+}
+
+// In the worker of page/nested.js: the library with an OffscreenCanvas there.
+struct NestedRun { canvas: JsValue; context: JsValue; }
+fn nested_sync_frame(context: usize, encoder: JsValue, i: i32): JsValue {
+    var run = bits(NestedRun*, context);
+    paint_2d(run.context, i);
+    encoder.call1("addFrameCanvas", run.canvas).must();
+    return js_undefined();
+}
+fn nested_worker_frame(context: usize, encoder: JsValue, i: i32): JsValue {
+    var run = bits(NestedRun*, context);
+    paint_2d(run.context, i);
+    js_await(encoder.call1("addFrame", run.canvas)).must();
+    return js_undefined();
+}
+fn nested_files(context: usize, argument: JsValue): JsValue {
+    var canvas = js_new2("OffscreenCanvas", js_int(scene.width), js_int(scene.height)).must();
+    var run: NestedRun = {canvas: canvas, context: canvas.call1("getContext", js_literal("2d")).must()};
+    var message = js_object();
+    message.set("sync", encode_sync(nested_sync_frame, bits(usize, &run), js_undefined()));
+    message.set("worker", encode_worker(nested_worker_frame, bits(usize, &run), js_undefined()));
+    return message;
+}
+fn suite_nested(context: usize, argument: JsValue): JsValue {
+    var message = js_await(js_async(nested_files, 0));
+    if message.ok() { return message; }
+    var error = js_exception();
+    var stack = error.is_nullish() ? js_undefined() : error.get("stack");
+    return js_object().with("error", js_text_of(stack.is_nullish() ? error : stack));
+}
+
+// A canvas that a worker draws on, on the page's thread. The worker runs suite_draw_worker.
+fn draw_on_message(context: usize, event: JsValue): JsValue {
+    var drawing = event.get("data").call1("getContext", js_literal("2d")).must();
+    drawing.set("fillStyle", js_literal("rgb(200, 50, 100)"));
+    var corner: JsValue[4] = {js_int(0), js_int(0), js_int(320), js_int(180)};
+    drawing.call("fillRect", &corner[0], 4).must();
+    js_global_this().call1("postMessage", js_int(0)).must();
+    return js_undefined();
+}
+fn suite_draw_worker(context: usize, argument: JsValue): JsValue {
+    js_global_this().set("onmessage", js_function(draw_on_message, 0));
+    return js_undefined();
+}
+
+fn rgba_sync_frame(context: usize, encoder: JsValue, i: i32): JsValue {
+    encoder.call1("addFrameRgba", js_value(convert(u32, context))).must();
+    return js_undefined();
+}
+fn canvas_once_frame(context: usize, encoder: JsValue, i: i32): JsValue {
+    encoder.call1("addFrameCanvas", js_value(convert(u32, context))).must();
+    return js_undefined();
+}
+
+fn suite_worker_canvas(context: usize, argument: JsValue): JsValue {
+    var canvas = create_scene_canvas("dom");
+    if !canvas.get("transferControlToOffscreen").truthy() { return js_undefined(); }
+    // The worker's script loads the page module, whose suite_draw_worker draws what it receives.
+    var source = page_worker_source("suite_draw_worker", js_undefined(), js_undefined());
+    var blob = js_new1("Blob", single(source)).must();
+    var worker = js_new1("Worker", js_global("URL").call1("createObjectURL", blob)).must();
+    js_global("document").get("body").call1("append", canvas);
+    var control = canvas.call0("transferControlToOffscreen").must();
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var drawn = js_promise(&resolve, &reject);
+    worker.set("onmessage", resolve);
+    worker.call2("postMessage", control, single(control)).must();
+    js_await(drawn).must();
+    var pixels = alloc(u8, 320 * 180 * 4);
+    defer free(pixels);
+    var color: u8[4] = {200, 50, 100, 255};
+    for (var at: usize = 0; at < 320 * 180 * 4; at++) { pixels[at] = color[at % 4]; }
+    var data = js_typed_copy(JsArray.Uint8, pixels, 320 * 180 * 4);
+    var once = js_parse('{ frames: 1 }');
+    var wanted = encode_sync(rgba_sync_frame, convert(usize, data.handle), once);
+    // It takes WebKit 100 ms to show what was drawn. And once per page, reading such a canvas
+    // takes Firefox 10 seconds, and it is black.
+    var is_right = false;
+    for (var attempt = 0; attempt < 40 && !is_right; attempt++) {
+        settle(sleep(50.0));
+        is_right = same(encode_sync(canvas_once_frame, convert(usize, canvas.handle), once), wanted);
+    }
+    worker.call0("terminate");
+    return js_bool(is_right);
+}
+
+// The page of a strict Content-Security-Policy: a worker encoder with `worker` and `backend`
+// from the argument, its file's length, or the message it fails with, or "never settled".
+fn csp_attempt(context: usize, unused: JsValue): JsValue {
+    var argument = js_value(convert(u32, context));
+    var frame = js_object().with("data", js_new1("Uint8Array", js_int(320 * 180 * 4)).call1("fill", js_int(90))).with("format", js_literal("rgba"));
+    var options = js_parse('{ width: 320, height: 180, workers: 2 }').with("worker", argument.get("worker")).with("backend", argument.get("backend"));
+    var encoder = js_await(js_global("HME").call1("createH264MP4WorkerEncoder", options)).must();
+    js_await(encoder.call1("addFrame", frame)).must();
+    var length = js_await(encoder.call0("finalize")).must().get("length");
+    encoder.call0("delete").must();
+    return length;
+}
+fn suite_csp_encode(context: usize, argument: JsValue): JsValue {
+    var attempt = js_async(csp_attempt, convert(usize, argument.handle));
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var late = js_promise(&resolve, &reject);
+    js_global_this().call3("setTimeout", resolve, js_int(60000), js_literal("never settled"));
+    var result = js_await(js_global("Promise").call1("race", js_array2(attempt, late)));
+    if result.ok() { return result; }
+    return js_exception().get("message");
+}
+fn suite_has_gpu(context: usize, argument: JsValue): JsValue {
+    var gpu = js_global("navigator").get("gpu");
+    var adapter = js_await(gpu.is_nullish() ? js_undefined() : gpu.call0("requestAdapter")).must();
+    return js_bool(adapter.truthy());
+}
+fn suite_csp_sync(context: usize, argument: JsValue): JsValue {
+    var encoder = js_await(js_global("HME").call0("createH264MP4Encoder")).must().assign(js_parse('{ width: 320, height: 180 }'));
+    encoder.call0("initialize").must();
+    encoder.call1("addFrameRgba", js_new1("Uint8Array", js_int(320 * 180 * 4))).must();
+    return encoder.call0("finalize").must().get("length");
+}
+
+fn suite_sources_add(functions: JsValue, name: u8*, body: function(JsValue, usize, JsValue)): void {
+    functions.set(name, js_async_function(body, 0));
+}
+
+fn suite_sources_page_functions(functions: JsValue): void {
+    suite_sources_add(functions, "suite_canvas", suite_canvas);
+    suite_sources_add(functions, "suite_iframe_canvas", suite_iframe_canvas);
+    suite_sources_add(functions, "suite_webgpu_canvas", suite_webgpu_canvas);
+    suite_sources_add(functions, "suite_image_data", suite_image_data);
+    suite_sources_add(functions, "suite_image_bitmap", suite_image_bitmap);
+    suite_sources_add(functions, "suite_opaque_canvases", suite_opaque_canvases);
+    suite_sources_add(functions, "suite_wrong_sizes", suite_wrong_sizes);
+    suite_sources_add(functions, "suite_vue", suite_vue);
+    suite_sources_add(functions, "suite_nested_worker", suite_nested_worker);
+    suite_sources_add(functions, "suite_nested", suite_nested);
+    suite_sources_add(functions, "suite_draw_worker", suite_draw_worker);
+    suite_sources_add(functions, "suite_worker_canvas", suite_worker_canvas);
+    suite_sources_add(functions, "suite_csp_encode", suite_csp_encode);
+    suite_sources_add(functions, "suite_has_gpu", suite_has_gpu);
+    suite_sources_add(functions, "suite_csp_sync", suite_csp_sync);
+}

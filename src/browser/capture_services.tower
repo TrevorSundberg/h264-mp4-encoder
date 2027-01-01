@@ -1,0 +1,49 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The capture code's part of the realm object: functions of the realm instance for what belongs to the whole page,
+// which every encoder calls. src/api/realm.tower calls capture_install_services once, in hme_realm_start.
+//
+//   readPixels(image, width, height)   the pixels of an image, through the realm's scratch canvas (canvas.tower)
+//   flatten(image, width, height)      an opaque VideoFrame of an image (canvas.tower)
+//   canvasContexts                     a WeakMap from canvases to their WebGL2 contexts (page_canvas.tower)
+//   hasContent(image)                  whether anything was drawn, on the realm's 16x16 canvas (page_canvas.tower)
+//   converterConnect(worker, opened, converted), converterPost(message, transfer),
+//   converterDisconnect(id)            the shared converter worker (gpu.tower)
+import tower;
+import library.js;
+import canvas;
+import page_canvas;
+import webgl;
+import gpu;
+
+fn service_read_pixels(context: usize, arguments: JsValue): JsValue {
+    return canvas_read_pixels(arguments.at(0), arguments.at(1).u32(), arguments.at(2).u32());
+}
+
+fn service_flatten(context: usize, arguments: JsValue): JsValue {
+    return canvas_flatten(arguments.at(0), arguments.at(1).u32(), arguments.at(2).u32());
+}
+
+fn service_has_content(context: usize, image: JsValue): JsValue { return has_content(image); }
+
+fn service_converter_connect(context: usize, arguments: JsValue): JsValue {
+    return converter_connect(arguments.at(0), arguments.at(1), arguments.at(2));
+}
+
+fn service_converter_post(context: usize, arguments: JsValue): JsValue {
+    return converter_post(arguments.at(0), arguments.at(1));
+}
+
+fn service_converter_disconnect(context: usize, id: JsValue): JsValue { return converter_disconnect(id.u32()); }
+
+// Sets the capture services on the realm object. Failed if that throws.
+fn capture_install_services(realm: JsValue): JsValue {
+    var installed = realm.put("readPixels", js_function_arguments(service_read_pixels, 0))
+        && realm.put("flatten", js_function_arguments(service_flatten, 0))
+        && realm.put("canvasContexts", js_new0("WeakMap"))
+        && realm.put("hasContent", js_function(service_has_content, 0))
+        && realm.put("converterConnect", js_function_arguments(service_converter_connect, 0))
+        && realm.put("converterPost", js_function_arguments(service_converter_post, 0))
+        && realm.put("converterDisconnect", js_function(service_converter_disconnect, 0));
+    return installed ? js_undefined() : js_failed();
+}

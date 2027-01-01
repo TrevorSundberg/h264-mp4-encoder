@@ -1,0 +1,66 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Reuse one core whose frame storage has already been allocated. Never keep an idle WebAssembly memory alive:
+// WebKit gives a process only about nine fast memories, and workers need them too. The weak references let the
+// collector take both the module and the instance at any time, including between a sync and a worker encoder.
+// Only a clean instance of the very same module can serve the next encoder.
+import tower;
+import library.js;
+import js_helpers;
+import native;
+
+struct SpareCore {
+    // Kept WeakRefs, or undefined.
+    module: JsValue;
+    exports: JsValue;
+}
+
+fn new_spare_core(): SpareCore* {
+    var spare = alloc(SpareCore, 1);
+    spare.module = js_undefined();
+    spare.exports = js_undefined();
+    return spare;
+}
+
+fn spare_core(): SpareCore* { return comptime(new_spare_core()); }
+
+// A promise of the exports. Take the references out before calling JavaScript so a nested call cannot take them too.
+fn core_instance(module: JsValue): JsValue {
+    var spare = spare_core();
+    if !spare.exports.is_undefined() {
+        var saved_module = spare.module;
+        var saved_exports = spare.exports;
+        spare.module = js_undefined();
+        spare.exports = js_undefined();
+        var previous = saved_module.call0("deref");
+        var same = previous.ok() && previous.same(module);
+        var exports = same ? saved_exports.call0("deref") : js_undefined();
+        saved_module.release();
+        saved_exports.release();
+        if js_pending() { js_exception(); }
+        else if !exports.is_undefined() { return js_resolved(exports); }
+    }
+    return native_instantiate(module);
+}
+
+// The owner has destroyed all encoders, containers and sound encoders. Keep only a weak reference to an instance
+// that actually used its storage. A trap may have left the heap in any state.
+fn core_release(native: Native*, module: JsValue): void {
+    if !native.is_open() { return; }
+    var pending = js_pending();
+    var error = pending ? js_exception() : js_undefined();
+    if native.failures == 0 && native.bytes.ok() {
+        var saved_module = js_new1("WeakRef", module);
+        var saved_exports = saved_module.failed() ? js_failed() : js_new1("WeakRef", native.exports);
+        if js_pending() { js_exception(); }
+        else {
+            var spare = spare_core();
+            spare.module.release();
+            spare.exports.release();
+            spare.module = saved_module.keep();
+            spare.exports = saved_exports.keep();
+        }
+    }
+    native_close(native);
+    if pending { js_throw(error); }
+}

@@ -1,0 +1,355 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// One H.264 encoder of a core instance: raw frames in, H.264 access units out. The packets leave as JavaScript byte
+// arrays (copies), because the next encode reuses the core's output.
+import tower;
+import library.js;
+import library.vector;
+import js_helpers;
+import native;
+import settings;
+import .module.hme;
+
+struct FrameEncoder {
+    native: Native*;
+    // The hme_encoder in the core's memory.
+    encoder: u32;
+    width: u32;
+    height: u32;
+    // The settings it was made with (kept, unless its owner lends them for each call), read for desiredNaluBytes: once
+    // while only the encoder's setters can change them (it locks desiredNaluBytes), at every frame once onData has them.
+    settings: JsValue;
+    nalu_bytes: u32;
+    has_nalu: bool;
+    // The input of the last format asked for. The core allocates it on first use and moves it only for a larger format,
+    // so the same format finds it where it was.
+    input_format: u32;
+    input_pointer: u32;
+    // The arguments of the last hme_encoder_rate, which only stores them: the same ones need no call.
+    rate: f64[5];
+    has_rate: bool;
+    // The numbers set_rate was given last time (speed, quantizationParameter, kbps, frameRate): the same ones
+    // convert to the same rate.
+    inputs: f64[4];
+    // The slots of the direct calls into the core, if its owner has them, else null.
+    slots: CoreSlots*;
+    // The flag of its encoder that onData has the settings (settings.tower), or null.
+    exposed: bool*;
+}
+
+// ---------------------------------------------------------------------------------------
+// Direct calls into the core
+// ---------------------------------------------------------------------------------------
+// A sync encoder calls its core's encoder exports through slots of the realm instance's own function table, without a
+// trip through JavaScript: five slots for each encoder at the end of the table, which the glue links as growable, given
+// back when its core closes and taken again by a later encoder. The function types are those of the exports
+// (src/module/encoder.tower).
+struct CoreSlots {
+    // The core whose exports are in the slots; null if none are.
+    native: Native*;
+    // The realm's WebAssembly.Table (kept), and the first of the five slots.
+    table: JsValue;
+    base: u32;
+    // The slots as function values.
+    encode: function(i32, u32, u32);
+    input: function(u32, u32, u32);
+    output: function(u32, u32);
+    is_key: function(u32, u32);
+    rate: function(void, u32, u32, u32, u32, f64, u32);
+}
+
+// The first slots of the groups of five that closed cores gave back.
+struct SlotGroups { free: vector(u32); }
+
+fn new_slot_groups(): SlotGroups* {
+    var groups = alloc(SlotGroups, 1);
+    *groups = default;
+    return groups;
+}
+
+fn slot_groups(): SlotGroups* { return comptime(new_slot_groups()); }
+
+// Empties a group, so that the table no longer keeps a core instance alive (delete() lets go of all of the encoder's
+// memory), and gives it back.
+fn slot_group_return(table: JsValue, base: u32): void {
+    for (var i: u32 = 0; i < 5; i++) {
+        if table.call2("set", js_u32(base + i), js_null()).failed() { js_exception(); }
+    }
+    vector_push(&slot_groups().free, base);
+}
+
+// Puts the encoder exports of `native` into five slots of `table` (the realm instance's WebAssembly.Table). Without a
+// table, or if a step fails (the exception is taken), the calls keep going through JavaScript.
+fn core_slots_install(slots: CoreSlots*, table: JsValue, native: Native*): void {
+    if table.is_nullish() { return; }
+    var groups = slot_groups();
+    var base: u32 = 0;
+    if groups.free.length != 0 {
+        groups.free.length--;
+        base = groups.free.data[groups.free.length];
+    } else {
+        var grown = table.call1("grow", js_int(5));
+        if grown.failed() {
+            js_exception();
+            return;
+        }
+        base = js_to_uint32(grown.number());
+    }
+    var names: u8*[5] = {"hme_encoder_encode", "hme_encoder_input", "hme_encoder_output", "hme_encoder_is_key", "hme_encoder_rate"};
+    for (var i: u32 = 0; i < 5; i++) {
+        if table.call2("set", js_u32(base + i), native.exports.get(names[i])).failed() {
+            js_exception();
+            slot_group_return(table, base);
+            return;
+        }
+    }
+    slots.native = native;
+    slots.table = table.dup().keep();
+    slots.base = base;
+    slots.encode = bits(function(i32, u32, u32), base);
+    slots.input = bits(function(u32, u32, u32), base + 1);
+    slots.output = bits(function(u32, u32), base + 2);
+    slots.is_key = bits(function(u32, u32), base + 3);
+    slots.rate = bits(function(void, u32, u32, u32, u32, f64, u32), base + 4);
+}
+
+// Empties the slots before their core closes.
+fn core_slots_uninstall(slots: CoreSlots*): void {
+    if slots.native == null { return; }
+    slots.native = null;
+    slot_group_return(slots.table, slots.base);
+    slots.table.release();
+    slots.table = js_undefined();
+}
+
+fn FrameEncoder_direct(frames: FrameEncoder*): bool { return frames.slots != null && frames.slots.native == frames.native; }
+
+// Number(settings[name]) as a wasm u32 parameter receives it (ToInt32, then the same bits). False if the
+// conversion threw, which leaves the exception pending.
+fn setting_u32(settings: JsValue, name: u8*, out: u32*): bool {
+    var number: f64 = 0.0;
+    if !js_to_number(settings.get(name), &number) { return false; }
+    *out = js_to_uint32(number);
+    return true;
+}
+
+// The arguments of hme_encoder_create. Keep the same conversions and errors when calling it across instances
+// or directly inside a worker.
+struct FrameConfig {
+    width: u32;
+    height: u32;
+    group: u32;
+    denoise: u32;
+    matrix: u32;
+    frame_rate: f64;
+    kbps: u32;
+}
+
+fn frame_config(settings: JsValue, out: FrameConfig*): bool {
+    if !setting_u32(settings, "width", &out.width) || !setting_u32(settings, "height", &out.height)
+        || !setting_u32(settings, "groupOfPictures", &out.group) || !setting_u32(settings, "temporalDenoise", &out.denoise) {
+        return false;
+    }
+    out.matrix = matrix_of(settings);
+    return js_to_number(settings.get("frameRate"), &out.frame_rate) && setting_u32(settings, "kbps", &out.kbps);
+}
+
+// An encoder with these settings, or null with the exception pending if it cannot be made.
+fn frame_encoder_create(native: Native*, settings: JsValue): FrameEncoder* {
+    var config: FrameConfig = default;
+    if !frame_config(settings, &config) { return null; }
+    var arguments: JsValue[7] = {js_u32(config.width), js_u32(config.height), js_u32(config.group),
+        js_u32(config.denoise), js_u32(config.matrix), js_number(config.frame_rate), js_u32(config.kbps)};
+    var created = native.invoke("hme_encoder_create", &arguments[0], 7);
+    if created.failed() { return null; }
+    return frame_encoder_open(native, settings, native_u32(created), config.width, config.height);
+}
+
+// Shared by the realm, which calls an export of a separate instance, and the worker, which calls its own core.
+fn frame_encoder_open(native: Native*, settings: JsValue, encoder: u32, width: u32, height: u32): FrameEncoder* {
+    if encoder == 0 {
+        var text: Text = default;
+        defer text.dispose();
+        text.add("Cannot create a ");
+        text.add_value(settings.get("width"));
+        text.add("x");
+        text.add_value(settings.get("height"));
+        text.add(" encoder: too large, or out of memory");
+        js_throw(text.error(JsErrorKind.Error));
+        return null;
+    }
+    var frames = alloc(FrameEncoder, 1);
+    if frames == null {
+        native.call1("hme_encoder_destroy", encoder);
+        out_of_memory();
+        return null;
+    }
+    *frames = default;
+    frames.native = native;
+    frames.encoder = encoder;
+    frames.width = width;
+    frames.height = height;
+    frames.settings = settings.dup().keep();
+    return frames;
+}
+
+// Where to write the next frame of `format` (frame_size(width, height, format) bytes), valid until the next
+// call: a pointer into the core's memory. 0 with "Out of memory" (or the core's trap) pending.
+fn FrameEncoder_input(frames: FrameEncoder*, format: u32): u32 {
+    if frames.input_pointer != 0 && frames.input_format == format { return frames.input_pointer; }
+    var pointer: u32 = 0;
+    if frames.direct() {
+        pointer = frames.slots.input(frames.encoder, format);
+    } else {
+        var result = frames.native.call2("hme_encoder_input", frames.encoder, format);
+        if result.failed() { return 0; }
+        pointer = native_u32(result);
+    }
+    if pointer == 0 { out_of_memory(); }
+    frames.input_format = format;
+    frames.input_pointer = pointer;
+    return pointer;
+}
+
+// Copies a frame of `format` into the input. False with the exception pending.
+fn FrameEncoder_write(frames: FrameEncoder*, format: u32, bytes: JsValue): bool {
+    var pointer = frames.input(format);
+    return pointer != 0 && frames.native.write(pointer, bytes, frame_size(frames.width, frames.height, format));
+}
+
+// The settings that may differ from frame to frame. The numbers arrive as JavaScript numbers and are converted as a
+// wasm parameter converts them.
+fn FrameEncoder_set_rate(frames: FrameEncoder*, speed: f64, quantization_parameter: f64, kbps: f64, frame_rate: f64): JsValue {
+    if !frames.has_nalu || settings_exposed(frames.exposed) {
+        if !setting_u32(frames.settings, "desiredNaluBytes", &frames.nalu_bytes) { return js_failed(); }
+        frames.has_nalu = true;
+    }
+    var nalu_bytes = frames.nalu_bytes;
+    if frames.has_rate && bits(u64, speed) == bits(u64, frames.inputs[0]) && bits(u64, quantization_parameter) == bits(u64, frames.inputs[1])
+        && bits(u64, kbps) == bits(u64, frames.inputs[2]) && bits(u64, frame_rate) == bits(u64, frames.inputs[3])
+        && convert(f64, nalu_bytes) == frames.rate[4] {
+        return js_undefined();
+    }
+    var inputs: f64[4] = {speed, quantization_parameter, kbps, frame_rate};
+    var rate: f64[5] = {convert(f64, js_to_uint32(speed)), convert(f64, js_to_uint32(quantization_parameter)),
+        convert(f64, js_to_uint32(kbps)), frame_rate, convert(f64, nalu_bytes)};
+    if frames.has_rate && bits(u64, rate[0]) == bits(u64, frames.rate[0]) && bits(u64, rate[1]) == bits(u64, frames.rate[1])
+        && bits(u64, rate[2]) == bits(u64, frames.rate[2]) && bits(u64, rate[3]) == bits(u64, frames.rate[3])
+        && bits(u64, rate[4]) == bits(u64, frames.rate[4]) {
+        frames.inputs = inputs;
+        return js_undefined();
+    }
+    if frames.direct() {
+        frames.slots.rate(frames.encoder, js_to_uint32(speed), js_to_uint32(quantization_parameter), js_to_uint32(kbps), frame_rate, nalu_bytes);
+    } else {
+        var arguments: JsValue[6] = {js_u32(frames.encoder), js_number(rate[0]), js_number(rate[1]), js_number(rate[2]),
+            js_number(frame_rate), js_u32(nalu_bytes)};
+        var called = frames.native.invoke("hme_encoder_rate", &arguments[0], 6);
+        if called.failed() { return called; }
+    }
+    frames.rate = rate;
+    frames.inputs = inputs;
+    frames.has_rate = true;
+    return js_undefined();
+}
+
+fn encode_failed(status: i32): JsValue {
+    if status == Status.ErrorMemory { return out_of_memory(); }
+    return js_throw_error(JsErrorKind.Error, "Encoding failed");
+}
+
+// The packet of an encode through JavaScript: a copy of the access unit. When the caller wants its size as well,
+// the packet is kept.
+fn packet_of(frames: FrameEncoder*, result: JsValue, is_key: bool*, size_out: usize*): JsValue {
+    if result.failed() { return result; }
+    var size = native_i32(result);
+    if size < 0 { return encode_failed(size); }
+    var kept = size_out != null;
+    if kept { *size_out = convert(usize, size); }
+    var output = frames.native.call1("hme_encoder_output", frames.encoder);
+    if output.failed() { return output; }
+    var data = kept ? frames.native.copy_kept(native_u32(output), convert(usize, size))
+        : frames.native.copy(native_u32(output), convert(usize, size));
+    if data.failed() { return data; }
+    var key = frames.native.call1("hme_encoder_is_key", frames.encoder);
+    if key.failed() {
+        if kept { data.release(); }
+        return key;
+    }
+    *is_key = native_u32(key) != 0;
+    return data;
+}
+
+// Encodes what was written to the input. The packet, kept (the caller takes it over), and its size goes to `size`.
+fn FrameEncoder_encode_sized(frames: FrameEncoder*, format: u32, is_key: bool*, size: usize*): JsValue {
+    if !frames.direct() {
+        return packet_of(frames, frames.native.call2("hme_encoder_encode", frames.encoder, format), is_key, size);
+    }
+    // A direct call already returned an i32. No need to make it a JavaScript number and convert it back.
+    var status = frames.slots.encode(frames.encoder, format);
+    if status < 0 { return encode_failed(status); }
+    *size = convert(usize, status);
+    var pointer = frames.slots.output(frames.encoder);
+    var data = frames.native.copy_kept(pointer, *size);
+    if data.failed() { return data; }
+    *is_key = frames.slots.is_key(frames.encoder) != 0;
+    return data;
+}
+
+// Encodes what was written to the input.
+fn FrameEncoder_encode(frames: FrameEncoder*, format: u32, is_key: bool*): JsValue {
+    return packet_of(frames, frames.native.call2("hme_encoder_encode", frames.encoder, format), is_key, null);
+}
+
+// Moves what was written to the input into a queue of the caller's, returning a handle (an hme_alloc block of
+// the core). 0 with "Out of memory" pending.
+fn FrameEncoder_store(frames: FrameEncoder*, format: u32): u32 {
+    var result = frames.native.call2("hme_encoder_store", frames.encoder, format);
+    if result.failed() { return 0; }
+    var stored = native_u32(result);
+    if stored == 0 { out_of_memory(); }
+    return stored;
+}
+
+// Encodes and frees a stored frame.
+fn FrameEncoder_encode_stored(frames: FrameEncoder*, stored: u32, is_key: bool*): JsValue {
+    var result = packet_of(frames, frames.native.call2("hme_encoder_encode_stored", frames.encoder, stored), is_key, null);
+    if result.failed() { return result; }
+    return frames.native.free(stored) ? result : js_failed();
+}
+
+fn FrameEncoder_begin_group(frames: FrameEncoder*, index: u32): JsValue {
+    var result = frames.native.call2("hme_encoder_begin_group", frames.encoder, index);
+    return result.failed() ? result : js_undefined();
+}
+
+// A copy of a parameter set: `which` is "hme_encoder_sps" or "hme_encoder_pps", `size` its size export.
+fn parameter_set(frames: FrameEncoder*, which: u8*, size: u8*): JsValue {
+    var pointer = frames.native.call1(which, frames.encoder);
+    if pointer.failed() { return pointer; }
+    var length = frames.native.call1(size, frames.encoder);
+    if length.failed() { return length; }
+    return frames.native.copy(native_u32(pointer), convert(usize, native_u32(length)));
+}
+
+// { sps, pps }: copies of the parameter sets.
+fn FrameEncoder_parameter_sets(frames: FrameEncoder*): JsValue {
+    var sps = parameter_set(frames, "hme_encoder_sps", "hme_encoder_sps_size");
+    if sps.failed() { return sps; }
+    var pps = parameter_set(frames, "hme_encoder_pps", "hme_encoder_pps_size");
+    if pps.failed() { return pps; }
+    var sets = js_object();
+    sets.set("sps", sps);
+    sets.set("pps", pps);
+    return sets;
+}
+
+fn FrameEncoder_destroy(frames: FrameEncoder*): void {
+    if frames == null { return; }
+    if frames.native.is_open() {
+        var arguments: JsValue[1] = {js_u32(frames.encoder)};
+        frames.native.call("hme_encoder_destroy", &arguments[0], 1);
+    }
+    frames.settings.release();
+    free(frames);
+}

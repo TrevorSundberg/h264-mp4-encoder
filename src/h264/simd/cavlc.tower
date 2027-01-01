@@ -1,0 +1,254 @@
+// SIMD kernels of the H.264 encoder: the CAVLC coding of coefficient blocks.
+//
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md). Based on minih264, see THIRD_PARTY_LICENSES.md.
+import tower;
+import library.simd128;
+import library.optimization;
+import .types;
+import .tables;
+import library.c_integers;
+
+// The bits of a macroblock's blocks pile up in a 64-bit accumulator
+struct BlockWriter {
+    acc: u64;           // the pending bits, at the bottom
+    bits: i32;          // number of them, up to 32
+    buf: u32*;
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn open_writer(bs: BitStream*): BlockWriter {
+    return { acc: convert(u64, bs.cache) >> bits(u32, bs.shift), bits: BS_BITS - bs.shift, buf: bs.buf };
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn close_writer(w: BlockWriter*, bs: BitStream*): void {
+    bs.shift = BS_BITS - w.bits;
+    bs.cache = convert(u32, (w.acc << bits(u32, bs.shift)) & 0xFFFFFFFF);
+    bs.buf = w.buf;
+}
+
+// Appends the n low bits of val. The accumulator holds up to 32 pending bits, and takes up to 32 more.
+[optimize(OptimizeAlwaysInline)]
+fn put_code(w: BlockWriter*, n: i32, val: u32): void {
+    w.acc = (w.acc << bits(u32, n)) | convert(u64, val);
+    w.bits += n;
+}
+
+// Writes a whole word when more than 32 bits are pending
+[optimize(OptimizeAlwaysInline)]
+fn spill_word(w: BlockWriter*): void {
+    if w.bits > BS_BITS {
+        w.bits -= BS_BITS;
+        w.buf[0] = swap32(convert(u32, (w.acc >> bits(u32, w.bits)) & 0xFFFFFFFF));
+        w.buf += 1;
+    }
+}
+
+// Raster position of each bit of the mask in encode_dense_block
+var dense_scan: u8[16] = { 15, 11, 14, 13, 10, 7, 3, 6, 9, 12, 8, 5, 2, 1, 4, 0 };
+
+// Any block, given the coefficients that are not zero. Bit 0 of the mask is the highest frequency.
+fn encode_dense_block(w: BlockWriter*, quant: i16*, maxNumCoeff: i32, nz_ctx: u8*, mask: u32): void {
+    var level: i32[16];     // from the highest frequency down; at counts from 1
+    var at: i32[16];
+    var lw = *w;            // a local copy, stored back at the end
+    var nnz = 0;
+    var trailing_ones = 0;
+    var nlevels: i32;
+    var nnz_context: i32;
+
+    nnz_context = convert(i32, nz_ctx[-1]) + convert(i32, nz_ctx[1]);
+    if nnz_context <= 34 {
+        nnz_context = (nnz_context + 1) >> 1;
+    }
+    nnz_context &= 31;
+
+    if mask != 0 {
+        level[1] = 0;
+        level[2] = 0;
+        loop {
+            var i = bits(i32, ctz32(mask));
+            at[nnz] = maxNumCoeff - i;
+            level[nnz] = convert(i32, quant[maxNumCoeff == 4 ? 3 - i : convert(i32, dense_scan[i])]);
+            nnz++;
+            mask &= mask - 1;
+            if mask == 0 { break; }
+        }
+        {
+            var one0 = bits(u32, level[0]) + 1 <= 2 ? 1 : 0;
+            var one1 = one0 & (bits(u32, level[1]) + 1 <= 2 ? 1 : 0) & (nnz > 1 ? 1 : 0);
+            var one2 = one1 & (bits(u32, level[2]) + 1 <= 2 ? 1 : 0) & (nnz > 2 ? 1 : 0);
+            trailing_ones = one0 + one1 + one2;
+        }
+    }
+    nz_ctx[0] = convert(u8, nnz & 255);
+    nlevels = nnz - trailing_ones;
+
+    // coeff_token: the number of coefficients and of trailing ones (9.2.1)
+    {
+        var off = convert(i32, g_coeff_token[nnz_context]);
+        var n: u32 = 6;
+        var val = convert(u32, g_coeff_token[off + trailing_ones + 4 * nlevels]);
+        if off != 230 {
+            n = (val & 15) + 1;
+            val >>= 4;
+        }
+        put_code(&lw, bits(i32, n), val);
+    }
+
+    if nnz != 0 {
+        var signs = ((level[0] < 0 ? 1 : 0) << 2) | ((level[1] < 0 ? 1 : 0) << 1) | (level[2] < 0 ? 1 : 0);
+        put_code(&lw, trailing_ones, bits(u32, signs) >> bits(u32, 3 - trailing_ones));
+        spill_word(&lw);
+        if nlevels != 0 {
+            var next = trailing_ones;
+            var end = nnz;
+            var vlcnum = 1;
+            var sym_len = 0;
+            var prefix_len = 0;
+            var sym = 2 * level[next] - 2;
+            next++;
+            if sym < 0 { sym = -3 - sym; }
+            if sym >= 6 { vlcnum++; }
+            // The levels (9.2.2). The first level has rules of its own, so the loop has three entries: 0 chooses the
+            // code from vlcnum, 1 is an escape, and 2 writes a code that is chosen already.
+            var entry = 2;
+            var chosen = false;
+            if trailing_ones < 3 {
+                sym -= 2;
+                if nnz > 10 {
+                    sym_len = 1;
+                    prefix_len = sym >> 1;
+                    if prefix_len >= 15 {
+                        // Escape
+                        prefix_len = 15;
+                        sym_len = 12;
+                    }
+                    sym -= prefix_len << 1;
+                    // The code is chosen: skip the choice below, whose test expects sym before the subtraction
+                    chosen = true;
+                }
+            }
+
+            if !chosen {
+                if sym < 14 {
+                    prefix_len = sym;
+                    sym = 0;
+                    sym_len = 0;
+                } else if sym < 30 {
+                    prefix_len = 14;
+                    sym_len = 4;
+                    sym -= 14;
+                } else {
+                    vlcnum = 1;
+                    entry = 1;
+                }
+            }
+
+            loop {
+                if entry == 0 {
+                    sym_len = vlcnum;
+                    prefix_len = sym >> bits(u32, vlcnum);
+                    if prefix_len >= 15 {
+                        entry = 1;
+                    }
+                }
+                if entry == 1 {
+                    prefix_len = 15;
+                    sym_len = 12;
+                }
+                if entry != 2 {
+                    sym -= prefix_len << bits(u32, vlcnum);
+
+                    if prefix_len >= 3 && vlcnum < 6 { vlcnum++; }
+                }
+                entry = 0;
+                sym |= 1 << bits(u32, sym_len);
+                sym_len += prefix_len + 1;
+                put_code(&lw, sym_len, bits(u32, sym));
+                spill_word(&lw);
+                if next == end { break; }
+                sym = 2 * level[next] - 2;
+                next++;
+                if sym < 0 { sym = -3 - sym; }
+            }
+        }
+
+        if nnz < maxNumCoeff {
+            var vlc: u8* = maxNumCoeff == 4 ? &g_total_zeros_chroma_dc[0] : &g_total_zeros[0];
+            var zeros_left = at[0] - nnz;
+            var val = convert(u32, vlc[convert(i32, vlc[nnz - 1]) + zeros_left]);
+            put_code(&lw, bits(i32, val & 15), val >> 4);
+            for (var i: i32 = 1; zeros_left > 0 && i < nnz; i++) {
+                var run = at[i - 1] - at[i] - 1;
+                val = convert(u32, g_run_before[convert(i32, g_run_before[zeros_left - 1]) + run]);
+                spill_word(&lw);
+                put_code(&lw, bits(i32, val & 15), val >> 4);
+                zeros_left -= run;
+            }
+        }
+    }
+    spill_word(&lw);
+    *w = lw;
+}
+
+// Most blocks have at most three coefficients, all of them 1 or -1. Their codes come from the tables
+// g_ones_token, g_ones_zeros and g_ones_run (tables.tower) without a branch.
+[optimize(OptimizeAlwaysInline)]
+fn encode_block(w: BlockWriter*, quant: i16*, maxNumCoeff: i32, nz_ctx: u8*): void {
+    // Bit 0 is the highest frequency
+    var v = maxNumCoeff == 4 ? v128_load64_zero(quant) : v128_load(quant);
+    var sorted = maxNumCoeff == 4 ?
+        i8x16_shuffle(i8x16_narrow_i16x8(v, v), i64x2_const_splat(0), 3, 2, 1, 0, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16) :
+        i8x16_shuffle(i8x16_narrow_i16x8(v, v128_load(&quant[8])), v, 15, 11, 14, 13, 10, 7, 3, 6, 9, 12, 8, 5, 2, 1, 4, 0);
+    var mask: u32 = ~i8x16_bitmask(i8x16_eq(sorted, i64x2_const_splat(0))) & (maxNumCoeff == 15 ? 0x7FFF : 0xFFFF);
+    var large: u32 = mask & i8x16_bitmask(u8x16_gt(i8x16_add(sorted, i8x16_const_splat(1)), i8x16_const_splat(2)));
+    var nnz = popcount32(mask);
+    if (large | (nnz >> 2)) != 0 {
+        encode_dense_block(w, quant, maxNumCoeff, nz_ctx, mask);
+    } else {
+        var negative = i8x16_bitmask(sorted);
+        var rest = mask & (mask - 1);
+        var at0 = ctz32(mask);      // 32 if the mask is empty
+        var at1 = ctz32(rest);
+        var at2 = ctz32(rest & (rest - 1));
+        var zeros = bits(u32, maxNumCoeff) - nnz - at0;
+        var run0 = at1 - at0 - 1;
+        var run1 = at2 - at1 - 1;
+        var left0: u32 = nnz > 1 ? zeros : 0;
+        var left1: u32 = nnz > 2 ? zeros - run0 : 0;
+        var signs = (((negative >> (at0 & 31)) & 1) << 2) | (((negative >> (at1 & 31)) & 1) << 1) | ((negative >> (at2 & 31)) & 1);
+        var context = convert(u32, nz_ctx[-1]) + convert(u32, nz_ctx[1]);
+        context = (context <= 34 ? (context + 1) >> 1 : context) & 31;
+        var e = convert(u32, g_ones_token[context][nnz]);
+        // nnz is at most 3 here. Saying so with "& 3" lets the compiler drop a select for a shift count of 32 and fold
+        // the address of g_ones_zeros into its load.
+        var few = nnz & 3;
+        var code = ((e >> 4) << few) | (signs >> (3 - nnz));
+        var n = (e & 15) + nnz;
+        e = convert(u32, g_ones_zeros[few + (maxNumCoeff == 4 ? 4 : 0)][zeros & 15]);
+        code = (code << (e & 15)) | (e >> 4);
+        n += e & 15;
+        e = convert(u32, g_ones_run[left0 < 7 ? left0 : 7][run0 & 15]);
+        code = (code << (e & 15)) | (e >> 4);
+        n += e & 15;
+        e = convert(u32, g_ones_run[left1 < 7 ? left1 : 7][run1 & 15]);
+        code = (code << (e & 15)) | (e >> 4);
+        n += e & 15;
+        // At most 25 bits: a long run leaves few zeros for the next one
+        w.acc = (w.acc << n) | convert(u64, code);
+        w.bits += bits(i32, n);
+        if w.bits > BS_BITS {
+            w.bits -= BS_BITS;
+            w.buf[0] = swap32(convert(u32, (w.acc >> bits(u32, w.bits)) & 0xFFFFFFFF));
+            w.buf += 1;
+        }
+        nz_ctx[0] = convert(u8, nnz & 255);
+    }
+}
+
+fn vlc_encode(bs: BitStream*, quant: i16*, maxNumCoeff: i32, nz_ctx: u8*): void {
+    var w = open_writer(bs);
+    encode_block(&w, quant, maxNumCoeff, nz_ctx);
+    close_writer(&w, bs);
+}

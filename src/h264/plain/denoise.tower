@@ -1,0 +1,97 @@
+// Noise suppression filter kernel, scalar version.
+//
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md). Based on minih264, see THIRD_PARTY_LICENSES.md.
+import tower;
+import .tables;
+import library.c_integers;
+import library.optimization;
+
+// The filter of pixel k of a group: row pointers into frm (f: the pixel's row from one pixel to its left, f_above and
+// f_below: the rows above and below from the pixel) and the same into frmprev (p, p_above, p_below). The result goes
+// into p_above[k], the pixel above in frmprev, after the filter has read it.
+[optimize(OptimizeAlwaysInline)]
+fn denoise_pixel(f: u8*, f_above: u8*, f_below: u8*, p: u8*, p_above: u8*, p_below: u8*, k: i32): void {
+    var d: i32 = convert(i32, f[k + 1]) - convert(i32, p[k + 1]);
+    var neighbourhood: i32 = convert(i32, f[k]) - convert(i32, p[k]);
+    neighbourhood += convert(i32, f[k + 2]) - convert(i32, p[k + 2]);
+    neighbourhood += convert(i32, f_above[k]) - convert(i32, p_above[k]);
+    neighbourhood += convert(i32, f_below[k]) - convert(i32, p_below[k]);
+
+    if d < 0 {
+        d = -d;
+    }
+    if neighbourhood < 0 {
+        neighbourhood = -neighbourhood;
+    }
+    neighbourhood = (neighbourhood >> 2);
+
+    var gd: u32 = g_diff_to_gainQ8[d];
+    var gn: u32 = g_diff_to_gainQ8[neighbourhood];
+
+    gn <<= 2;
+    if gn > 255 {
+        gn = 255;
+    }
+
+    gn = 255 - gn;
+    gd = 255 - gd;
+    var g = gn * gd; // Q8*Q8 = Q16
+
+    var out_val: u32 = (convert(u32, p[k + 1]) * g + (65535 - g) * convert(u32, f[k + 1]) + (1 << 15)) >> 16;
+
+    p_above[k] = wrap_u8(bits(i32, out_val));
+}
+
+// Blends each inner pixel of frm into frmprev, with a gain that falls as the pixel and its four neighbors
+// differ more from the previous frame. The border rows and columns are copied. Frames too small for the filter are left
+// alone. Four pixels per step from row pointers, so that every sample is one load at a constant offset.
+fn denoise_run(frm: u8*, frmprev: u8*, w: i32, h_arg: i32, stride_frm: i32, stride_frmprev: i32): void {
+    var h = h_arg;
+    if w <= 2 || h <= 2 {
+        return;
+    }
+    w -= 2;
+    h -= 2;
+
+    for (; h > 0; h--) {
+        frm += stride_frm;
+        frmprev += stride_frmprev;
+        var pf = frm;
+        var pp = frmprev;
+        // The result of a row goes to the row above in frmprev, which the filter no longer reads.
+        pp[-stride_frmprev] = pf[0];
+        pf += 1;
+        pp += 1;
+        var cloop = w;
+        while cloop >= 4 {
+            var f = pf - 1;
+            var f_above = pf - stride_frm;
+            var f_below = pf + stride_frm;
+            var p = pp - 1;
+            var p_above = pp - stride_frmprev;
+            var p_below = pp + stride_frmprev;
+            denoise_pixel(f, f_above, f_below, p, p_above, p_below, 0);
+            denoise_pixel(f, f_above, f_below, p, p_above, p_below, 1);
+            denoise_pixel(f, f_above, f_below, p, p_above, p_below, 2);
+            denoise_pixel(f, f_above, f_below, p, p_above, p_below, 3);
+            pf += 4;
+            pp += 4;
+            cloop -= 4;
+        }
+        for (; cloop > 0; cloop--) {
+            denoise_pixel(pf - 1, pf - stride_frm, pf + stride_frm, pp - 1, pp - stride_frmprev, pp + stride_frmprev, 0);
+            pf += 1;
+            pp += 1;
+        }
+
+        pp[-stride_frmprev] = pf[0];
+    }
+
+    copy(frmprev + stride_frmprev, frm + stride_frm, w + 2);
+    h = h_arg - 2;
+    for (; h > 0; h--) {
+        copy(frmprev, frmprev - stride_frmprev, w + 2);
+        frmprev -= stride_frmprev;
+    }
+    copy(frmprev, frm - stride_frm * (h_arg - 2), w + 2);
+}

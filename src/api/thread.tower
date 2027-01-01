@@ -1,0 +1,173 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// One interface over browser workers and Node's worker_threads. The worker script is a string built into the library,
+// so there is no second file for a bundler or CDN to find.
+import tower;
+import library.js;
+import library.js.node;
+import encoders;
+import native;
+
+// A message callback gets the sending thread, an error callback only its context. If either returns failed, its
+// exception is thrown out of the event handler.
+struct Thread {
+    // The id that the event handlers carry (encoders.tower): Node may still deliver messages after terminate, and they
+    // must not find a thread that has been freed.
+    id: u32;
+    // The Worker of the browser or of node:worker_threads, or what `worker()` returned. Kept.
+    worker: JsValue;
+    on_message: function(JsValue, Thread*, JsValue);
+    on_error: function(JsValue, usize, JsValue);
+    context: usize;
+}
+
+fn worker_failed_text(): u8* { return "The worker could not start. If a Content-Security-Policy blocks blob: workers, host h264-mp4-encoder/worker yourself and pass its URL as the worker option."; }
+
+// Starts a thread. `source` is the `worker` option: a URL or path of the worker script, a function
+// that creates the worker, or nothing for the built-in `script`. Returns null if that throws, or if the getter
+// of the option threw (a failed `source`), with the exception pending.
+fn thread_spawn(source: JsValue, script: JsValue, on_message: function(JsValue, Thread*, JsValue),
+    on_error: function(JsValue, usize, JsValue), context: usize): Thread* {
+    return thread_spawn_in(null, source, script, on_message, on_error, context);
+}
+
+// Workers started together can fetch the built-in script from one blob URL. Both handles are borrowed
+// for this turn only. The caller revokes the URL after the last constructor, including on failure.
+struct ThreadBatch {
+    url_class: JsValue;
+    url: JsValue;
+}
+
+fn ThreadBatch_revoke(batch: ThreadBatch*): void {
+    if batch.url.failed() { return; }
+    var error = js_exception();
+    batch.url_class.call1("revokeObjectURL", batch.url);
+    if error.ok() { js_throw(error); }
+}
+
+fn thread_spawn_in(batch: ThreadBatch*, source: JsValue, script: JsValue, on_message: function(JsValue, Thread*, JsValue),
+    on_error: function(JsValue, usize, JsValue), context: usize): Thread* {
+    if source.failed() { return null; }
+    var thread = alloc(Thread, 1);
+    if thread == null {
+        out_of_memory();
+        return null;
+    }
+    thread.id = encoder_open(bits(usize, thread));
+    thread.worker = js_undefined();
+    thread.on_message = on_message;
+    thread.on_error = on_error;
+    thread.context = context;
+    if thread.id == 0 { out_of_memory(); }
+    if thread.id != 0 && thread_start(thread, source, script, batch) { return thread; }
+    // Nobody would hear or stop a worker that is there already.
+    var error = js_exception();
+    if !thread.worker.is_undefined() { thread.terminate(); }
+    thread.forget();
+    js_throw(error);
+    return null;
+}
+
+// Makes the thread's worker and listens to it. False with the exception pending.
+fn thread_start(thread: Thread*, source: JsValue, script: JsValue, batch: ThreadBatch*): bool {
+    var self = encoder_context(thread.id, 0);
+    // Looked up at run time instead of imported, so that bundlers for the web never see it.
+    var node = js_node_builtin("node:worker_threads");
+    if node.failed() { return false; }
+    // Where `process` is null, this is not Node, but the lookup leaves its TypeError pending.
+    js_exception();
+    if node.truthy() && !source.is_function() {
+        var worker_class = node.get("Worker");
+        var worker = js_undefined();
+        if source.truthy() {
+            var arguments: JsValue[1] = {source};
+            worker = worker_class.construct(&arguments[0], 1);
+        } else {
+            var options = js_object();
+            options.set_bool("eval", true);
+            var arguments: JsValue[2] = {script, options};
+            worker = worker_class.construct(&arguments[0], 2);
+        }
+        if worker.failed() { return false; }
+        thread.worker = worker.keep();
+        worker.call2("on", js_literal("message"), js_function(thread_message, self));
+        worker.call2("on", js_literal("error"), js_function(thread_error, self));
+        return true;
+    }
+
+    var worker = js_undefined();
+    if source.is_function() {
+        worker = source.invoke0();
+    } else if source.truthy() {
+        worker = js_new1("Worker", source);
+    } else if batch != null && batch.url.ok() {
+        worker = js_new1("Worker", batch.url);
+    } else {
+        var parts = js_array();
+        parts.push(script);
+        var options = js_object();
+        options.set_literal("type", "text/javascript");
+        var url_class = js_global("URL");
+        var url = url_class.call1("createObjectURL", js_new2("Blob", parts, options));
+        worker = js_new1("Worker", url);
+        // The fetch of the script has already begun in the steps of the constructor. If that threw, its exception
+        // stays pending.
+        if batch == null {
+            url_class.call1("revokeObjectURL", url);
+        } else {
+            batch.url_class = url_class;
+            batch.url = url;
+        }
+    }
+    if worker.failed() { return false; }
+    thread.worker = worker.keep();
+    worker.set("onmessage", js_function(thread_browser_message, self));
+    worker.set("onmessageerror", js_function(thread_browser_message_error, self));
+    worker.set("onerror", js_function(thread_browser_error, self));
+    return !js_pending();
+}
+
+// worker.postMessage(message, transfer). False if that throws, with the exception pending.
+fn Thread_post(thread: Thread*, message: JsValue, transfer: JsValue): bool {
+    return thread.worker.call2("postMessage", message, transfer).ok();
+}
+
+// The same without a transfer list.
+fn Thread_post_plain(thread: Thread*, message: JsValue): bool {
+    return thread.worker.call2("postMessage", message, js_array()).ok();
+}
+
+fn Thread_terminate(thread: Thread*): void { thread.worker.call0("terminate"); }
+
+// Frees the thread, after terminate(). Its worker is no longer kept, so that it can be collected.
+fn Thread_forget(thread: Thread*): void {
+    thread.worker.release();
+    encoder_close(thread.id);
+    free(thread);
+}
+
+// What an event handler returns for a callback's result: failed throws its exception out of the
+// handler; anything else is undefined, which never cancels the event.
+fn thread_handled(result: JsValue): JsValue { return result.failed() ? result : js_undefined(); }
+
+fn thread_message(context: usize, message: JsValue): JsValue {
+    var thread = bits(Thread*, encoder_state(context_id(context)));
+    return thread == null ? js_undefined() : thread_handled(thread.on_message(thread, message));
+}
+
+fn thread_error(context: usize, error: JsValue): JsValue {
+    var thread = bits(Thread*, encoder_state(context_id(context)));
+    return thread == null ? js_undefined() : thread_handled(thread.on_error(thread.context, error));
+}
+
+fn thread_browser_message(context: usize, event: JsValue): JsValue { return thread_message(context, event.get("data")); }
+
+fn thread_browser_message_error(context: usize, event: JsValue): JsValue {
+    return thread_error(context, js_error(JsErrorKind.Error, "A message from the worker could not be read"));
+}
+
+fn thread_browser_error(context: usize, event: JsValue): JsValue {
+    event.call0("preventDefault");
+    var message = event.get("message");
+    return thread_error(context, message.truthy() ? js_new1("Error", message) : js_error(JsErrorKind.Error, worker_failed_text()));
+}

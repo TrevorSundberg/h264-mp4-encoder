@@ -1,0 +1,424 @@
+// SIMD kernels of the H.264 encoder: deblocking filter.
+//
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md). Based on minih264, see THIRD_PARTY_LICENSES.md.
+import tower;
+import library.simd128;
+import library.sse2;
+import library.optimization;
+import .types;
+import library.c_integers;
+import common;
+
+// 8 pixels widened to 16 bits
+[optimize(OptimizeAlwaysInline)]
+fn load_8to16(p: u8*): m128i {
+    return u16x8_load8x8(p);
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn abs_diff_i16(a: m128i, b: m128i): m128i {
+    return mm_or_si128(mm_subs_epu16(a, b), mm_subs_epu16(b, a));
+}
+
+fn transpose_8x8(dst: u8*, dst_stride: i32, src: u8*, src_stride: i32): void {
+    var a = mm_loadl_epi64(bits(m128i*, src));
+    src += src_stride; var b = mm_loadl_epi64(bits(m128i*, src));
+    src += src_stride; var c = mm_loadl_epi64(bits(m128i*, src));
+    src += src_stride; var d = mm_loadl_epi64(bits(m128i*, src));
+    src += src_stride; var e = mm_loadl_epi64(bits(m128i*, src));
+    src += src_stride; var f = mm_loadl_epi64(bits(m128i*, src));
+    src += src_stride; var g = mm_loadl_epi64(bits(m128i*, src));
+    src += src_stride; var h = mm_loadl_epi64(bits(m128i*, src));
+
+    var p0 = mm_unpacklo_epi8(a, b);  // b7 a7 b6 a6 ... b0 a0
+    var p1 = mm_unpacklo_epi8(c, d);  // d7 c7 d6 c6 ... d0 c0
+    var p2 = mm_unpacklo_epi8(e, f);  // f7 e7 f6 e6 ... f0 e0
+    var p3 = mm_unpacklo_epi8(g, h);  // h7 g7 h6 g6 ... h0 g0
+
+    var q0 = mm_unpacklo_epi16(p0, p1);  // d3c3 b3a3 ... d0c0 b0a0
+    var q1 = mm_unpackhi_epi16(p0, p1);  // d7c7 b7a7 ... d4c4 b4a4
+    var q2 = mm_unpacklo_epi16(p2, p3);  // h3g3 f3e3 ... h0g0 f0e0
+    var q3 = mm_unpackhi_epi16(p2, p3);  // h7g7 f7e7 ... h4g4 f4e4
+
+    var r0 = mm_unpacklo_epi32(q0, q2);  // h1g1f1e1 d1c1b1a1 h0g0f0e0 d0c0b0a0
+    var r1 = mm_unpackhi_epi32(q0, q2);  // h3g3f3e3 d3c3b3a3 h2g2f2e2 d2c2b2a2
+    var r2 = mm_unpacklo_epi32(q1, q3);
+    var r3 = mm_unpackhi_epi32(q1, q3);
+    mm_storel_epi64(bits(m128i*, dst), r0); dst += dst_stride; mm_storel_epi64(bits(m128i*, dst), mm_unpackhi_epi64(r0, r0)); dst += dst_stride;
+    mm_storel_epi64(bits(m128i*, dst), r1); dst += dst_stride; mm_storel_epi64(bits(m128i*, dst), mm_unpackhi_epi64(r1, r1)); dst += dst_stride;
+    mm_storel_epi64(bits(m128i*, dst), r2); dst += dst_stride; mm_storel_epi64(bits(m128i*, dst), mm_unpackhi_epi64(r2, r2)); dst += dst_stride;
+    mm_storel_epi64(bits(m128i*, dst), r3); dst += dst_stride; mm_storel_epi64(bits(m128i*, dst), mm_unpackhi_epi64(r3, r3)); dst += dst_stride;
+}
+
+// Horizontal luma edge of strength 4
+fn deblock_luma_h_s4(pix: u8*, stride: i32, alpha: i32, beta: i32): void {
+    var ccloop = 2;
+    loop {
+        var p3 = load_8to16(pix - 4 * stride);
+        var p2 = load_8to16(pix - 3 * stride);
+        var p1 = load_8to16(pix - 2 * stride);
+        var p0 = load_8to16(pix - stride);
+        var q0 = load_8to16(pix);
+        var q1 = load_8to16(pix + stride);
+        var q2 = load_8to16(pix + 2 * stride);
+        var q3 = load_8to16(pix + 3 * stride);
+        var zero = mm_setzero_si128();
+        var _alpha = mm_set1_epi16(wrap_i16(alpha));
+        var _quarteralpha = mm_set1_epi16(wrap_i16((alpha >> 2) + 2));
+        var _beta = mm_set1_epi16(wrap_i16(beta));
+        var ap_less_beta: m128i;
+        var aq_less_beta: m128i;
+        var str: m128i;
+        var pq: m128i;
+        var short_p: m128i;
+        var short_q: m128i;
+        var long_p: m128i;
+        var long_q: m128i;
+        var t: m128i;
+        var p0q0_less__quarteralpha: m128i;
+
+        var absdif_p0_q0 = abs_diff_i16(p0, q0);
+        var p0_plus_q0 = mm_add_epi16(mm_add_epi16(p0, q0), mm_set1_epi16(2));
+
+        // Lanes to filter: abs_p0_q0 < alpha && abs_p1_p0 < beta && abs_q1_q0 < beta
+        str = mm_cmplt_epi16(absdif_p0_q0, _alpha);
+        str = mm_and_si128(str, mm_cmplt_epi16(mm_max_epi16(abs_diff_i16(p1, p0), abs_diff_i16(q1, q0)), _beta));
+        p0q0_less__quarteralpha = mm_and_si128(mm_cmplt_epi16(absdif_p0_q0, _quarteralpha), str);
+
+        // short_p = 2*p1 + p0 + q1 + 2, short_q = 2*q1 + q0 + p1 + 2
+        pq = mm_add_epi16(mm_add_epi16(p1, q1), mm_set1_epi16(2));
+        short_p = mm_add_epi16(mm_add_epi16(pq, p1), p0);
+        short_q = mm_add_epi16(mm_add_epi16(pq, q1), q0);
+
+        ap_less_beta = mm_and_si128(mm_cmplt_epi16(abs_diff_i16(p2, p0), _beta), p0q0_less__quarteralpha);
+        t = mm_add_epi16(mm_add_epi16(p2, p1), p0_plus_q0);
+        // long_p = (short_p + t - p1 + q0) >> 1
+        long_p = mm_srai_epi16(mm_add_epi16(mm_sub_epi16(mm_add_epi16(short_p, t), p1), q0), 1);
+
+        mm_storel_epi64(bits(m128i*, pix - 2 * stride), mm_packus_epi16(mm_or_si128(mm_and_si128(ap_less_beta, mm_srai_epi16(t, 2)), mm_andnot_si128(ap_less_beta, p1)), zero));
+        t = mm_add_epi16(mm_add_epi16(mm_slli_epi16(mm_add_epi16(p3, p2), 1), t), mm_set1_epi16(2));
+        mm_storel_epi64(bits(m128i*, pix - 3 * stride), mm_packus_epi16(mm_or_si128(mm_and_si128(ap_less_beta, mm_srai_epi16(t, 3)), mm_andnot_si128(ap_less_beta, p2)), zero));
+
+        aq_less_beta = mm_and_si128(mm_cmplt_epi16(abs_diff_i16(q2, q0), _beta), p0q0_less__quarteralpha);
+        t = mm_add_epi16(mm_add_epi16(q2, q1), p0_plus_q0);
+        long_q = mm_srai_epi16(mm_add_epi16(mm_sub_epi16(mm_add_epi16(short_q, t), q1), p0), 1);
+        mm_storel_epi64(bits(m128i*, pix + 1 * stride), mm_packus_epi16(mm_or_si128(mm_and_si128(aq_less_beta, mm_srai_epi16(t, 2)), mm_andnot_si128(aq_less_beta, q1)), zero));
+
+        t = mm_add_epi16(mm_add_epi16(mm_slli_epi16(mm_add_epi16(q3, q2), 1), t), mm_set1_epi16(2));
+        mm_storel_epi64(bits(m128i*, pix + 2 * stride), mm_packus_epi16(mm_or_si128(mm_and_si128(aq_less_beta, mm_srai_epi16(t, 3)), mm_andnot_si128(aq_less_beta, q2)), zero));
+
+        short_p = mm_srai_epi16(mm_or_si128(mm_and_si128(ap_less_beta, long_p), mm_andnot_si128(ap_less_beta, short_p)), 2);
+        short_q = mm_srai_epi16(mm_or_si128(mm_and_si128(aq_less_beta, long_q), mm_andnot_si128(aq_less_beta, short_q)), 2);
+
+        mm_storel_epi64(bits(m128i*, pix - stride), mm_packus_epi16(mm_or_si128(mm_and_si128(str, short_p), mm_andnot_si128(str, p0)), zero));
+        mm_storel_epi64(bits(m128i*, pix), mm_packus_epi16(mm_or_si128(mm_and_si128(str, short_q), mm_andnot_si128(str, q0)), zero));
+
+        pix += 8;
+        ccloop--;
+        if ccloop == 0 { break; }
+    }
+}
+
+// Vertical luma edge of strength 4: transposes the samples, filters them as a horizontal edge, and transposes them
+// back.
+// The two halves are written out, because the compiler can keep a loop here, which was slower.
+fn deblock_luma_v_s4(pix: u8*, stride: i32, alpha: i32, beta: i32): void {
+    var scratch: m128i[8];
+    var s: u8* = pix - 4;
+    var dst = bits(u8*, &scratch[0]);
+    transpose_8x8(dst, 16, s, stride);
+    transpose_8x8(dst + 8, 16, s + 8 * stride, stride);
+
+    deblock_luma_h_s4(bits(u8*, &scratch[4]), 16, alpha, beta);
+    transpose_8x8(s, stride, dst, 16);
+    transpose_8x8(s + 8 * stride, stride, dst + 8, 16);
+}
+
+// Strengths 1 to 3, and chroma of any strength. Few transpositions, both chroma planes at once, and no writes where
+// nothing changes.
+
+// Each byte of a 32-bit number in four lanes, or in two lanes and the whole twice
+[optimize(OptimizeAlwaysInline)]
+fn spread_4(bytes: u32): v128 {
+    var v = i32x4_splat(bits(i32, bytes));
+    v = i8x16_shuffle(v, v, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+    return i16x8_shuffle(v, v, 0, 8, 1, 9, 2, 10, 3, 11);
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn spread_2x2(bytes: u32): v128 {
+    var v = i32x4_splat(bits(i32, bytes));
+    return i8x16_shuffle(v, v, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn half_sum(a: v128, b: v128): v128 {
+    return i8x16_sub(u8x16_avgr(a, b), v128_and(v128_xor(a, b), i8x16_const_splat(1)));
+}
+
+// Lanes that the filter changes: |p0 - q0| < alpha, |p1 - p0| < beta, |q1 - q0| < beta, and a strength
+[optimize(OptimizeAlwaysInline)]
+fn edge_mask(p1: v128, p0: v128, q0: v128, q1: v128, alpha: i32, beta: v128, strength: v128): v128 {
+    var zero = i64x2_const_splat(0);
+    var over = u8x16_sub_sat(abs_diff_u8(p0, q0), i8x16_splat(wrap_i8(alpha - 1)));
+    over = v128_or(over, u8x16_sub_sat(u8x16_max(abs_diff_u8(p1, p0), abs_diff_u8(q1, q0)), beta));
+    return v128_and(i8x16_eq(over, zero), i8x16_gt(strength, zero));
+}
+
+// Moves p0 and q0 towards each other by at most limit
+[optimize(OptimizeAlwaysInline)]
+fn move_edge(p1: v128, p0: v128*, q0: v128*, q1: v128, limit: v128): void {
+    // delta = (4*(q0 - p0) + p1 - q1 + 4) >> 3, with an offset, from averages of bytes
+    var part1 = u8x16_avgr(*q0, v128_not(*p0));
+    var part2 = u8x16_avgr(p1, v128_not(q1));
+    var carry = v128_and(v128_xor(*p0, *q0), i8x16_const_splat(1));
+    var d = u8x16_add_sat(part1, u8x16_avgr(u8x16_avgr(part2, i8x16_const_splat(3)), carry));
+    var offset = i8x16_const_splat(wrap_i8(128 + 33));
+    var up = u8x16_min(u8x16_sub_sat(d, offset), limit);
+    var down = u8x16_min(u8x16_sub_sat(offset, d), limit);
+    *q0 = u8x16_add_sat(u8x16_sub_sat(*q0, up), down);
+    *p0 = u8x16_sub_sat(u8x16_add_sat(*p0, up), down);
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn clamp_to(v: v128, center: v128, limit: v128): v128 {
+    return u8x16_min(u8x16_max(v, u8x16_sub_sat(center, limit)), u8x16_add_sat(center, limit));
+}
+
+// Luma edge of strength 1 to 3. e: p2 p1 p0 q0 q1 q2. Returns 0 if nothing changes.
+// e points to the six vectors.
+[optimize(OptimizeAlwaysInline)]
+fn filter_luma_edge(e: v128*, alpha: i32, beta_1: i32, tc0: v128, strength: v128): i32 {
+    var zero = i64x2_const_splat(0);
+    var beta = i8x16_splat(wrap_i8(beta_1 - 1));
+    var mask = edge_mask(e[1], e[2], e[3], e[4], alpha, beta, strength);
+    var p1 = e[1];
+    var q1 = e[4];
+    if !v128_any_true(mask) { return 0; }
+    tc0 = v128_and(tc0, mask);
+    var near_p = i8x16_eq(u8x16_sub_sat(abs_diff_u8(e[0], e[2]), beta), zero);
+    var near_q = i8x16_eq(u8x16_sub_sat(abs_diff_u8(e[5], e[3]), beta), zero);
+    var middle = u8x16_avgr(e[2], e[3]);
+    e[1] = clamp_to(half_sum(e[0], middle), p1, v128_and(tc0, near_p));
+    e[4] = clamp_to(half_sum(e[5], middle), q1, v128_and(tc0, near_q));
+    move_edge(p1, &e[2], &e[3], q1, v128_and(i8x16_sub(i8x16_sub(tc0, near_p), near_q), mask));
+    return 1;
+}
+
+// The loops of filter_luma_h, store_4_columns and filter_luma_v are written out, because the compiler does not always
+// unroll them.
+fn filter_luma_h(pix: u8*, stride: i32, alpha: i32, beta: i32, tc0: v128, strength: v128): void {
+    var e: v128[6];
+    e[0] = v128_load(&pix[-3 * stride]);
+    e[1] = v128_load(&pix[-2 * stride]);
+    e[2] = v128_load(&pix[-stride]);
+    e[3] = v128_load(pix);
+    e[4] = v128_load(&pix[stride]);
+    e[5] = v128_load(&pix[2 * stride]);
+    if filter_luma_edge(&e[0], alpha, beta, tc0, strength) != 0 {
+        v128_store(&pix[-2 * stride], e[1]);
+        v128_store(&pix[-stride], e[2]);
+        v128_store(pix, e[3]);
+        v128_store(&pix[stride], e[4]);
+    }
+}
+
+// Writes lane k of v to row k
+[optimize(OptimizeAlwaysInline)]
+fn store_4_rows(s: u8*, stride: i32, v: v128): void {
+    v128_store32_lane(s, v, 0);
+    v128_store32_lane(&s[stride], v, 1);
+    v128_store32_lane(&s[2 * stride], v, 2);
+    v128_store32_lane(&s[3 * stride], v, 3);
+}
+
+// Writes four columns of 16 rows
+[optimize(OptimizeAlwaysInline)]
+fn store_4_columns(s: u8*, stride: i32, a: v128, b: v128, c: v128, d: v128): void {
+    var r: v128[4];
+    var ab0 = i8x16_shuffle(a, b, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+    var ab1 = i8x16_shuffle(a, b, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
+    var cd0 = i8x16_shuffle(c, d, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+    var cd1 = i8x16_shuffle(c, d, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
+    r[0] = i16x8_shuffle(ab0, cd0, 0, 8, 1, 9, 2, 10, 3, 11);
+    r[1] = i16x8_shuffle(ab0, cd0, 4, 12, 5, 13, 6, 14, 7, 15);
+    r[2] = i16x8_shuffle(ab1, cd1, 0, 8, 1, 9, 2, 10, 3, 11);
+    r[3] = i16x8_shuffle(ab1, cd1, 4, 12, 5, 13, 6, 14, 7, 15);
+    store_4_rows(s, stride, r[0]);
+    store_4_rows(&s[4 * stride], stride, r[1]);
+    store_4_rows(&s[8 * stride], stride, r[2]);
+    store_4_rows(&s[12 * stride], stride, r[3]);
+}
+
+// Eight rows of eight pixels as four vectors of two columns each
+[optimize(OptimizeAlwaysInline)]
+fn load_columns_8x8(s: u8*, stride: i32, c: v128*): void {
+    var a: v128[4];
+    var b: v128[4];
+    a[0] = i8x16_shuffle(v128_load64_zero(s), v128_load64_zero(&s[stride]), 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+    a[1] = i8x16_shuffle(v128_load64_zero(&s[2 * stride]), v128_load64_zero(&s[3 * stride]), 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+    a[2] = i8x16_shuffle(v128_load64_zero(&s[4 * stride]), v128_load64_zero(&s[5 * stride]), 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+    a[3] = i8x16_shuffle(v128_load64_zero(&s[6 * stride]), v128_load64_zero(&s[7 * stride]), 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+    b[0] = i16x8_shuffle(a[0], a[1], 0, 8, 1, 9, 2, 10, 3, 11);
+    b[1] = i16x8_shuffle(a[0], a[1], 4, 12, 5, 13, 6, 14, 7, 15);
+    b[2] = i16x8_shuffle(a[2], a[3], 0, 8, 1, 9, 2, 10, 3, 11);
+    b[3] = i16x8_shuffle(a[2], a[3], 4, 12, 5, 13, 6, 14, 7, 15);
+    c[0] = i32x4_shuffle(b[0], b[2], 0, 4, 1, 5);
+    c[1] = i32x4_shuffle(b[0], b[2], 2, 6, 3, 7);
+    c[2] = i32x4_shuffle(b[1], b[3], 0, 4, 1, 5);
+    c[3] = i32x4_shuffle(b[1], b[3], 2, 6, 3, 7);
+}
+
+fn filter_luma_v(pix: u8*, stride: i32, alpha: i32, beta: i32, tc0: v128, strength: v128): void {
+    var s: u8* = pix - 4;
+    var e: v128[6];
+    var c: v128[4][2];
+    load_columns_8x8(s, stride, &c[0][0]);
+    load_columns_8x8(&s[8 * stride], stride, &c[1][0]);
+    e[0] = i64x2_shuffle(c[0][0], c[1][0], 1, 3);
+    e[1] = i64x2_shuffle(c[0][1], c[1][1], 0, 2);
+    e[2] = i64x2_shuffle(c[0][1], c[1][1], 1, 3);
+    e[3] = i64x2_shuffle(c[0][2], c[1][2], 0, 2);
+    e[4] = i64x2_shuffle(c[0][2], c[1][2], 1, 3);
+    e[5] = i64x2_shuffle(c[0][3], c[1][3], 0, 2);
+    if filter_luma_edge(&e[0], alpha, beta, tc0, strength) != 0 {
+        store_4_columns(pix - 2, stride, e[1], e[2], e[3], e[4]);
+    }
+}
+
+// Chroma edge of any strength, eight pixels of both planes. Returns 0 if nothing changes.
+[optimize(OptimizeAlwaysInline)]
+fn filter_chroma_edge(p1: v128, p0: v128*, q0: v128*, q1: v128, alpha: i32, beta: i32, tc0: v128, strength: v128, strong: bool): i32 {
+    var mask = edge_mask(p1, *p0, *q0, q1, alpha, i8x16_splat(wrap_i8(beta - 1)), strength);
+    if !v128_any_true(mask) { return 0; }
+    if strong {
+        // (2*p1 + p0 + q1 + 2) >> 2 and (2*q1 + q0 + p1 + 2) >> 2
+        var p = u8x16_avgr(p1, half_sum(*p0, q1));
+        var q = u8x16_avgr(q1, half_sum(*q0, p1));
+        *p0 = v128_bitselect(p, *p0, mask);
+        *q0 = v128_bitselect(q, *q0, mask);
+    } else {
+        move_edge(p1, p0, q0, q1, v128_and(i8x16_sub(tc0, i8x16_const_splat(-1)), mask));
+    }
+    return 1;
+}
+
+fn filter_chroma_h(u: u8*, v: u8*, stride: i32, alpha: i32, beta: i32, tc0: v128, strength: u32): void {
+    var p1 = v128_load64_lane(&v[-2 * stride], v128_load64_zero(&u[-2 * stride]), 1);
+    var q1 = v128_load64_lane(&v[stride], v128_load64_zero(&u[stride]), 1);
+    var p0 = v128_load64_lane(&v[-stride], v128_load64_zero(&u[-stride]), 1);
+    var q0 = v128_load64_lane(v, v128_load64_zero(u), 1);
+    if filter_chroma_edge(p1, &p0, &q0, q1, alpha, beta, tc0, spread_2x2(strength), (strength & 255) == 4) != 0 {
+        v128_store64_lane(&u[-stride], p0, 0);
+        v128_store64_lane(&v[-stride], p0, 1);
+        v128_store64_lane(u, q0, 0);
+        v128_store64_lane(v, q0, 1);
+    }
+}
+
+// Eight rows of four pixels as four columns in the halves of two vectors
+[optimize(OptimizeAlwaysInline)]
+fn load_4_columns(c: v128*, s: u8*, stride: i32): void {
+    var a = v128_load32_zero(s);
+    var b = v128_load32_zero(&s[4 * stride]);
+    a = v128_load32_lane(&s[stride], a, 1);
+    a = v128_load32_lane(&s[2 * stride], a, 2);
+    a = v128_load32_lane(&s[3 * stride], a, 3);
+    b = v128_load32_lane(&s[5 * stride], b, 1);
+    b = v128_load32_lane(&s[6 * stride], b, 2);
+    b = v128_load32_lane(&s[7 * stride], b, 3);
+    var d = i8x16_shuffle(a, b, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
+    a = i8x16_shuffle(a, b, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+    b = i8x16_shuffle(a, d, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
+    a = i8x16_shuffle(a, d, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+    c[0] = i8x16_shuffle(a, b, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+    c[1] = i8x16_shuffle(a, b, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
+}
+
+fn filter_chroma_v(u: u8*, v: u8*, stride: i32, alpha: i32, beta: i32, tc0: v128, strength: u32): void {
+    var cu: v128[2];
+    var cv: v128[2];
+    load_4_columns(&cu[0], u - 2, stride);
+    load_4_columns(&cv[0], v - 2, stride);
+    var p0 = i64x2_shuffle(cu[0], cv[0], 1, 3);
+    var q0 = i64x2_shuffle(cu[1], cv[1], 0, 2);
+    if filter_chroma_edge(i64x2_shuffle(cu[0], cv[0], 0, 2), &p0, &q0, i64x2_shuffle(cu[1], cv[1], 1, 3),
+        alpha, beta, tc0, spread_2x2(strength), (strength & 255) == 4) != 0 {
+        var a = i8x16_shuffle(p0, q0, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+        var b = i8x16_shuffle(p0, q0, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
+        v128_store16_lane(&u[-1], a, 0); v128_store16_lane(&v[-1], b, 0);
+        v128_store16_lane(&u[-1 + stride], a, 1); v128_store16_lane(&v[-1 + stride], b, 1);
+        v128_store16_lane(&u[-1 + 2 * stride], a, 2); v128_store16_lane(&v[-1 + 2 * stride], b, 2);
+        v128_store16_lane(&u[-1 + 3 * stride], a, 3); v128_store16_lane(&v[-1 + 3 * stride], b, 3);
+        v128_store16_lane(&u[-1 + 4 * stride], a, 4); v128_store16_lane(&v[-1 + 4 * stride], b, 4);
+        v128_store16_lane(&u[-1 + 5 * stride], a, 5); v128_store16_lane(&v[-1 + 5 * stride], b, 5);
+        v128_store16_lane(&u[-1 + 6 * stride], a, 6); v128_store16_lane(&v[-1 + 6 * stride], b, 6);
+        v128_store16_lane(&u[-1 + 7 * stride], a, 7); v128_store16_lane(&v[-1 + 7 * stride], b, 7);
+    }
+}
+
+// tc0 of the four strengths of an edge. Strength 4 does not use it.
+[optimize(OptimizeAlwaysInline)]
+fn load_tc0(par_tc0: u8*, i: i32): u32 {
+    return *bits(u32*, par_tc0 + i);
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn filter_luma(pix: u8*, stride: i32, vertical: bool, alpha: i32, beta: i32, tc0: v128, strength: u32): void {
+    if strength == 0 || alpha == 0 { return; }
+    if (strength & 255) == 4 {
+        if vertical { deblock_luma_v_s4(pix, stride, alpha, beta); } else { deblock_luma_h_s4(pix, stride, alpha, beta); }
+    } else if vertical {
+        filter_luma_v(pix, stride, alpha, beta, tc0, spread_4(strength));
+    } else {
+        filter_luma_h(pix, stride, alpha, beta, tc0, spread_4(strength));
+    }
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn filter_chroma(u: u8*, v: u8*, stride: i32, vertical: bool, alpha: i32, beta: i32, tc0: v128, strength: u32): void {
+    if strength == 0 || alpha == 0 { return; }
+    if vertical { filter_chroma_v(u, v, stride, alpha, beta, tc0, strength); } else { filter_chroma_h(u, v, stride, alpha, beta, tc0, strength); }
+}
+
+// The encoder calls deblock_macroblock instead of these two, which complete the set of kernels for the tests
+fn deblock_chroma(pix: u8*, stride: i32, par: DeblockParams*): void {
+    for (var i: i32 = 0; i < 8; i++) {
+        var vertical = i < 4;
+        var k = vertical ? (i > 0 ? 1 : 0) : 2 + (i > 4 ? 1 : 0);
+        var at: u8* = pix + (vertical ? 2 * i : 2 * (i - 4) * stride);
+        if (i & 1) != 0 { continue; }
+        filter_chroma(at, at, stride, vertical, par.alpha[k], par.beta[k], spread_2x2(load_tc0(&par.tc0[0], 4 * i)), par.strength32[i]);
+    }
+}
+
+fn deblock_luma(pix: u8*, stride: i32, par: DeblockParams*): void {
+    for (var i: i32 = 0; i < 8; i++) {
+        var vertical = i < 4;
+        var k = vertical ? (i > 0 ? 1 : 0) : 2 + (i > 4 ? 1 : 0);
+        filter_luma(pix + (vertical ? 4 * i : 4 * (i - 4) * stride), stride, vertical, par.alpha[k], par.beta[k],
+            spread_4(load_tc0(&par.tc0[0], 4 * i)), par.strength32[i]);
+    }
+}
+
+// All edges of a macroblock. luma and chroma hold a row {alpha, tc0 for strengths 1 to 3, beta} for the left
+// edge, the top edge and the inner ones.
+fn deblock_macroblock(mb: YuvPlanes*, strength: u32*, luma: u8**, chroma: u8**): void {
+    for (var i: i32 = 0; i < 8; i++) {
+        var row = luma[(i & 3) != 0 ? 2 : i >> 2];
+        var vertical = i < 4;
+        if strength[i] != 0 {
+            filter_luma(mb.yuv[0] + (vertical ? 4 * i : 4 * (i - 4) * mb.stride[0]), mb.stride[0], vertical, row[0], row[4],
+                i8x16_swizzle(v128_load32_zero(row), spread_4(strength[i])), strength[i]);
+        }
+    }
+    for (var i: i32 = 0; i < 8; i += 2) {
+        var row = chroma[(i & 3) != 0 ? 2 : i >> 2];
+        var vertical = i < 4;
+        var at = vertical ? 2 * i : 2 * (i - 4) * mb.stride[1];
+        if strength[i] != 0 {
+            filter_chroma(mb.yuv[1] + at, mb.yuv[2] + at, mb.stride[1], vertical, row[0], row[4],
+                i8x16_swizzle(v128_load32_zero(row), spread_2x2(strength[i])), strength[i]);
+        }
+    }
+}

@@ -1,0 +1,1327 @@
+// Motion search, and the choice of an inter macroblock: skip, the partitions and their vectors.
+//
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md). Based on minih264, see THIRD_PARTY_LICENSES.md.
+import tower;
+import types;
+import .module.hme;
+import tables;
+import motion;
+import inter;
+import kernels;
+import simd.common;
+import simd.sad as simd_sad;
+import library.simd128;
+import library.optimization;
+import library.c_integers;
+import kernel_helpers;
+
+// Cost of a motion vector, from the bits of its difference to the prediction
+fn me_mv_cost(mv: Point, mv_pred: Point, qp: i32): i32 {
+    var nb = bits_se(convert(i32, mv.x) - mv_pred.x) + bits_se(convert(i32, mv.y) - mv_pred.y);
+    return mul_lambda(nb, g_lambda_mv_q4[qp]);
+}
+
+// Motion search of the SIMD build. It makes exactly the decisions of the scalar one (me_search_diamond and
+// inter_choose_mode_plain), but does no work twice:
+// - the partitions of a macroblock mostly try the vectors that the whole macroblock has tried, so SADs are kept
+//   per 8x8 block and vector;
+// - with partitions, half-pel samples come from planes that are filled in tiles when a search first gets there.
+//   Without, there is one fractional search at most, and a local buffer stays in the cache;
+// - quarter-pel samples are averaged while they are measured;
+// - only the prediction that wins is written, after all the choices.
+
+// SADs of the four 8x8 blocks, 16 bits each
+[optimize(OptimizeAlwaysInline)]
+fn pack_sads(top: v128, bottom: v128): u64 {
+    var sum = i16x8_narrow_i32x4(i32x4_extadd_pairwise_i16x8(top), i32x4_extadd_pairwise_i16x8(bottom));
+    sum = i32x4_extadd_pairwise_i16x8(sum);
+    return bits(u64, i64x2_extract_lane(i16x8_narrow_i32x4(sum, sum), 0));
+}
+
+// Total over the blocks in the mask
+[optimize(OptimizeAlwaysInline)]
+fn masked_sad(sads: u64, mask: u64): i32 {
+    return convert(i32, ((sads & mask) * 0x0001000100010001) >> 48);
+}
+
+// The SAD of 8x8 block i
+[optimize(OptimizeAlwaysInline)]
+fn block_sad(sads: u64, i: u32): i32 {
+    return convert(i32, (sads >> (16 * i)) & 0xFFFF);
+}
+
+// SADs for a whole-pixel vector, given as the absolute position in quarter pixels
+[optimize(OptimizeAlwaysInline)]
+fn sads_at(enc: Encoder*, x: i32, y: i32): u64 {
+    return sads_for_vector(enc, x, y, true);
+}
+
+// Only searches of partitions can use these four sums again.
+[optimize(OptimizeAlwaysInline)]
+fn sads_for_vector(enc: Encoder*, x: i32, y: i32, cache: bool): u64 {
+    var memo = &enc.scratch.memo[((x >> 2) & 15) | ((y * 4) & 0xF0)];
+    var key = (convert(u64, bits(u32, enc.mb.num + 1)) << 32) | convert(u64, point(x, y).u32());
+    if cache && memo.key == key { return memo.sads; }
+    var stride = enc.ref.stride[0];
+    var ref = enc.ref.yuv[0] + (y >> 2) * stride + (x >> 2);
+    var inp = &enc.scratch.mb_pix_inp[0];
+    var sads = pack_sads(simd_sad.sad_lanes_16x8(ref, stride, inp), simd_sad.sad_lanes_16x8(ref + 8 * stride, stride, inp + 128));
+    if cache {
+        memo.sads = sads;
+        memo.key = key;
+    }
+    return sads;
+}
+
+// Without partitions nothing asks twice, and the four sums are not needed
+[optimize(OptimizeAlwaysInline)]
+fn sad_at(enc: Encoder*, x: i32, y: i32): i32 {
+    var stride = enc.ref.stride[0];
+    var ref = enc.ref.yuv[0] + (y >> 2) * stride + (x >> 2);
+    var inp = &enc.scratch.mb_pix_inp[0];
+    return sum_lanes_u16(i16x8_add(simd_sad.sad_lanes_16x8(ref, stride, inp), simd_sad.sad_lanes_16x8(ref + 8 * stride, stride, inp + 128)));
+}
+
+// SADs one pixel to the right, left, below and above. The input is loaded once, and most rows serve two of them.
+[optimize(OptimizeAlwaysInline)]
+fn sad_neighbors(enc: Encoder*, x: i32, y: i32, sad: i32*): void {
+    var stride = enc.ref.stride[0];
+    var ref = enc.ref.yuv[0] + (y >> 2) * stride + (x >> 2) - 1;
+    var inp = &enc.scratch.mb_pix_inp[0];
+    var right = i64x2_const_splat(0);
+    var left = right;
+    var below = right;
+    var above = right;
+    var previous = v128_load(&ref[1 - stride]);
+    var row = v128_load(&ref[1]);
+    for (var i = 16; i != 0; i--) {
+        // hme_pointer keeps the loop from counting with an index, which would cost an addition for every load (the
+        // offsets would no longer fold into the loads)
+        inp = hme_pointer(inp);
+        var row_in = v128_load(inp);
+        left = add_sad_row(left, v128_load(ref), row_in);
+        right = add_sad_row(right, v128_load(&ref[2]), row_in);
+        above = add_sad_row(above, previous, row_in);
+        previous = row;
+        ref += stride;
+        ref = hme_pointer(ref);
+        row = v128_load(&ref[1]);
+        below = add_sad_row(below, row, row_in);
+        inp += 16;
+    }
+    v128_store(sad, sum_each_of_4(right, left, below, above));
+}
+
+// 16 pixels: one row of a 16 wide block, or two rows of an 8 wide one
+[optimize(OptimizeAlwaysInline)]
+fn load_16_pixels(p: Pixel*, stride: i32, w: i32): v128 {
+    return w == 16 ? v128_load(p) : load_2x8(p, stride);
+}
+
+// Sums for the seven fractional candidates, in the order of search_part. f, p, s, d: whole, primary, secondary and
+// diagonal samples.
+[optimize(OptimizeAlwaysInline)]
+fn fraction_sums(sum: v128*, input: Pixel*, whole: Pixel*, primary: Pixel*, secondary: Pixel*, diagonal: Pixel*,
+    stride: i32, half_stride: i32, w: i32, h: i32): void {
+    var rows = 16 / w;
+    var sum0 = i64x2_const_splat(0);
+    var sum1 = sum0;
+    var sum2 = sum0;
+    var sum3 = sum0;
+    var sum4 = sum0;
+    var sum5 = sum0;
+    var sum6 = sum0;
+    var inp = input;
+    var f = whole;
+    var p = primary;
+    var s = secondary;
+    var d = diagonal;
+    for (var left = h; left != 0; left -= rows) {
+        var vb = load_16_pixels(inp, 16, w);
+        var vf = load_16_pixels(f, stride, w);
+        var vp = load_16_pixels(p, half_stride, w);
+        var vs = load_16_pixels(s, half_stride, w);
+        var vd = load_16_pixels(d, half_stride, w);
+        sum0 = add_sad_row(sum0, vp, vb);
+        sum1 = add_sad_row(sum1, u8x16_avgr(vf, vp), vb);
+        sum2 = add_sad_row(sum2, vs, vb);
+        sum3 = add_sad_row(sum3, u8x16_avgr(vf, vs), vb);
+        sum4 = add_sad_row(sum4, u8x16_avgr(vp, vs), vb);
+        sum5 = add_sad_row(sum5, vd, vb);
+        sum6 = add_sad_row(sum6, u8x16_avgr(vp, vd), vb);
+        inp += 16 * rows;
+        f += rows * stride;
+        p += rows * half_stride;
+        s += rows * half_stride;
+        d += rows * half_stride;
+    }
+    sum[0] = sum0;
+    sum[1] = sum1;
+    sum[2] = sum2;
+    sum[3] = sum3;
+    sum[4] = sum4;
+    sum[5] = sum5;
+    sum[6] = sum6;
+    sum[7] = sum6;
+}
+
+// Part of a macroblock, in pixels, and its bits in the packed SADs
+struct SearchPart {
+    x: i32;
+    y: i32;
+    w: i32;
+    h: i32;
+    mask: u64;
+}
+
+var step_x: i8[4] = {4, -4, 0, 0};
+var step_y: i8[4] = {0, 0, 4, -4};
+
+// Quarter pixels along the primary and the secondary direction, and the two blocks to average
+var winner: u8[4][8] = {{0, 0, 0, 0}, {2, 0, 1, 1}, {1, 0, 0, 1}, {0, 2, 2, 2}, {0, 1, 0, 2}, {1, 1, 1, 2}, {2, 2, 3, 3}, {2, 1, 1, 3}};
+
+// bits_se of each lane, 63 - 2*clz(2*|v| + 1), from the exponent of 2*|v| + 1 as a float (WebAssembly has no vector
+// clz; the conversion is exact below 2^24, and vectors stay far below that)
+[optimize(OptimizeAlwaysInline)]
+fn bits_se_x4(v: v128): v128 {
+    var n = v128_or(i32x4_shl(i32x4_abs(v), 1), i32x4_splat(1));
+    return i32x4_sub(i32x4_shl(u32x4_shr(f32x4_convert_i32x4(n), 23), 1), i32x4_splat(253));
+}
+
+// v with lane n (0 to 3, not a constant) replaced by value
+[optimize(OptimizeAlwaysInline)]
+fn replace_lane(v: v128, n: i32, value: i32): v128 {
+    return v128_bitselect(i32x4_splat(value), v, i32x4_eq(i32x4_make(0, 1, 2, 3), i32x4_splat(n)));
+}
+
+// The low 16 bits of a cost, as the cache of the scalar search compares them
+[optimize(OptimizeAlwaysInline)]
+fn low_16_bits(cost: i32): u16 {
+    return wrap_u16(cost);
+}
+
+// Finds the vector for one part. min_sad is the cost of *mv, which has whole pixels.
+// Hardly a comparison of costs is predictable, so there are few branches: a wrong guess also waits for the SAD.
+[optimize(OptimizeAlwaysInline)]
+fn search_part(enc: Encoder*, part: SearchPart*, mv: Point*, mv_pred: Point, min_sad_start: i32,
+    fraction: FractionalSearch*, partitions: bool): i32 {
+    var lambda: i32 = g_lambda_mv_q4[enc.rc.qp];
+    var pred_x: i32 = mv_pred.x;
+    var pred_y: i32 = mv_pred.y;
+    var speed = enc.run_param.encode_speed;
+    var mask = part.mask;
+    var min_sad = min_sad_start;
+    var mx: i32 = mv.x;
+    var my: i32 = mv.y;
+    var dir = 0;
+    var back = -1;
+    var corner = -1;
+    var min_back = 0;
+    var min_corner = 0;
+    var cost: i32[4];               // to the right, left, below and above
+    var before: i32[4] = {0, 0, 0, 0};  // and one move earlier
+
+    // The vector alone costs at least this much one pixel or less away from here, so that nothing can win
+    var far_x = abs(mx - pred_x) - 4;
+    var far_y = abs(my - pred_y) - 4;
+    var least = mx == pred_x && my == pred_y ? 4 : (far_x > 0 ? bits_se(far_x) : 1) + (far_y > 0 ? bits_se(far_y) : 1);
+    if min_sad <= mul_lambda(least, lambda) {
+        return min_sad;
+    }
+
+    // The limits of the search: those of the picture and of a vector's length, and at most MV_RANGE from the start,
+    // which clip_start has clipped. All four at once, in the lanes left, top, right, bottom.
+    var mbx = enc.mb.x * 64;
+    var mby = enc.mb.y * 64 + part.y * 4;
+    var corners = i32x4_load16x4(bits(i16*, &enc.frame.mv_limit));  // tl.x tl.y br.x br.y
+    var mb_range = i32x4_add(i32x4_make(mbx, mby, mbx, mby), i32x4_make(-MV_MAX_X * 4, -63 * 4, MV_MAX_X * 4, 63 * 4));
+    var mv_range = i32x4_add(i32x4_make(mx, my, mx, my), i32x4_make(-MV_RANGE * 4, -MV_RANGE * 4, MV_RANGE * 4, MV_RANGE * 4));
+    var limits = i32x4_shuffle(i32x4_max(i32x4_max(corners, mb_range), mv_range), i32x4_min(i32x4_min(corners, mb_range), mv_range),
+        0, 1, 6, 7);
+    var left = i32x4_extract_lane(limits, 0);
+    var top = i32x4_extract_lane(limits, 1);
+    var right = i32x4_extract_lane(limits, 2);
+    var bottom = i32x4_extract_lane(limits, 3);
+
+    // Step 1 below computes its four costs as one vector
+    var pred_v = i32x4_make(pred_x, pred_x, pred_y, pred_y);
+    var no_limit = i32x4_make(-2147483647 - 1, 2147483647, -2147483647 - 1, 2147483647);
+    var upper = i32x4_shuffle(limits, no_limit, 2, 5, 3, 7);   // to the right and below: at most right, bottom
+    var lower = i32x4_shuffle(no_limit, limits, 0, 4, 2, 5);   // to the left and above: at least left, top
+    var lambda_v = i32x4_splat(lambda);
+
+    loop {
+        // 1. Full-pel small diamond: move to the first better point, starting with the direction of the last move.
+        //    One pixel beyond the limits is still inside the borders, so measure first and check later.
+        var sad: v128;
+        if partitions {
+            sad = i32x4_make(masked_sad(sads_at(enc, mx + 4, my), mask), masked_sad(sads_at(enc, mx - 4, my), mask),
+                masked_sad(sads_at(enc, mx, my + 4), mask), masked_sad(sads_at(enc, mx, my - 4), mask));
+        } else {
+            sad_neighbors(enc, mx, my, &cost[0]);
+            sad = v128_load(&cost[0]);
+        }
+        // The bits of both components after a step in each direction
+        var at = i32x4_make(mx, mx, my, my);
+        var bits_xxyy = bits_se_x4(i32x4_sub(at, pred_v));
+        var pos = i32x4_add(at, i32x4_make(4, -4, 4, -4));
+        var bits = i32x4_add(bits_se_x4(i32x4_sub(pos, pred_v)), i32x4_shuffle(bits_xxyy, bits_xxyy, 2, 3, 0, 1));
+        var costs = i32x4_add(sad, i32x4_shr(i32x4_mul(bits, lambda_v), 4));
+        // Beyond the limits a cost becomes 0x7FFFFFFF, without a branch
+        var inside = v128_and(i32x4_le(pos, upper), i32x4_ge(pos, lower));
+        costs = v128_or(costs, v128_andnot(i32x4_splat(2147483647), inside));
+        var better = i32x4_bitmask(i32x4_lt(costs, i32x4_splat(min_sad)));
+        // Points next to the last two keep the costs they had. Only a clipped start, which has the cost of the
+        // unclipped one, could look better when measured again, and then the search would go back to it.
+        // (0xFFFF marks an unknown cost)
+        if back >= 0 && low_16_bits(min_back) != 0xFFFF {
+            costs = replace_lane(costs, back, min_back);
+            better = (better & ~(convert(u32, 1) << convert(u32, back))) | (convert(u32, min_back < min_sad ? 1 : 0) << convert(u32, back));
+        }
+        if corner >= 0 && low_16_bits(min_corner) != 0xFFFF {
+            costs = replace_lane(costs, corner, min_corner);
+            better = (better & ~(convert(u32, 1) << convert(u32, corner))) | (convert(u32, min_corner < min_sad ? 1 : 0) << convert(u32, corner));
+        }
+        v128_store(&cost[0], costs);
+        if better != 0 {
+            dir = (dir + convert(i32, ctz32((better | (better << 4)) >> convert(u32, dir)))) & 3;
+            mx += step_x[dir];
+            my += step_y[dir];
+            corner = back;
+            min_corner = before[dir];
+            v128_store(&before[0], costs);
+            back = dir ^ 1;
+            min_back = min_sad;
+            min_sad = cost[dir];
+            continue;
+        }
+
+        // 2. Diagonal step
+        var x = low_16_bits(cost[1]) >= low_16_bits(cost[0]) ? mx + 4 : mx - 4;
+        var y = low_16_bits(cost[3]) >= low_16_bits(cost[2]) ? my + 4 : my - 4;
+        if x >= left && x <= right && y >= top && y <= bottom {
+            var diagonal = (partitions ? masked_sad(sads_at(enc, x, y), mask) : sad_at(enc, x, y)) +
+                mul_lambda(bits_se(x - pred_x) + bits_se(y - pred_y), lambda);
+            if diagonal < min_sad {
+                mx = x;
+                my = y;
+                min_sad = diagonal;
+                back = -1;
+                corner = -1;
+                dir = 0;
+                continue;
+            }
+        }
+        break;
+    }
+    *mv = point(mx, my);
+
+    // 3. Fractional pel search
+    if speed < 10 && min_sad >= convert(i32, g_good_cost[speed]) * g_skip_thr_inter[enc.rc.qp] &&
+        mv_in_rect(*mv, &enc.frame.mv_qpel_limit) {
+        var go_right = low_16_bits(cost[1]) >= low_16_bits(cost[0]);
+        var go_down = low_16_bits(cost[3]) >= low_16_bits(cost[2]);
+        var not_right = go_right ? 0 : 1;
+        var not_down = go_down ? 0 : 1;
+        var dx = go_right ? 1 : -1;
+        var dy = go_down ? 1 : -1;
+        // The better direction is "primary"; candidates are tried in the order of the scalar search
+        var vertical = low_16_bits(cost[2 + not_down]) <= low_16_bits(cost[not_right]);
+        // Bits of each component at whole, quarter and half steps: lanes x0 x1 x2 y0 and y1 y2, then as the primary
+        // ones p0 to p2 and the secondary ones s0 to s2
+        var bits_a = bits_se_x4(i32x4_sub(i32x4_make(mx, mx + dx, mx + 2 * dx, my), i32x4_make(pred_x, pred_x, pred_x, pred_y)));
+        var bits_b = bits_se_x4(i32x4_sub(i32x4_make(my + dy, my + 2 * dy, 0, 0), i32x4_make(pred_y, pred_y, 0, 0)));
+        var bits_y = i32x4_shuffle(bits_a, bits_b, 3, 4, 5, 5);
+        var primary_is_y = i32x4_splat(vertical ? -1 : 0);
+        var primary = v128_bitselect(bits_y, bits_a, primary_is_y);       // p0 p1 p2
+        var secondary = v128_bitselect(bits_a, bits_y, primary_is_y);     // s0 s1 s2
+        var key = (convert(u64, Point_u32(*mv)) << 3) | convert(u64, (go_right ? 1 : 0) | (go_down ? 2 : 0) | (vertical ? 4 : 0));
+        var f: Pixel* = null;   // whole, primary, secondary and diagonal samples
+        var p: Pixel* = null;
+        var s: Pixel* = null;
+        var d: Pixel* = null;
+        var sad: i32[8];
+
+        if partitions && part.w + part.h < 32 && fraction.key == key {
+            for (var i = 0; i < 7; i++) {
+                sad[i] = masked_sad(fraction.sads[i], mask);
+            }
+        } else {
+            var stride = enc.ref.stride[0];
+            var half_stride = partitions ? stride : 16;
+            var x = (mx >> 2) + part.x;
+            var y = (my >> 2) + part.y;
+            var inp = &enc.scratch.mb_pix_inp[0] + 16 * part.y + part.x;
+            var hor = &fraction.half[0][0];
+            var ver = &fraction.half[1][0];
+            var diag = &fraction.half[2][0];
+            f = enc.ref.yuv[0] + y * stride + x;
+            if partitions {
+                var half = half_pel_offset(enc, x - not_right, y - not_down); // diagonal sample next to the first pixel
+                need_half_pels(enc, x - not_right, y - not_down, part.w + not_right, part.h + not_down);
+                hor = enc.half.hor + half + (go_down ? 0 : stride);
+                ver = enc.half.ver + half + not_right;
+                diag = enc.half.diag + half;
+            } else {
+                filter_half_pels(f - (go_down ? 0 : stride) - not_right, stride, &fraction.half[0][0], &fraction.half[1][0],
+                    &fraction.half[2][0], 16, 16, not_down, not_right);
+            }
+            p = vertical ? ver : hor;
+            s = vertical ? hor : ver;
+            d = diag;
+            var sum: v128[8];
+            var low: v128[8];
+            if part.w == 16 {
+                fraction_sums(&sum[0], inp, f, p, s, d, stride, half_stride, 16, 8);
+                if part.h == 16 {
+                    fraction_sums(&low[0], inp + 128, f + 8 * stride, p + 8 * half_stride, s + 8 * half_stride,
+                        d + 8 * half_stride, stride, half_stride, 16, 8);
+                    for (var i = 0; i < 7; i++) {
+                        fraction.sads[i] = pack_sads(sum[i], low[i]);
+                        sum[i] = i16x8_add(sum[i], low[i]);
+                    }
+                    sum[7] = sum[6];
+                    fraction.key = key;
+                }
+            } else {
+                fraction_sums(&sum[0], inp, f, p, s, d, stride, half_stride, 8, part.h);
+            }
+            v128_store(&sad[0], sum_each_of_4(sum[0], sum[1], sum[2], sum[3]));
+            v128_store(&sad[4], sum_each_of_4(sum[4], sum[5], sum[6], sum[7]));
+        }
+
+        // The first of the cheapest: the position in the order goes into the low bits. The order is p2 + s0, p1 + s0,
+        // p0 + s2, p0 + s1, p1 + s1, p2 + s2, p2 + s1. Two vectors hold the seven candidates; the eighth lane cannot
+        // win.
+        var lambda_v = i32x4_splat(lambda);
+        var bits_lo = i32x4_add(i32x4_shuffle(primary, primary, 2, 1, 0, 0), i32x4_shuffle(secondary, secondary, 0, 0, 2, 1));
+        var bits_hi = i32x4_add(i32x4_shuffle(primary, primary, 1, 2, 2, 2), i32x4_shuffle(secondary, secondary, 1, 2, 1, 1));
+        var try_lo = i32x4_add(i32x4_shl(i32x4_add(v128_load(&sad[0]), i32x4_shr(i32x4_mul(bits_lo, lambda_v), 4)), 3), i32x4_make(1, 2, 3, 4));
+        var try_hi = i32x4_add(i32x4_shl(i32x4_add(v128_load(&sad[4]), i32x4_shr(i32x4_mul(bits_hi, lambda_v), 4)), 3), i32x4_make(5, 6, 7, 0));
+        try_hi = i32x4_replace_lane(try_hi, 3, 2147483647);  // sad[7] may never have been written
+        var tries = i32x4_min(try_lo, try_hi);
+        tries = i32x4_min(tries, i32x4_shuffle(tries, tries, 2, 3, 0, 1));
+        tries = i32x4_min(tries, i32x4_shuffle(tries, tries, 1, 0, 3, 2));
+        var best = min(min_sad * 8, i32x4_extract_lane(tries, 0));
+
+        var w = &winner[best & 7][0];
+        var step_in_x: i32 = w[vertical ? 1 : 0];
+        var step_in_y: i32 = w[vertical ? 0 : 1];
+        *mv = point(mx + dx * step_in_x, my + dy * step_in_y);
+        if !partitions {
+            var samples: Pixel*[4];
+            samples[0] = f;
+            samples[1] = p;
+            samples[2] = s;
+            samples[3] = d;
+            fraction.a = samples[w[2]];
+            fraction.b = samples[w[3]];
+            fraction.a_stride = w[2] != 0 ? 16 : enc.ref.stride[0];
+        }
+        min_sad = best >> 3;
+    }
+    return min_sad;
+}
+
+// Motion search of the scalar build
+
+var dir2mv: Point[4] = {{4, 0}, {-4, 0}, {0, 4}, {0, -4}};
+
+// Whole-pixel search with a small diamond that moves as soon as it finds a better point, then the fractional search
+fn me_search_diamond(enc: Encoder*, ref: Pixel*, b: Pixel*, rowbytes: i32, mv: Point*,
+    range: Rectangle*, qp: i32, mv_pred: Point, min_sad_start: i32, wh: Point, scratch: Pixel*, ppbest: Pixel**,
+    store_bytes: i32): i32 {
+    // cache map           cache moves
+    //      3              0   x->1
+    //      *              1   x->0
+    //  1 * x * 0          2   x->3
+    //      *              3   x->2
+    //      2                   ^1
+
+    //   cache double moves:
+    //           prev               prev
+    //      x ->   0   ->   3   ==>   3   =>   1
+    //      x ->   0   ->   2   ==>   2   =>   1
+    //      x ->   0   ->   0   ==>   0   =>   1
+    //      x ->   0   ->   1   - impossible
+    //   prev SAD(n) is (n+4)
+    //
+    // 0xFFFF marks an unknown cost, and known costs are kept to 16 bits.
+    var cache: u16[8];
+    var min_sad = min_sad_start;
+    var cost = 0;
+
+    loop {
+        var dir = 0;                // start with direction dir2mv[0]
+        var cloop = 4;              // try 4 directions
+        var dir_prev = -1;          // not yet moved
+
+        // Reset the cache of costs
+        for (var i = 0; i < 8; i++) {
+            cache[i] = 0xFFFF;
+        }
+
+        // 1. Whole-pixel search: the center moves as soon as a new minimum is found
+        loop {
+            // Try the next point, unless it is out of range
+            var v = mv_add(*mv, dir2mv[dir]);
+            if mv_in_rect(v, range) && cache[dir] == 0xFFFF {
+                cost = sad_mb_wh(ref + ((convert(i32, v.y) * rowbytes + v.x) >> 2), rowbytes, b, wh);
+                cost += me_mv_cost(v, mv_pred, qp);
+                cache[dir] = wrap_u16(cost);
+                if cost < min_sad {
+                    // This point is better than the center: move there and continue
+                    var corner = -1;
+                    if dir_prev >= 0 {                      // moved before
+                        corner = cache[4 + dir];            // keep the cost that the next iteration can use
+                    }                                       // see "cache double moves" above
+                    cache[4] = cache[0];                    // the current cache becomes the previous one
+                    cache[5] = cache[1];
+                    cache[6] = cache[2];
+                    cache[7] = cache[3];
+                    cache[0] = 0xFFFF;                      // reset the current cache
+                    cache[1] = 0xFFFF;
+                    cache[2] = 0xFFFF;
+                    cache[3] = 0xFFFF;
+                    if dir_prev >= 0 {                      // moved before
+                        cache[dir_prev ^ 1] = wrap_u16(corner); // one cost is known from the previous iteration
+                    }                                       // see "cache double moves" above
+                    cache[dir ^ 1] = wrap_u16(min_sad);     // the previous center becomes a neighbor
+                    dir_prev = dir;                         // keep this direction
+                    dir--;                                  // start the next iteration with the same direction
+                    cloop = 4 + 1;                          // and try 4 directions (one more for this iteration)
+                    *mv = v;                                // the best point so far
+                    min_sad = cost;                         // and its cost
+                }
+            }
+            dir = (dir + 1) & 3;                            // next direction
+            cloop--;
+            if cloop == 0 {
+                break;
+            }
+        }
+
+        // 2. Optional: try a diagonal step
+        var primary_dir = cache[3] >= cache[2] ? 2 : 3;
+        var secondary_dir = cache[1] >= cache[0] ? 0 : 1;
+        if cache[primary_dir] < cache[secondary_dir] {
+            var swap = secondary_dir;
+            secondary_dir = primary_dir;
+            primary_dir = swap;
+        }
+        var v = mv_add(dir2mv[secondary_dir], dir2mv[primary_dir]);
+        v = mv_add(*mv, v);
+        if mv_in_rect(v, range) {
+            cost = sad_mb_wh(ref + ((convert(i32, v.y) * rowbytes + v.x) >> 2), rowbytes, b, wh);
+            cost += me_mv_cost(v, mv_pred, qp);
+            if cost < min_sad {
+                *mv = v;
+                min_sad = cost;
+                continue;
+            }
+        }
+        break;
+    }
+
+    interpolate_luma(ref, rowbytes, *mv, wh, scratch);    // whole pixels: a copy
+    *ppbest = scratch;
+
+    // 3. Fractional search
+    var speed = enc.run_param.encode_speed;
+    if speed < 10 && min_sad >= convert(i32, g_good_cost[speed]) * g_skip_thr_inter[enc.rc.qp] &&
+        mv_in_rect(*mv, &enc.frame.mv_qpel_limit) {
+        var vbest = *mv;
+        var pbest = scratch;
+        var hpel = scratch + store_bytes;
+        var hpel1 = scratch + (store_bytes == 8 ? 256 : 2 * store_bytes);
+        var hpel2 = hpel1 + store_bytes;
+
+        var minsad1: u32 = cache[1];
+        var minsad2: u32 = cache[3];
+        var secondary_qpel = point(-1, 0);
+        var primary_qpel = point(0, -1);
+        if cache[3] >= cache[2] {
+            primary_qpel = point(0, 1);
+            minsad2 = cache[2];
+        }
+        if cache[1] >= cache[0] {
+            secondary_qpel = point(1, 0);
+            minsad1 = cache[0];
+        }
+
+        if minsad2 > minsad1 {
+            var swap = secondary_qpel;
+            secondary_qpel = primary_qpel;
+            primary_qpel = swap;
+        }
+
+        //     ============> primary
+        //     |00 01 02
+        //     |10 11 12
+        //     |20    22
+        //     V
+        //     secondary
+        var vdiag = mv_add(primary_qpel, secondary_qpel);
+
+        for (var i = 0; i < 7; i++) {
+            var ptest: Pixel*;
+            var v: Point;
+            if i == 0 {
+                // 02 = primary half-pel sample
+                v = mv_add(*mv, mv_add(primary_qpel, primary_qpel));
+                ptest = hpel1;
+                interpolate_luma(ref, rowbytes, v, wh, ptest);
+            } else if i == 1 {
+                // 01 = (00 + 02)/2
+                v = mv_add(*mv, primary_qpel);
+                ptest = hpel;
+                qpel_average_wh_align(scratch, hpel1, ptest, wh);
+            } else if i == 2 {
+                // 20 = secondary half-pel sample
+                v = mv_add(*mv, mv_add(secondary_qpel, secondary_qpel));
+                ptest = hpel2;
+                interpolate_luma(ref, rowbytes, v, wh, ptest);
+            } else if i == 3 {
+                // 10 = (00 + 20)/2
+                hpel = scratch + store_bytes;
+                if pbest == hpel {
+                    hpel = scratch;
+                }
+                v = mv_add(*mv, secondary_qpel);
+                ptest = hpel;
+                qpel_average_wh_align(scratch, hpel2, ptest, wh);
+            } else if i == 4 {
+                // 11 = (02 + 20)/2
+                hpel = scratch + store_bytes;
+                if pbest == hpel {
+                    hpel = scratch;
+                }
+                v = mv_add(*mv, vdiag);
+                ptest = hpel;
+                qpel_average_wh_align(hpel1, hpel2, ptest, wh);
+            } else if i == 5 {
+                // 22 = diagonal half-pel sample
+                if pbest == hpel2 {
+                    hpel2 = scratch;
+                    hpel = scratch + store_bytes;
+                }
+                v = mv_add(*mv, mv_add(vdiag, vdiag));
+                ptest = hpel2;
+                interpolate_luma(ref, rowbytes, v, wh, ptest);
+            } else {
+                // 12 = (02 + 22)/2
+                hpel = scratch + store_bytes;
+                if pbest == hpel {
+                    hpel = scratch;
+                }
+                v = mv_add(*mv, mv_add(primary_qpel, vdiag));
+                ptest = hpel;
+                qpel_average_wh_align(hpel2, hpel1, ptest, wh);
+            }
+
+            var sad_test = sad_mb_wh(ptest, 16, b, wh) + me_mv_cost(v, mv_pred, qp);
+            if sad_test < min_sad {
+                min_sad = sad_test;
+                vbest = v;
+                pbest = ptest;
+            }
+        }
+
+        *mv = vbest;
+        *ppbest = pbest;
+    }
+    return min_sad;
+}
+
+// Limits the start and the range of a motion search
+fn me_mv_set_range(pnt: Point*, range: Rectangle*, mv_limit: Rectangle*, mbx: i32, mby: i32): void {
+    // Clip the start
+    var r = *mv_limit;
+    r.tl.x = wrap_i16(max(convert(i32, r.tl.x), mbx - MV_MAX_X * 4));
+    r.br.x = wrap_i16(min(convert(i32, r.br.x), mbx + MV_MAX_X * 4));
+    r.tl.y = wrap_i16(max(convert(i32, r.tl.y), mby - 63 * 4));
+    r.br.y = wrap_i16(min(convert(i32, r.br.y), mby + 63 * 4));
+    mv_clip(pnt, &r);
+    range.tl = mv_add(*pnt, point(-MV_RANGE * 4, -MV_RANGE * 4));
+    range.br = point(min(convert(i32, pnt.x) + MV_RANGE * 4, 32767), min(convert(i32, pnt.y) + MV_RANGE * 4, 32767));
+    // Clip the range
+    mv_clip(&range.tl, &r);
+    mv_clip(&range.br, &r);
+}
+
+// Vectors of the previous picture: at the same place, and to the lower right, where this one has none yet.
+// Speeds 0, 1, 2 and 10 do without, because their output is promised to stay the same between versions.
+fn temporal_candidates(enc: Encoder*, mv_cand: Point*): i32 {
+    var before = enc.mv_before + enc.mb.num;
+    if enc.run_param.encode_speed < 3 || enc.run_param.encode_speed > 9 {
+        return 0;
+    }
+    mv_cand[0] = before[0];
+    if enc.mb.x + 1 == enc.frame.nmbx || enc.mb.y + 1 == enc.frame.nmby {
+        return 1;
+    }
+    mv_cand[1] = before[enc.frame.nmbx + 1];
+    return 2;
+}
+
+// Rounds the start vectors to whole pixels and removes duplicates; returns how many are left. SIMD version.
+// (It misses some duplicates from 11 candidates on: in its bitmask, candidates 8 to 11 take two bits each. The encoder
+// never has more than 10: 1 skip, 1 predicted, at most 4 neighbors in the interior or 3 plus 1 on an edge, 2 of the
+// previous picture and 2 clusters. A duplicate would not change the result either.)
+fn me_mv_refine_cand_simd(p: Point*, n: i32): i32 {
+    // Without branches, as nothing about these comparisons is predictable
+    var one = i16x8_const_splat(1);
+    var mask = i16x8_const_splat(~3);
+    var v0 = v128_and(i16x8_add(v128_load(p), one), mask);
+    v128_store(p, v0);
+    var v1 = v128_and(i16x8_add(v128_load(&p[4]), one), mask);
+    v128_store(&p[4], v1);
+    var v2 = v128_and(i16x8_add(v128_load(&p[8]), one), mask);
+    v128_store(&p[8], v2);
+    var k = 1;
+    for (var j = 1; j < n; j++) {
+        var mv = point_get(&p[j]);                                  // packed
+        var same = i32x4_splat(bits(i32, mv));
+        var lo = i16x8_narrow_i32x4(i32x4_eq(v0, same), i32x4_eq(v1, same));
+        var equal = i8x16_bitmask(i8x16_narrow_i16x8(lo, i32x4_eq(v2, same)));
+        point_set(&p[k], mv);                                       // k <= j
+        // New unless an earlier one is the same
+        k += (equal & ((convert(u32, 1) << convert(u32, j)) - 1)) == 0 ? 1 : 0;
+    }
+    return k;
+}
+
+// Scalar version
+fn me_mv_refine_cand_plain(p: Point*, n: i32): i32 {
+    p[0] = mv_round_qpel(p[0]);
+    var k = 1;
+    for (var j = 1; j < n; j++) {
+        var mv = mv_round_qpel(p[j]);
+        var i = 0;
+        while i < k && !mv_equal(mv, p[i]) {
+            i++;
+        }
+        if i == k {
+            p[k] = mv;
+            k++;
+        }
+    }
+    return k;
+}
+
+// Chooses the partitions to try (16x8, 8x16, 8x8) from the SADs of the four 8x8 blocks
+fn mb_inter_partition(sad: i32*, mode: i32*): void {
+    //  slope
+    //      |[ 1  1]| _ |[ 1 -1]|
+    //      |[-1 -1]|   |[ 1 -1]|
+    //      indicates v/h gradient: big negative = vertical prediction; big positive = horizontal
+    //
+    //  skew
+    //      |[ 1  0]| _ |[ 0 -1]|
+    //      |[ 0 -1]|   |[ 1  0]|
+    //      indicates diagonal gradient: big negative = diagonal down right
+    var p00 = sad[0];
+    var p01 = sad[1];
+    var p10 = sad[2];
+    var p11 = sad[3];
+    var sum = p00 + p01 + p10 + p11;
+    var slope = abs((p00 - p10) + (p01 - p11)) - abs((p00 - p01) + (p10 - p11));
+    var skew = abs(p11 - p00) - abs(p10 - p01);
+
+    if slope > (sum >> 4) {
+        mode[1] = 1;    // try 8x16 partition
+    }
+    if slope < -(sum >> 4) {
+        mode[2] = 1;    // try 16x8 partition
+    }
+    if abs(skew) > (sum >> 4) && abs(slope) <= (sum >> 4) {
+        mode[3] = 1;    // try 8x8 partition
+    }
+}
+
+// Squared length of a vector
+fn mv_norm2(p: Point): i32 {
+    return convert(i32, p.x) * p.x + convert(i32, p.y) * p.y;
+}
+
+// Moves a running mean of vectors towards p by 1/64
+fn mv_smooth(smth: Point*, p: Point): void {
+    smth.x = wrap_i16((63 * convert(i32, smth.x) + p.x + 32) >> 6);
+    smth.y = wrap_i16((63 * convert(i32, smth.y) + p.y + 32) >> 6);
+}
+
+// Keeps the means of the short and of the long vectors, which are start vectors for the next searches
+fn mv_clusters_update(enc: Encoder*, mv: Point): void {
+    var mv_norm = mv_norm2(mv);
+    var n0 = mv_norm2(enc.mv_clusters[0]);
+    var n1 = mv_norm2(enc.mv_clusters[1]);
+    if mv_norm < n1 {
+        // Shorter than the mean of the long vectors
+        mv_smooth(&enc.mv_clusters[0], mv);
+    }
+    if mv_norm >= n0 {
+        // Longer than the mean of the short vectors
+        mv_smooth(&enc.mv_clusters[1], mv);
+    }
+}
+
+// Inter mode decision
+
+// Chooses skip or an inter macroblock, its partitions and their vectors
+fn inter_choose_mode(enc: Encoder*): void {
+    comptime if HME_SIMD {
+        inter_choose_mode_simd(enc);
+    } else {
+        inter_choose_mode_plain(enc);
+    }
+}
+
+// Bits of the macroblock type
+fn nbits_of_type(mb_type: i32): i32 {
+    return mb_type == 0 ? 1 : mb_type == 3 ? 12 : 4;
+}
+
+// Partitions worth a search, from the SADs of the four blocks. Same as mb_inter_partition.
+[optimize(OptimizeAlwaysInline)]
+fn vote_partitions(sads: u64, mode: i32*): void {
+    var p00 = block_sad(sads, 0);
+    var p01 = block_sad(sads, 1);
+    var p10 = block_sad(sads, 2);
+    var p11 = block_sad(sads, 3);
+    var limit = (p00 + p01 + p10 + p11) >> 4;
+    var slope = abs(p00 + p01 - p10 - p11) - abs(p00 + p10 - p01 - p11);
+    var skew = abs(p11 - p00) - abs(p10 - p01);
+    mode[1] |= slope > limit ? 1 : 0;
+    mode[2] |= slope < -limit ? 1 : 0;
+    mode[3] |= abs(skew) > limit && abs(slope) <= limit ? 1 : 0;
+}
+
+// The start of a search: whole pixels, within reach of the macroblock
+[optimize(OptimizeAlwaysInline)]
+fn clip_start(enc: Encoder*, mv: Point, part_y: i32): Point {
+    var mbx = enc.mb.x * 64;
+    var mby = enc.mb.y * 64 + part_y * 4;
+    comptime if HME_SIMD {
+        // x and y at once: lanes x, y of the lower and the upper bounds
+        var corners = i32x4_load16x4(bits(i16*, &enc.frame.mv_limit));  // tl.x tl.y br.x br.y
+        var mb_range = i32x4_add(i32x4_make(mbx, mby, mbx, mby), i32x4_make(-MV_MAX_X * 4, -63 * 4, MV_MAX_X * 4, 63 * 4));
+        var bounds = i32x4_shuffle(i32x4_max(corners, mb_range), i32x4_min(corners, mb_range), 0, 1, 6, 7);
+        var v = i32x4_min(i32x4_max(i32x4_make(mv.x, mv.y, 0, 0), bounds), i32x4_shuffle(bounds, bounds, 2, 3, 2, 3));
+        return point(i32x4_extract_lane(v, 0), i32x4_extract_lane(v, 1));
+    } else {
+        var limit = enc.frame.mv_limit;
+        return point(min(max(convert(i32, mv.x), max(convert(i32, limit.tl.x), mbx - MV_MAX_X * 4)), min(convert(i32, limit.br.x), mbx + MV_MAX_X * 4)),
+                     min(max(convert(i32, mv.y), max(convert(i32, limit.tl.y), mby - 63 * 4)), min(convert(i32, limit.br.y), mby + 63 * 4)));
+    }
+}
+
+fn search_macroblock(enc: Encoder*, mv: Point*, mv_pred: Point, min_sad: i32, fraction: FractionalSearch*, partitions: bool): i32 {
+    var whole: SearchPart = {x: 0, y: 0, w: 16, h: 16, mask: ~convert(u64, 0)};
+    return partitions ? search_part(enc, &whole, mv, mv_pred, min_sad, fraction, true) : search_part(enc, &whole, mv, mv_pred, min_sad, fraction, false);
+}
+
+var masks_of_type: u64[4] = {18446744073709551615, 0xFFFFFFFF, 0x0000FFFF0000FFFF, 0xFFFF};  // every bit first
+
+// Searches the partitions that the SADs suggest and keeps the cheapest kind, if that beats the skip prediction too
+fn choose_partition(enc: Encoder*, preferred: i32*, sad_skip: i32, fraction: FractionalSearch*): void {
+    var lambda: i32 = g_lambda_q4[enc.rc.qp];
+    var lambda_mv: i32 = g_lambda_mv_q4[enc.rc.qp];
+    var least = mul_lambda(2, lambda_mv);                       // of any vector
+    var origin = point(enc.mb.x * 64, enc.mb.y * 64);
+    var limit = min(enc.mb.cost - 1, sad_skip);
+    var ctx: Point[12];
+    me_mv_medianpredictor_save_ctx(enc, &ctx[0]);
+    for (var type = 1; type < 4; type++) {
+        var w = (type & 2) != 0 ? 8 : 16;
+        var h = (type & 1) != 0 ? 8 : 16;
+        var count = type == 3 ? 4 : 2;
+        var mvs: Point[4];
+        var mvds: Point[4];
+        var cost = mul_lambda(nbits_of_type(type), lambda);
+        if preferred[type] == 0 {
+            continue;
+        }
+        // Costs only grow, so that a kind is out as soon as it exceeds the limit
+        var i = 0;
+        while i < count && cost + (count - i) * least <= limit {
+            var part: SearchPart = {
+                x: type == 1 ? 0 : (i & 1) * 8,
+                y: type == 2 ? 0 : type == 1 ? i * 8 : (i >> 1) * 8,
+                w: w,
+                h: h,
+                mask: masks_of_type[type] << convert(u64, bits(u32, type == 1 ? 32 * i : 16 * i)),  // (no range check)
+            };
+            var mv_pred = me_mv_medianpredictor_get(enc, point(part.x, part.y), point(w, h));
+            var pred = mv_add(mv_pred, origin);
+            var mv = clip_start(enc, mv_round_qpel(pred), part.y);
+            var bits = bits_se(convert(i32, mv.x) - pred.x) + bits_se(convert(i32, mv.y) - pred.y);
+            cost += search_part(enc, &part, &mv, pred, masked_sad(sads_at(enc, mv.x, mv.y), part.mask) + mul_lambda(bits, lambda_mv),
+                fraction, true);
+            mvs[i] = mv_sub(mv, origin);
+            mvds[i] = mv_sub(mvs[i], mv_pred);
+            me_mv_medianpredictor_put(enc, part.x >> 2, part.y >> 2, w >> 2, h >> 2, mvs[i]);
+            i++;
+        }
+        me_mv_medianpredictor_restore_ctx(enc, &ctx[0]);
+        if i == count && cost <= limit {
+            enc.mb.cost = cost;
+            limit = cost - 1;
+            enc.mb.type = type;
+            for (var k = 0; k < count; k++) {
+                enc.mb.mv[k] = mvs[k];
+                enc.mb.mvd[k] = mvds[k];
+            }
+        }
+    }
+}
+
+// SIMD version
+[optimize(OptimizeNoInline)]
+fn inter_choose_mode_simd(enc: Encoder*): void {
+    var partitions = enc.run_param.encode_speed < 1;     // enable 8x16, 16x8 and 8x8 partitions
+    var lambda_mv: i32 = g_lambda_mv_q4[enc.rc.qp];
+    var origin = point(enc.mb.x * 64, enc.mb.y * 64);
+    var mv_pred = me_mv_medianpredictor_get_skip(enc);
+    var mv_skip = enc.mb.mv_skip_pred;
+    var mv_skip_a = mv_add(mv_skip, origin);
+    var preferred: i32[4] = {1, 0, 0, 0};
+    // me_mv_refine_cand_simd reads 12 and ignores those beyond ncand. They are zeroed, because an
+    // optimizer may assume anything about lanes that were never written. Only those 12, with three vector stores:
+    // `= default` for all 20 became a memory.fill, which some runtimes run as a slow call, once per macroblock.
+    var mv_cand: Point[MAX_MV_CAND];
+    v128_store(&mv_cand[0], i64x2_const_splat(0));
+    v128_store(&mv_cand[4], i64x2_const_splat(0));
+    v128_store(&mv_cand[8], i64x2_const_splat(0));
+    var mv_best = point(MV_NA, 0);
+    var mv: Point;
+    var sad_skip = 0x7FFFFFFF;
+    var cost_skip = 0x7FFFFFFF;
+    var cost_best = 0x7FFFFFFF;
+    var j = 0;
+    var ncand = 0;
+    var skip_whole = false;                         // a whole-pixel skip prediction is copied only if used
+    var fraction: FractionalSearch;
+    fraction.key = ~convert(u64, 0);
+
+    if enc.speed.disable_deblock == 0 {
+        for (var i = 0; i < 4; i++) {
+            enc.df.df_mv[4 + 5 * i] = enc.mv_pred[i];
+            enc.df.df_mv[i] = enc.mv_pred[8 + 4 * enc.mb.x + i];
+        }
+    }
+
+    // Try to skip
+    if mv_in_rect(mv_skip_a, &enc.frame.mv_qpel_limit) {
+        var threshold: i32 = g_skip_thr_inter[enc.rc.qp];
+        var skip_pred = &enc.scratch.mb_pix_skip[0];
+        var sads: u64;
+        skip_whole = ((convert(i32, mv_skip_a.x) | mv_skip_a.y) & 3) == 0;
+        if skip_whole {
+            sads = sads_for_vector(enc, mv_skip_a.x, mv_skip_a.y, partitions);
+        } else {
+            predict_luma_16x16(enc, mv_skip_a, partitions, skip_pred);
+            sads = pack_sads(simd_sad.sad_lanes_16x8(&enc.scratch.mb_pix_inp[0], 16, skip_pred), simd_sad.sad_lanes_16x8(&enc.scratch.mb_pix_inp[128], 16, skip_pred + 128));
+        }
+        sad_skip = masked_sad(sads, ~convert(u64, 0));
+
+        if max(max(block_sad(sads, 0), block_sad(sads, 1)), max(block_sad(sads, 2), block_sad(sads, 3))) < threshold {
+            enc.ptest = &enc.scratch.mb_pix_store[0];
+            enc.pbest = skip_pred;
+            enc.mb.type = -1;
+            enc.mb.mv[0] = mv_skip;
+            enc.mb.cost = 0;
+            interpolate_chroma_simd(enc, mv_skip_a);
+
+            // The chroma difference must not be too big either
+            var uv = 1;
+            while uv <= 2 {
+                var pix_mb_uv = mb_input_chroma(enc, uv);
+                var inp_stride = enc.inp.stride[uv];
+
+                if enc.frame.cropping_flag != 0 && ((enc.mb.x + 1) * 16 > enc.param.width || (enc.mb.y + 1) * 16 > enc.param.height) {
+                    // Do not read beyond the picture: copy the macroblock
+                    var local = &enc.scratch.mb_pix_store[256];
+                    pix_copy_cropped_mb(local, 8, pix_mb_uv, enc.inp.stride[uv],
+                        min(8, enc.param.width / 2 - enc.mb.x * 8),
+                        min(8, enc.param.height / 2 - enc.mb.y * 8));
+                    pix_mb_uv = local;
+                    inp_stride = 8;
+                }
+
+                if sad_mb_wh(pix_mb_uv, inp_stride, enc.ptest + (uv - 1) * 8, point(8, 8)) >= threshold {
+                    break;
+                }
+                uv++;
+            }
+            if uv == 3 {
+                if skip_whole {
+                    predict_luma_16x16(enc, mv_skip_a, partitions, skip_pred);
+                }
+                return;
+            }
+        }
+
+        if partitions {
+            vote_partitions(sads, &preferred[0]);
+        }
+
+        // Too different for a skip. Its vector is a start vector of the search
+        mv_best = mv_round_qpel(mv_skip);
+        mv_cand[ncand] = mv_best;
+        ncand++;
+        if skip_whole {
+            cost_skip = sad_skip + me_mv_cost(mv_skip, mv_pred, enc.rc.qp);
+            cost_best = cost_skip;
+            j = 1;
+        }
+    }
+
+    mv_cand[ncand] = mv_pred;
+    ncand++;
+    ncand += me_mv_medianpredictor_get_cand(enc, &mv_cand[ncand]);
+    if enc.mb.x <= 0 {
+        mv_cand[ncand] = point(8 * 4, 0);
+        ncand++;
+    }
+    if enc.mb.y <= 0 {
+        mv_cand[ncand] = point(0, 8 * 4);
+        ncand++;
+    }
+    ncand += temporal_candidates(enc, &mv_cand[ncand]);
+    mv_cand[ncand] = enc.mv_clusters[0];
+    ncand++;
+    mv_cand[ncand] = enc.mv_clusters[1];
+    ncand++;
+    ncand = me_mv_refine_cand_simd(&mv_cand[0], ncand);
+
+    while j < ncand {
+        mv = mv_add(mv_cand[j], origin);
+        if mv_in_rect(mv, &enc.frame.mv_limit) {
+            var cost = mul_lambda(bits_se(convert(i32, mv_cand[j].x) - mv_pred.x) + bits_se(convert(i32, mv_cand[j].y) - mv_pred.y), lambda_mv);
+            var sad = 0;
+            var measured = true;
+            if partitions {
+                var sads = sads_at(enc, mv.x, mv.y);
+                vote_partitions(sads, &preferred[0]);
+                sad = masked_sad(sads, ~convert(u64, 0));
+            } else if cost >= cost_best {
+                // cannot win, whatever its SAD is
+                measured = false;
+            } else {
+                sad = sad_at(enc, mv.x, mv.y);
+            }
+            if measured {
+                mv_best = sad + cost < cost_best ? mv_cand[j] : mv_best;
+                cost_best = min(cost_best, sad + cost);
+            }
+        }
+        j++;
+    }
+
+    if cost_best == 0x7FFFFFFF {
+        // All candidates are out of reach. This sum overflows on purpose: nothing then beats the clipped start, which
+        // is what the scalar version does.
+        cost_best = bits(i32, convert(u32, 0x7FFFFFFF) + bits(u32, me_mv_cost(mv_best, mv_pred, enc.rc.qp)));
+    }
+    mv = clip_start(enc, mv_add(mv_best, origin), 0);
+    enc.mb.type = 0;
+    enc.mb.cost = mul_lambda(1, g_lambda_q4[enc.rc.qp]) +
+        search_macroblock(enc, &mv, mv_add(mv_pred, origin), cost_best, &fraction, partitions);
+    enc.mb.mv[0] = mv_sub(mv, origin);
+    enc.mb.mvd[0] = mv_sub(enc.mb.mv[0], mv_pred);
+    if partitions {
+        choose_partition(enc, &preferred[0], sad_skip, &fraction);
+    }
+
+    enc.ptest = &enc.scratch.mb_pix_store[256];
+    if enc.mb.cost > sad_skip {
+        enc.mb.type = 0;
+        enc.mb.cost = sad_skip + me_mv_cost(mv_skip, mv_pred, enc.rc.qp);
+        enc.mb.mv[0] = mv_skip;
+        enc.mb.mvd[0] = mv_sub(mv_skip, mv_pred);
+        if skip_whole {
+            predict_luma_16x16(enc, mv_skip_a, partitions, &enc.scratch.mb_pix_skip[0]);
+        }
+        enc.pbest = &enc.scratch.mb_pix_skip[0];
+        return;
+    }
+    enc.pbest = &enc.scratch.mb_pix_store[0];
+    if !partitions {
+        var stride = enc.ref.stride[0];
+        var whole = enc.ref.yuv[0] + (convert(i32, mv.y) >> 2) * stride + (convert(i32, mv.x) >> 2);
+        if ((convert(i32, mv.x) | mv.y) & 3) != 0 {
+            average_blocks(enc.pbest, fraction.a, fraction.a_stride, fraction.b, 16, 16, 16);
+        } else {
+            average_blocks(enc.pbest, whole, stride, whole, stride, 16, 16);
+        }
+    } else {
+        var w = (enc.mb.type & 2) != 0 ? 8 : 16;
+        var h = (enc.mb.type & 1) != 0 ? 8 : 16;
+        var parts = (w == 8 ? 2 : 1) * (h == 8 ? 2 : 1);
+        for (var i = 0; i < parts; i++) {
+            predict_luma(enc, mv_add(enc.mb.mv[i], origin), w == 8 ? (i & 1) * 8 : 0, w == 16 ? i * 8 : (i >> 1) * 8, w, h, enc.pbest);
+        }
+    }
+}
+
+// Scalar version
+[optimize(OptimizeNoInline)]
+fn inter_choose_mode_plain(enc: Encoder*): void {
+    var prefered_modes: i32[4] = {1, 0, 0, 0};
+    var mv_cand: Point[MAX_MV_CAND];
+    var mv_pred_16x16 = me_mv_medianpredictor_get_skip(enc);
+    var mv_best = point(MV_NA, 0);
+
+    var sad = 0;
+    var sad_skip = 0x7FFFFFFF;
+    var sad_best = 0x7FFFFFFF;
+    var off = 0;
+    var j = 0;
+    var ncand = 0;
+    var cand_sad4: i32[4][MAX_MV_CAND];
+    var ref_yuv = enc.ref.yuv[0];
+    var ref_stride = enc.ref.stride[0];
+    var mv_cand_cost_best = 0;
+    var partitions = enc.run_param.encode_speed < 1;    // enable 8x16, 16x8 and 8x8 partitions
+    var skip_whole = false;                             // a whole-pixel skip prediction is copied only if used
+    var mv_skip = enc.mb.mv_skip_pred;
+    var mv_skip_a = mb_abs_mv(enc, mv_skip);
+
+    if enc.speed.disable_deblock == 0 {
+        for (var i = 0; i < 4; i++) {
+            enc.df.df_mv[4 + 5 * i] = enc.mv_pred[i];
+            enc.df.df_mv[i] = enc.mv_pred[8 + 4 * enc.mb.x + i];
+        }
+    }
+
+    // Try to skip
+    if mv_in_rect(mv_skip_a, &enc.frame.mv_qpel_limit) {
+        var sad4 = &cand_sad4[0][0];
+        skip_whole = ((convert(i32, mv_skip_a.x) | mv_skip_a.y) & 3) == 0;
+        if skip_whole {
+            off = (convert(i32, mv_skip_a.y) >> 2) * ref_stride + (convert(i32, mv_skip_a.x) >> 2);
+            sad_skip = sad_mb_8x8(ref_yuv + off, ref_stride, &enc.scratch.mb_pix_inp[0], sad4);
+        } else {
+            interpolate_luma(ref_yuv, ref_stride, mv_skip_a, point(16, 16), &enc.scratch.mb_pix_skip[0]);
+            sad_skip = sad_mb_8x8(&enc.scratch.mb_pix_inp[0], 16, &enc.scratch.mb_pix_skip[0], sad4);
+        }
+
+        if max(max(sad4[0], sad4[1]), max(sad4[2], sad4[3])) < g_skip_thr_inter[enc.rc.qp] {
+            enc.ptest = enc.pbest;
+            enc.pbest = &enc.scratch.mb_pix_skip[0];
+            enc.mb.type = -1;
+            enc.mb.mv[0] = mv_skip;
+            enc.mb.cost = 0;
+            interpolate_chroma_plain(enc, mv_skip_a);
+
+            // The chroma difference must not be too big either
+            var uv = 1;
+            while uv <= 2 {
+                var pred = enc.ptest + (uv - 1) * 8;
+                var pix_mb_uv = mb_input_chroma(enc, uv);
+                var inp_stride = enc.inp.stride[uv];
+
+                if enc.frame.cropping_flag != 0 && ((enc.mb.x + 1) * 16 > enc.param.width || (enc.mb.y + 1) * 16 > enc.param.height) {
+                    // Do not read beyond the picture: copy the macroblock. In the second buffer, because the first one
+                    // holds the prediction to compare with.
+                    var local = &enc.scratch.mb_pix_store[256];
+                    pix_copy_cropped_mb(local, 8, pix_mb_uv, enc.inp.stride[uv],
+                        min(8, enc.param.width / 2 - enc.mb.x * 8),
+                        min(8, enc.param.height / 2 - enc.mb.y * 8));
+                    pix_mb_uv = local;
+                    inp_stride = 8;
+                }
+
+                var sad_uv = sad_mb_wh(pix_mb_uv, inp_stride, pred, point(8, 8));
+                if sad_uv >= g_skip_thr_inter[enc.rc.qp] {
+                    break;
+                }
+                uv++;
+            }
+            if uv == 3 {
+                if skip_whole {
+                    interpolate_luma(ref_yuv, ref_stride, mv_skip_a, point(16, 16), &enc.scratch.mb_pix_skip[0]);
+                }
+                return;
+            }
+        }
+
+        if partitions {
+            mb_inter_partition(sad4, &prefered_modes[0]);
+        }
+
+        // Too different for a skip. Its vector is a start vector of the search
+        mv_best = mv_round_qpel(mv_skip);
+        mv_cand[ncand] = mv_best;
+        ncand++;
+        if ((convert(i32, mv_skip.x) | mv_skip.y) & 3) == 0 {
+            sad_best = sad_skip;
+            mv_cand_cost_best = me_mv_cost(mv_skip, mv_pred_16x16, enc.rc.qp);
+            j = 1;
+        }
+    }
+
+    mv_cand[ncand] = mv_pred_16x16;
+    ncand++;
+    ncand += me_mv_medianpredictor_get_cand(enc, &mv_cand[ncand]);
+
+    if enc.mb.x <= 0 {
+        mv_cand[ncand] = point(8 * 4, 0);
+        ncand++;
+    }
+    if enc.mb.y <= 0 {
+        mv_cand[ncand] = point(0, 8 * 4);
+        ncand++;
+    }
+
+    ncand += temporal_candidates(enc, &mv_cand[ncand]);
+    mv_cand[ncand] = enc.mv_clusters[0];
+    ncand++;
+    mv_cand[ncand] = enc.mv_clusters[1];
+    ncand++;
+
+    ncand = me_mv_refine_cand_plain(&mv_cand[0], ncand);
+
+    while j < ncand {
+        var mv = mb_abs_mv(enc, mv_cand[j]);
+        if mv_in_rect(mv, &enc.frame.mv_limit) {
+            var mv_cand_cost = me_mv_cost(mv_cand[j], mv_pred_16x16, enc.rc.qp);
+            // Otherwise it cannot win, whatever its SAD is
+            if partitions || mv_cand_cost < sad_best + mv_cand_cost_best {
+                var sad4 = &cand_sad4[j][0];
+                off = ((convert(i32, mv.y) + 0) >> 2) * ref_stride + ((convert(i32, mv.x) + 0) >> 2);
+                sad = sad_mb_8x8(ref_yuv + off, ref_stride, &enc.scratch.mb_pix_inp[0], sad4);
+
+                if partitions {
+                    mb_inter_partition(sad4, &prefered_modes[0]);
+                }
+
+                if sad + mv_cand_cost < sad_best + mv_cand_cost_best {
+                    mv_cand_cost_best = mv_cand_cost;
+                    sad_best = sad;
+                    mv_best = mv_cand[j];
+                }
+            }
+        }
+        j++;
+    }
+
+    sad_best += me_mv_cost(mv_best, mv_pred_16x16, enc.rc.qp);
+
+    if !partitions {
+        // What the general case below does for this one type
+        var range: Rectangle;
+        var store = &enc.scratch.mb_pix_store[0];
+        var out: Pixel* = null;
+        var mvabs = mb_abs_mv(enc, mv_best);
+        me_mv_set_range(&mvabs, &range, &enc.frame.mv_limit, enc.mb.x * 16 * 4, enc.mb.y * 16 * 4);
+        enc.mb.type = 0;
+        enc.mb.cost = mul_lambda(1, g_lambda_q4[enc.rc.qp]) + me_search_diamond(enc, ref_yuv, &enc.scratch.mb_pix_inp[0], ref_stride,
+            &mvabs, &range, enc.rc.qp, mb_abs_mv(enc, mv_pred_16x16), sad_best, point(16, 16), store, &out, 256);
+        enc.mb.mv[0] = mv_sub(mvabs, point(enc.mb.x * 16 * 4, enc.mb.y * 16 * 4));
+        enc.mb.mvd[0] = mv_sub(enc.mb.mv[0], mv_pred_16x16);
+        enc.pbest = out;
+        enc.ptest = out == store ? store + 256 : store;
+    } else {
+        var mvpred_ctx: Point[12];
+        var part_mv: Point[16][4];
+        var part_mvd: Point[16][4];
+        var store = &enc.scratch.mb_pix_store[0];
+        var pred_best = store;
+        var pred_test = store + 256;
+
+        me_mv_medianpredictor_save_ctx(enc, &mvpred_ctx[0]);
+        enc.mb.cost = 0xffffff;
+        for (var mb_type = 0; mb_type < 4; mb_type++) {
+            if prefered_modes[mb_type] == 0 {
+                continue;
+            }
+            var imv = 0;
+            var part_sad = mul_lambda(nbits_of_type(mb_type), g_lambda_q4[enc.rc.qp]);
+
+            var wh = point((mb_type & 2) != 0 ? 8 : 16, (mb_type & 1) != 0 ? 8 : 16);
+            var part = point(0, 0);
+            loop {
+                var range: Rectangle;
+                var diamond_out: Pixel* = null;
+                var mvabs = mb_abs_mv(enc, mv_best);
+                me_mv_set_range(&mvabs, &range, &enc.frame.mv_limit, enc.mb.x * 16 * 4, enc.mb.y * 16 * 4 + convert(i32, part.y) * 4);
+
+                var mv_pred = me_mv_medianpredictor_get(enc, part, wh);
+
+                if mb_type != 0 {
+                    mvabs = mv_round_qpel(mb_abs_mv(enc, mv_pred));
+                    me_mv_set_range(&mvabs, &range, &enc.frame.mv_limit, enc.mb.x * 16 * 4, enc.mb.y * 16 * 4 + convert(i32, part.y) * 4);
+                    off = ((convert(i32, mvabs.y) >> 2) + part.y) * ref_stride + ((convert(i32, mvabs.x) >> 2) + part.x);
+                    sad_best = sad_mb_wh(ref_yuv + off, ref_stride, &enc.scratch.mb_pix_inp[0] + convert(i32, part.y) * 16 + part.x, wh)
+                        + me_mv_cost(mvabs,
+                        mb_abs_mv(enc, mv_pred),
+                        enc.rc.qp);
+                }
+
+                part_sad += me_search_diamond(enc, ref_yuv + convert(i32, part.y) * ref_stride + part.x,
+                    &enc.scratch.mb_pix_inp[0] + convert(i32, part.y) * 16 + part.x, ref_stride, &mvabs, &range, enc.rc.qp,
+                    mb_abs_mv(enc, mv_pred), sad_best, wh,
+                    store, &diamond_out, mb_type != 0 ? (mb_type == 2 ? 8 : 128) : 256);
+
+                if mb_type == 0 {
+                    pred_test = diamond_out;
+                    if bits(usize, pred_test) < bits(usize, store + 2 * 256) {
+                        pred_best = pred_test == store ? store + 256 : store;
+                        store += 2 * 256;
+                    } else {
+                        pred_best = pred_test == store + 512 ? store + 512 + 256 : store + 512;
+                    }
+                } else {
+                    copy_8x8(pred_test + convert(i32, part.y) * 16 + part.x, 16, diamond_out);
+                    if mb_type < 3 {
+                        var part_off = (convert(i32, wh.x) >> 4) * 8 + (convert(i32, wh.y) >> 4) * 8 * 16;
+                        copy_8x8(pred_test + part_off + convert(i32, part.y) * 16 + part.x, 16, diamond_out + part_off);
+                    }
+                }
+
+                var mv = mv_sub(mvabs, point(enc.mb.x * 16 * 4, enc.mb.y * 16 * 4));
+
+                part_mvd[mb_type][imv] = mv_sub(mv, mv_pred);
+                part_mv[mb_type][imv] = mv;
+                imv++;
+
+                me_mv_medianpredictor_put(enc, convert(i32, part.x) >> 2, convert(i32, part.y) >> 2, convert(i32, wh.x) >> 2, convert(i32, wh.y) >> 2, mv);
+
+                part.x = (part.x + wh.x) & 15;
+                if part.x == 0 {
+                    part.y = (part.y + wh.y) & 15;
+                    if part.y == 0 {
+                        break;
+                    }
+                }
+            }
+
+            me_mv_medianpredictor_restore_ctx(enc, &mvpred_ctx[0]);
+
+            if part_sad < enc.mb.cost {
+                var swap = pred_best;
+                pred_best = pred_test;
+                pred_test = swap;
+                enc.mb.cost = part_sad;
+                enc.mb.type = mb_type;
+            }
+        }
+        enc.pbest = pred_best;
+        enc.ptest = pred_test;
+        copy(&enc.mb.mv[0], &part_mv[enc.mb.type][0], 16 * sizeof(Point));
+        copy(&enc.mb.mvd[0], &part_mvd[enc.mb.type][0], 16 * sizeof(Point));
+    }
+
+    if enc.mb.cost > sad_skip {
+        enc.mb.type = 0;
+        enc.mb.cost = sad_skip + me_mv_cost(mv_skip, mv_pred_16x16, enc.rc.qp);
+        enc.mb.mv[0] = mv_skip;
+        enc.mb.mvd[0] = mv_sub(mv_skip, mv_pred_16x16);
+
+        if skip_whole {
+            interpolate_luma(ref_yuv, ref_stride, mv_skip_a, point(16, 16), &enc.scratch.mb_pix_skip[0]);
+        }
+        enc.pbest = &enc.scratch.mb_pix_skip[0]; // chroma follows in mb_encode
+    }
+}

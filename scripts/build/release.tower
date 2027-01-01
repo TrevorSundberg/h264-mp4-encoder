@@ -1,0 +1,24 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Invoke the installed Tower command directly, without cmd.exe or a shell.
+// Every compilation uses the same release and the same project root.
+import tower;
+import system;
+import library.build_text;
+
+// The bootstrap resolves Tower's toolchain.json once. Children inherit the same locations.
+struct TowerRelease {
+    executable: u8*;
+    driver: u8*;
+    sdk: u8*;
+}
+
+fn release_open(release: TowerRelease*): void {
+    release.executable = environment("H264_TOWER_COMMAND", null);
+    release.driver = environment("H264_TOWER_DRIVER", null);
+    release.sdk = environment("H264_TOWER_SDK", null);
+    if release.executable == null || release.sdk == null { fail("run the build through scripts/build.mjs", null); }
+    if !file_exists(release.executable) || (release.driver != null && !file_exists(release.driver)) || !directory_exists(release.sdk) {
+        fail("incomplete Tower toolchain at ", release.executable);
+    }
+}

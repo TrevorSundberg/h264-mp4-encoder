@@ -1,0 +1,228 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import library.js.node;
+import library.js_async;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.package;
+import .support.browsers;
+import library.js.test_server;
+
+// What the browser test files share: the browser and server of a suite, its pages, and the
+// kinds of tests (page_test, source_test) of test/browser/suite.tower.
+
+struct Suite {
+    // "chrome", "edge", "firefox" or "webkit".
+    name: u8*;
+    browser: JsValue;
+    server: Server*;
+    // Whether the browser draws without a graphics card (support/browsers.tower).
+    is_software: bool;
+    // Colors a <video> shows may be off by this much.
+    tolerance: i32;
+}
+var suite: Suite = default;
+
+fn suite_is(name: u8*): bool { return suite.name != null && text_equal(suite.name, name); }
+
+// new RegExp(source, flags).test(String(value))
+fn regex_test(value: JsValue, source: u8*, flags: u8*): bool {
+    return js_new2("RegExp", js_text(source), js_text(flags)).call1("test", value).truthy();
+}
+
+// The mounts of the test server that every browser test file uses: the package, the pages,
+// their module (build/test/browser/page.wasm) and the Tower bridge (build/test/js).
+fn test_mounts(): JsValue {
+    return js_object()
+        .with("/package/", package_root())
+        .with("/page/", test_build_path("browser/page"))
+        .with("/build/", test_build_path("browser"))
+        .with("/tower/", test_build_path("js"));
+}
+
+// Construct the document before navigation so classic scripts run in parser
+// order. Only the test cases supply these paths.
+fn script_page(sources: JsValue): JsValue {
+    var tags = js_array();
+    for (var i: u32 = 0; i < sources.length(); i++) {
+        tags.push(fmt("<script src=\"{}\"></script>").v(sources.at(i)).js());
+    }
+    var file = test_build_path("browser/page/script.html");
+    var html = js_node_builtin("node:fs").call2("readFileSync", file, js_literal("utf8")).must();
+    var pages = suite.server.documents;
+    var path = fmt("/page/scripts-{}.html").v(pages.get("size")).js();
+    pages.call2("set", path, html.call2("replace", js_literal("<!-- scripts -->"), tags.call1("join", js_literal("\n")))).must();
+    return path;
+}
+
+// A page of the test server, whose errors are collected.
+struct Page { page: JsValue; errors: JsValue; closed: bool; }
+
+fn on_page_error(context: usize, error: JsValue): JsValue {
+    var page = bits(Page*, context);
+    if !page.closed { page.errors.push(error.to_string()); }
+    return js_undefined();
+}
+fn on_console(context: usize, message: JsValue): JsValue {
+    var page = bits(Page*, context);
+    if !page.closed && message.call0("type").equals("error") { page.errors.push(message.call0("text")); }
+    return js_undefined();
+}
+
+// () => window.ready as a function, for page.waitForFunction. Playwright evaluates a string
+// predicate with eval() again at every poll, which a strict Content-Security-Policy refuses
+// (Firefox: "call to eval() blocked by CSP"); a function's source is evaluated only once.
+fn page_ready(): JsValue {
+    var source: JsValue[1] = {js_literal("return window.ready")};
+    return js_global("Function").construct(&source[0], 1).must();
+}
+
+// Opens `path` of the suite's server and waits until the page is ready. Unless `allow_errors`,
+// nothing may have gone wrong by then.
+fn open_page(path: JsValue, allow_errors: bool): Page* {
+    var page = alloc(Page, 1);
+    page.closed = false;
+    page.page = wait(suite.browser.call0("newPage")).keep();
+    page.errors = js_array().keep();
+    page.page.call2("on", js_literal("pageerror"), js_function(on_page_error, bits(usize, page)));
+    page.page.call2("on", js_literal("console"), js_function(on_console, bits(usize, page)));
+    wait(page.page.call1("goto", fmt("{}{}").v(suite.server.origin).v(path).js()));
+    wait(page.page.call1("waitForFunction", page_ready()));
+    if !allow_errors { assert_deep_equal(page.errors, js_array(), js_undefined()); }
+    return page;
+}
+
+fn Page_close(page: Page*): void {
+    settle(page.page.call0("close"));
+    page.closed = true;
+    page.page.release();
+    page.errors.release();
+}
+
+// JavaScript source text of a value of plain data (undefined, null, booleans, numbers with NaN,
+// Infinity and -0, strings, arrays, objects with their undefined properties), so that an argument
+// reaches the page unchanged, which JSON would not do.
+fn js_source(value: JsValue): JsValue {
+    var type = value.type();
+    if type == JsType.Undefined { return js_literal("undefined"); }
+    if type == JsType.Number {
+        var number = value.number();
+        if !(number == number) { return js_literal("NaN"); }
+        if js_global("Object").call2("is", value, js_number(-0.0)).truthy() { return js_literal("-0"); }
+        return js_global("String").invoke1(value);
+    }
+    if type != JsType.Object || value.is_null() { return js_json(value); }
+    var parts = js_array();
+    if js_global("Array").call1("isArray", value).truthy() {
+        var count = value.length();
+        for (var i: u32 = 0; i < count; i++) { parts.push(js_source(value.at(i))); }
+        return fmt("[{}]").v(parts.call1("join", js_literal(","))).js();
+    }
+    var keys = js_global("Object").call1("keys", value);
+    var count = keys.length();
+    for (var i: u32 = 0; i < count; i++) {
+        var key = keys.at(i);
+        parts.push(fmt("{}:{}").j(key).v(js_source(value.get_key(key))).js());
+    }
+    return fmt("{{}}").v(parts.call1("join", js_literal(","))).js();
+}
+
+// Runs tower.NAME(argument) in the page and returns its result: the page functions are in
+// test/browser/page/*.tower. An exception in the page throws.
+fn Page_run(page: Page*, name: u8*, argument: JsValue): JsValue {
+    var call = fmt("tower.{}({})").s(name).v(argument.is_undefined() ? js_literal("") : js_source(argument));
+    return wait(page.page.call1("evaluate", call.js()));
+}
+
+// page.errors = page.errors.filter(text => !new RegExp(source, flags).test(text)), for messages
+// a browser writes about errors that a test causes on purpose.
+fn Page_forget_errors(page: Page*, source: u8*, flags: u8*): void {
+    var kept = js_array();
+    var count = page.errors.length();
+    for (var i: u32 = 0; i < count; i++) {
+        var text = page.errors.at(i);
+        if !regex_test(text, source, flags) { kept.push(text); }
+    }
+    page.errors.release();
+    page.errors = kept.keep();
+}
+
+// A test with a page of its own, on which nothing may go wrong unnoticed.
+var PageBody: type = function(void, Test*, Page*, usize);
+struct PageTest { body: PageBody; context: usize; path: JsValue; page: Page*; t: Test*; }
+
+fn page_test_body(context: usize, argument: JsValue): JsValue {
+    var spec = bits(PageTest*, context);
+    spec.body(spec.t, spec.page, spec.context);
+    assert_deep_equal(spec.page.errors, js_array(), js_undefined());
+    return js_undefined();
+}
+
+fn run_page_test(t: Test*): void {
+    var spec = bits(PageTest*, t.context);
+    spec.t = t;
+    spec.page = open_page(spec.path, false);
+    // try { run; no errors } finally { close }
+    var result = settle(spawn(page_test_body, t.context));
+    Page_close(spec.page);
+    result.must();
+}
+
+// pageTest(title, run, path): `body(t, page, context)` runs with a page of `path`.
+fn page_test_at(title: u8*, body: PageBody, context: usize, path: JsValue): void {
+    var spec = alloc(PageTest, 1);
+    *spec = {body: body, context: context, path: path.dup().keep(), page: null, t: null};
+    test(title, run_page_test, bits(usize, spec));
+}
+fn page_test(title: u8*, body: PageBody, context: usize): void {
+    page_test_at(title, body, context, js_literal("/page/index.html"));
+}
+
+// Runs a page function once for each size. It returns { name: whether the file equals the file of
+// the same pixels as raw data }, or { skip: reason }.
+struct SourceTest { page_function: u8*; argument: JsValue; }
+fn run_source_test(t: Test*, page: Page*, context: usize): void {
+    var spec = bits(SourceTest*, context);
+    // What is compared with raw data is compared at each of these. The last column or row of an odd size is repeated.
+    var sizes: i32[8] = {320, 180, 321, 180, 320, 181, 641, 361};
+    for (var k = 0; k < 4; k++) {
+        var width = sizes[k * 2];
+        var height = sizes[k * 2 + 1];
+        // Half the frames suffice for a size that is only about the edges.
+        var frames = width % 2 != 0 || height % 2 != 0 ? 4.0 : 8.0;
+        var settings = js_object().with_number("width", convert(f64, width)).with_number("height", convert(f64, height)).with_number("frames", frames);
+        Page_run(page, "scene_set", settings);
+        var result = Page_run(page, spec.page_function, spec.argument);
+        var reason = result.get("skip");
+        if reason.truthy() { t.skip_with(js_copy_text(reason)); return; }
+        var kinds = js_global("Object").call1("keys", result);
+        var count = kinds.length();
+        for (var i: u32 = 0; i < count; i++) {
+            var kind = kinds.at(i);
+            var message = fmt("{} at {}x{} differs from the same pixels as raw data").v(kind).i(convert(i64, width)).i(convert(i64, height)).js();
+            assert_equal(result.get_key(kind), js_bool(true), message);
+        }
+    }
+}
+fn source_test(title: u8*, page_function: u8*, argument: JsValue): void {
+    var spec = alloc(SourceTest, 1);
+    *spec = {page_function: page_function, argument: argument.dup().keep()};
+    page_test(title, run_source_test, bits(usize, spec));
+}
+
+// assert.deepEqual(result, { name: true for every name in result }).
+fn assert_all_true(result: JsValue): void {
+    var wanted = js_object();
+    var names = js_global("Object").call1("keys", result);
+    var count = names.length();
+    for (var i: u32 = 0; i < count; i++) { wanted.set_key(names.at(i), js_bool(true)); }
+    assert_deep_equal(result, wanted, js_undefined());
+}
+
+// new Uint8Array(Buffer.from(base64, "base64")): the bytes that a page sent as base64.
+fn bytes_from_base64(text: JsValue): JsValue {
+    return js_new1("Uint8Array", js_global("Buffer").call2("from", text, js_literal("base64"))).must();
+}

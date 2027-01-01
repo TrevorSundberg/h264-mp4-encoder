@@ -1,0 +1,241 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Calls back into the synchronous encoder from the caller's code while one of its methods runs:
+// from onData at its k-th piece, and from the valueOf of a frameRate object at its k-th call; and onData changing
+// its `this`, the settings object, directly (the encoder reads such settings again from then on). Each scenario logs
+// what every call returned or threw, the length and a hash of every piece, and the number of valueOf calls. The
+// expected logs are recorded (test/README.md, Recorded results), and a mismatch prints the difference. Calling
+// finalize back during finalize is left out: the implementation that they were recorded from crashed there.
+import tower;
+import library.js;
+import library.js.node;
+import library.js_async;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.package;
+
+var ScenarioCount: usize = 28;
+// trigger, action, expected log
+var Scenarios: u8*[84] = {
+    "onData", "delete", "initialize ok\naddFrame 0 ok\npiece 1: 704 57fcb036ede4\n  delete ok\npiece 2: 229 508333e9d112\naddFrame 1 ok\naddFrame 2 Error: The encoder was deleted\naddFrame 3 Error: The encoder was deleted\nfinalize Error: The encoder was deleted\naddFrame after Error: The encoder was deleted\ndelete after ok\nvalueOf calls: 0",
+    "onData", "delete", "initialize ok\naddFrame 0 ok\npiece 1: 704 57fcb036ede4\npiece 2: 229 508333e9d112\n  delete ok\naddFrame 1 ok\naddFrame 2 Error: The encoder was deleted\naddFrame 3 Error: The encoder was deleted\nfinalize Error: The encoder was deleted\naddFrame after Error: The encoder was deleted\ndelete after ok\nvalueOf calls: 0",
+    "onData", "delete", "initialize ok\naddFrame 0 ok\npiece 1: 704 57fcb036ede4\npiece 2: 229 508333e9d112\naddFrame 1 ok\npiece 3: 233 5535b0c90097\naddFrame 2 ok\npiece 4: 240 05e8e7aa17fe\naddFrame 3 ok\npiece 5: 244 6914b6453137\n  delete ok\nfinalize -> 0\naddFrame after Error: The encoder was deleted\ndelete after ok\nvalueOf calls: 0",
+    "onData", "deleteTwice", "initialize ok\naddFrame 0 ok\npiece 1: 704 57fcb036ede4\n  deleteTwice ok\npiece 2: 229 508333e9d112\naddFrame 1 ok\naddFrame 2 Error: The encoder was deleted\naddFrame 3 Error: The encoder was deleted\nfinalize Error: The encoder was deleted\naddFrame after Error: The encoder was deleted\ndelete after ok\nvalueOf calls: 0",
+    "onData", "finalize", "initialize ok\naddFrame 0 ok\npiece 1: 704 57fcb036ede4\npiece 2: 229 508333e9d112\n  finalize -> 0\n  finalize ok\npiece 3: 40 b9dbd85c96a3\naddFrame 1 ok\naddFrame 2 Error: Function initialize has not been called\naddFrame 3 Error: Function initialize has not been called\nfinalize Error: Function initialize has not been called\naddFrame after Error: Function initialize has not been called\ndelete after ok\nvalueOf calls: 0",
+    "onData", "finalize", "initialize ok\naddFrame 0 ok\npiece 1: 704 57fcb036ede4\npiece 2: 229 508333e9d112\n  finalize -> 0\n  finalize ok\naddFrame 1 ok\naddFrame 2 Error: Function initialize has not been called\naddFrame 3 Error: Function initialize has not been called\nfinalize Error: Function initialize has not been called\naddFrame after Error: Function initialize has not been called\ndelete after ok\nvalueOf calls: 0",
+    "onData", "finalizeDelete", "initialize ok\naddFrame 0 ok\npiece 1: 704 57fcb036ede4\npiece 2: 229 508333e9d112\n  finalize -> 0\n  finalizeDelete ok\naddFrame 1 ok\naddFrame 2 Error: The encoder was deleted\naddFrame 3 Error: The encoder was deleted\nfinalize Error: The encoder was deleted\naddFrame after Error: The encoder was deleted\ndelete after ok\nvalueOf calls: 0",
+    "onData", "addFrame", "initialize ok\naddFrame 0 ok\npiece 1: 704 57fcb036ede4\npiece 2: 229 508333e9d112\n  addFrame ok\npiece 3: 232 655c718a1f33\naddFrame 1 ok\npiece 4: 233 ab540c8af6fb\naddFrame 2 ok\npiece 5: 240 2e14a0202b73\naddFrame 3 ok\npiece 6: 243 14f4ac52a6af\nfinalize -> 0\naddFrame after Error: Function initialize has not been called\ndelete after ok\nvalueOf calls: 0",
+    "onData", "addFrame", "initialize ok\naddFrame 0 ok\npiece 1: 704 57fcb036ede4\npiece 2: 229 508333e9d112\n  addFrame ok\naddFrame 1 ok\npiece 3: 361 231ae13b3639\naddFrame 2 ok\npiece 4: 240 cc890fa90204\naddFrame 3 ok\npiece 5: 243 08e270d76804\nfinalize -> 0\naddFrame after Error: Function initialize has not been called\ndelete after ok\nvalueOf calls: 0",
+    "onData", "addFrame", "initialize ok\naddFrame 0 ok\npiece 1: 704 57fcb036ede4\npiece 2: 229 508333e9d112\naddFrame 1 ok\npiece 3: 233 5535b0c90097\naddFrame 2 ok\npiece 4: 240 05e8e7aa17fe\naddFrame 3 ok\npiece 5: 244 6914b6453137\n  addFrame ok\nfinalize -> 0\naddFrame after Error: Function initialize has not been called\ndelete after ok\nvalueOf calls: 0",
+    "onData", "addAudio", "initialize ok\naddFrame 0 ok\npiece 1: 1216 7ec343af4b5c\n  addAudio ok\npiece 2: 531 1c7974d509b1\naddFrame 1 ok\npiece 3: 861 214e6d3f0c63\naddFrame 2 ok\npiece 4: 240 05e8e7aa17fe\naddFrame 3 ok\npiece 5: 917 dc274a1c5752\nfinalize -> 0\naddFrame after Error: Function initialize has not been called\ndelete after ok\nvalueOf calls: 0",
+    "onData", "addAudio", "initialize ok\naddFrame 0 ok\npiece 1: 1216 7ec343af4b5c\npiece 2: 229 508333e9d112\naddFrame 1 ok\npiece 3: 233 5535b0c90097\n  addAudio ok\naddFrame 2 ok\npiece 4: 1106 08f497d83310\naddFrame 3 ok\npiece 5: 917 dc274a1c5752\nfinalize -> 0\naddFrame after Error: Function initialize has not been called\ndelete after ok\nvalueOf calls: 0",
+    "onData", "addAudioChunk", "initialize ok\naddFrame 0 ok\npiece 1: 1172 1be4cde2c785\npiece 2: 229 508333e9d112\n  addAudioChunk ok\naddFrame 1 ok\npiece 3: 315 eeb53389ffa7\naddFrame 2 ok\npiece 4: 240 05e8e7aa17fe\naddFrame 3 ok\npiece 5: 244 6914b6453137\nfinalize -> 0\naddFrame after Error: Function initialize has not been called\ndelete after ok\nvalueOf calls: 0",
+    "onData", "initialize", "initialize ok\naddFrame 0 ok\npiece 1: 704 57fcb036ede4\npiece 2: 229 508333e9d112\n  initialize Error: Cannot call initialize more than once without calling finalize\naddFrame 1 ok\npiece 3: 233 5535b0c90097\naddFrame 2 ok\npiece 4: 240 05e8e7aa17fe\naddFrame 3 ok\npiece 5: 244 6914b6453137\nfinalize -> 0\naddFrame after Error: Function initialize has not been called\ndelete after ok\nvalueOf calls: 0",
+    "valueOf", "delete", "  delete ok at valueOf 1\ninitialize TypeError: Cannot read properties of undefined (reading 'hme_encoder_create')\naddFrame 0 Error: The encoder was deleted\naddFrame 1 Error: The encoder was deleted\naddFrame 2 Error: The encoder was deleted\naddFrame 3 Error: The encoder was deleted\nfinalize Error: The encoder was deleted\naddFrame after Error: The encoder was deleted\ndelete after ok\nvalueOf calls: 2",
+    "valueOf", "delete", "  delete ok at valueOf 3\ninitialize TypeError: Cannot read properties of undefined (reading 'hme_muxer_create')\naddFrame 0 Error: The encoder was deleted\naddFrame 1 Error: The encoder was deleted\naddFrame 2 Error: The encoder was deleted\naddFrame 3 Error: The encoder was deleted\nfinalize Error: The encoder was deleted\naddFrame after Error: The encoder was deleted\ndelete after ok\nvalueOf calls: 3",
+    "valueOf", "delete", "initialize ok\naddFrame 0 ok\n  delete ok at valueOf 7\npiece 1: 704 57fcb036ede4\npiece 2: 229 508333e9d112\naddFrame 1 ok\naddFrame 2 Error: The encoder was deleted\naddFrame 3 Error: The encoder was deleted\nfinalize Error: The encoder was deleted\naddFrame after Error: The encoder was deleted\ndelete after ok\nvalueOf calls: 11",
+    "valueOf", "delete", "initialize ok\naddFrame 0 ok\npiece 1: 704 57fcb036ede4\n  delete ok at valueOf 11\npiece 2: 229 508333e9d112\naddFrame 1 ok\naddFrame 2 Error: The encoder was deleted\naddFrame 3 Error: The encoder was deleted\nfinalize Error: The encoder was deleted\naddFrame after Error: The encoder was deleted\ndelete after ok\nvalueOf calls: 11",
+    "valueOf", "initialize", "  initialize ok at valueOf 5\ninitialize ok\naddFrame 0 ok\npiece 1: 704 57fcb036ede4\npiece 2: 229 508333e9d112\naddFrame 1 ok\npiece 3: 233 5535b0c90097\naddFrame 2 ok\npiece 4: 240 05e8e7aa17fe\naddFrame 3 ok\npiece 5: 244 6914b6453137\nfinalize -> 0\naddFrame after Error: Function initialize has not been called\ndelete after ok\nvalueOf calls: 28",
+    "valueOf", "addFrame", "initialize ok\n  addFrame ok at valueOf 8\npiece 1: 704 57fcb036ede4\npiece 2: 232 e3997b4abebf\naddFrame 0 ok\npiece 3: 229 91982dbf123e\naddFrame 1 ok\npiece 4: 232 9ca30547b820\naddFrame 2 ok\npiece 5: 240 2e14a0202b73\naddFrame 3 ok\npiece 6: 243 14f4ac52a6af\nfinalize -> 0\naddFrame after Error: Function initialize has not been called\ndelete after ok\nvalueOf calls: 30",
+    "valueOf", "addFrame", "initialize ok\naddFrame 0 ok\npiece 1: 704 57fcb036ede4\npiece 2: 229 508333e9d112\n  addFrame ok at valueOf 16\npiece 3: 229 2f360f2201e9\naddFrame 1 ok\npiece 4: 233 ab540c8af6fb\naddFrame 2 ok\npiece 5: 240 2e14a0202b73\naddFrame 3 ok\npiece 6: 243 14f4ac52a6af\nfinalize -> 0\naddFrame after Error: Function initialize has not been called\ndelete after ok\nvalueOf calls: 30",
+    "valueOf", "finalize", "initialize ok\naddFrame 0 ok\npiece 1: 704 57fcb036ede4\npiece 2: 229 508333e9d112\n  finalize -> 0\n  finalize ok at valueOf 15\npiece 3: 229 2f360f2201e9\naddFrame 1 ok\naddFrame 2 Error: Function initialize has not been called\naddFrame 3 Error: Function initialize has not been called\nfinalize Error: Function initialize has not been called\naddFrame after Error: Function initialize has not been called\ndelete after ok\nvalueOf calls: 15",
+    "valueOf", "addAudio", "initialize ok\naddFrame 0 ok\npiece 1: 1216 7ec343af4b5c\n  addAudio ok at valueOf 11\npiece 2: 229 508333e9d112\naddFrame 1 ok\npiece 3: 1099 e62639428c72\naddFrame 2 ok\npiece 4: 240 05e8e7aa17fe\naddFrame 3 ok\npiece 5: 917 dc274a1c5752\nfinalize -> 0\naddFrame after Error: Function initialize has not been called\ndelete after ok\nvalueOf calls: 25",
+    "valueOf", "addAudioChunk", "initialize ok\naddFrame 0 ok\npiece 1: 1172 1be4cde2c785\n  addAudioChunk ok at valueOf 11\npiece 2: 229 508333e9d112\naddFrame 1 ok\npiece 3: 315 eeb53389ffa7\naddFrame 2 ok\npiece 4: 240 05e8e7aa17fe\naddFrame 3 ok\npiece 5: 244 6914b6453137\nfinalize -> 0\naddFrame after Error: Function initialize has not been called\ndelete after ok\nvalueOf calls: 25",
+    "onData", "thisQp", "initialize ok\naddFrame 0 ok\npiece 1: 704 57fcb036ede4\npiece 2: 229 508333e9d112\n  thisQp done\naddFrame 1 ok\npiece 3: 233 5535b0c90097\naddFrame 2 ok\npiece 4: 203 f523dc05fffb\naddFrame 3 ok\npiece 5: 203 abf70aaad266\nfinalize -> 0\naddFrame after Error: Function initialize has not been called\ndelete after ok\nvalueOf calls: 0",
+    "onData", "thisNalu", "initialize ok\naddFrame 0 ok\npiece 1: 704 57fcb036ede4\npiece 2: 229 508333e9d112\n  thisNalu done\naddFrame 1 ok\npiece 3: 233 5535b0c90097\naddFrame 2 ok\npiece 4: 240 05e8e7aa17fe\naddFrame 3 ok\npiece 5: 312 39918709fee5\nfinalize -> 0\naddFrame after Error: Function initialize has not been called\ndelete after ok\nvalueOf calls: 0",
+    "onData", "thisFrameRate", "initialize ok\naddFrame 0 ok\npiece 1: 704 57fcb036ede4\npiece 2: 229 508333e9d112\n  thisFrameRate done\naddFrame 1 ok\npiece 3: 233 bcfabf73b617\naddFrame 2 ok\npiece 4: 240 9e12667b8c1c\naddFrame 3 ok\npiece 5: 244 77549b34ea43\nfinalize -> 0\naddFrame after Error: Function initialize has not been called\ndelete after ok\nvalueOf calls: 0",
+    "onData", "thisKbps", "initialize ok\naddFrame 0 ok\npiece 1: 704 57fcb036ede4\npiece 2: 229 508333e9d112\naddFrame 1 ok\npiece 3: 233 5535b0c90097\n  thisKbps done\naddFrame 2 ok\npiece 4: 240 05e8e7aa17fe\naddFrame 3 ok\npiece 5: 247 5fc63fcc5ce1\nfinalize -> 0\naddFrame after Error: Function initialize has not been called\ndelete after ok\nvalueOf calls: 0",
+};
+var ScenarioAt: u32[28] = {1, 2, 5, 1, 1, 2, 2, 1, 2, 5, 1, 3, 2, 2, 1, 3, 7, 11, 2, 5, 11, 11, 11, 11, 2, 2, 2, 3};
+
+var Width: f64 = 64.0;
+var Height: f64 = 48.0;
+
+struct Reentry {
+    encoder: JsValue;
+    log: JsValue;
+    on_data: bool;
+    action: u8*;
+    at: u32;
+    pieces: u32;
+    calls: u32;
+    extra: u32;
+}
+
+var reentry: Reentry = default;
+
+fn text_is(a: u8*, b: u8*): bool {
+    var i: usize = 0;
+    while a[i] != 0 && a[i] == b[i] { i++; }
+    return a[i] == b[i];
+}
+
+fn text_starts(a: u8*, prefix: u8*): bool {
+    var i: usize = 0;
+    while prefix[i] != 0 && a[i] == prefix[i] { i++; }
+    return prefix[i] == 0;
+}
+
+fn note(text: JsValue): void { reentry.log.push(text); }
+
+// Byte p of a frame is (p * 7 + index * 13) & 255.
+fn frame(index: u32): JsValue {
+    var size: usize = 64 * 48 * 4;
+    var bytes = alloc(u8, size);
+    defer free(bytes);
+    for (var p: usize = 0; p < size; p++) { bytes[p] = convert(u8, (convert(u32, p) * 7 + index * 13) & 255); }
+    return js_bytes_view(bytes, size).call0("slice");
+}
+
+// new Float32Array(4800).map((_, i) => Math.sin(i / 10)), with JavaScript's sine.
+fn sound(): JsValue {
+    var data = js_new1("Float32Array", js_int(4800));
+    var math = js_global("Math");
+    for (var i: u32 = 0; i < 4800; i++) {
+        data.set_at(i, js_number(math.call_number1("sin", js_number(convert(f64, i) / 10.0))));
+    }
+    return data;
+}
+
+fn hash(data: JsValue): JsValue {
+    var hex = js_node_builtin("node:crypto").call1("createHash", js_literal("sha256")).call1("update", data).call1("digest", js_literal("hex"));
+    return hex.call2("slice", js_int(0), js_int(12));
+}
+
+// `${error?.constructor?.name}: ${error?.message}`
+fn show(error: JsValue): JsValue {
+    return fmt("{}: {}").v(error.get("constructor").get("name")).v(error.get("message")).js();
+}
+
+// What the caller's code does when its turn comes; failed with the exception pending if a call threw.
+fn act(): JsValue {
+    var encoder = reentry.encoder;
+    var action = reentry.action;
+    if text_is(action, "delete") { return encoder.call0("delete"); }
+    if text_is(action, "finalize") || text_is(action, "finalizeDelete") {
+        var file = encoder.call0("finalize");
+        if file.failed() { return file; }
+        note(fmt("  finalize -> {}").v(file.get("length")).js());
+        return text_is(action, "finalize") ? js_undefined() : encoder.call0("delete");
+    }
+    if text_is(action, "addFrame") {
+        reentry.extra++;
+        return encoder.call1("addFrameRgba", frame(99 + reentry.extra));
+    }
+    if text_is(action, "addAudio") {
+        var source = js_object().with_number("sampleRate", 48000.0).with_number("numberOfChannels", 1.0)
+            .with("format", js_literal("f32-planar")).with("data", sound());
+        return encoder.call1("addAudio", source);
+    }
+    if text_is(action, "addAudioChunk") {
+        var chunk: u8[6] = {33, 16, 4, 96, 140, 28};
+        return encoder.call2("addAudioChunk", js_bytes_view(&chunk[0], 6).call0("slice"), js_number(0.02));
+    }
+    if text_is(action, "initialize") { return encoder.call0("initialize"); }
+    assert_ok(text_is(action, "deleteTwice"), "a known action");
+    var first = encoder.call0("delete");
+    if first.failed() { return first; }
+    return encoder.call0("delete");
+}
+
+fn take_turn(at_value_of: bool): void {
+    var result = act();
+    var outcome = result.failed() ? show(js_exception()) : js_literal("ok");
+    if at_value_of {
+        note(fmt("  {} {} at valueOf {}").s(reentry.action).v(outcome).u(convert(u64, reentry.calls)).js());
+    } else {
+        note(fmt("  {} {}").s(reentry.action).v(outcome).js());
+    }
+}
+
+fn on_data(context: usize, data: JsValue): JsValue {
+    reentry.pieces++;
+    note(fmt("piece {}: {} {}").u(convert(u64, reentry.pieces)).v(data.get("length")).v(hash(data)).js());
+    if reentry.on_data && reentry.pieces == reentry.at { take_turn(false); }
+    return js_undefined();
+}
+
+// onData's `this` is the encoder's settings object; changing it directly bypasses the setters (and their locks),
+// and the frames after must follow. Proxy.apply receives the target,
+// receiver and argument list.
+fn on_data_this(context: usize, arguments: JsValue): JsValue {
+    var settings = arguments.at(1);
+    var data = arguments.at(2).at(0);
+    reentry.pieces++;
+    note(fmt("piece {}: {} {}").u(convert(u64, reentry.pieces)).v(data.get("length")).v(hash(data)).js());
+    if reentry.pieces == reentry.at {
+        var action = reentry.action;
+        if text_is(action, "thisQp") { settings.set_number("quantizationParameter", 45.0); }
+        if text_is(action, "thisNalu") { settings.set_number("desiredNaluBytes", 120.0); }
+        if text_is(action, "thisFrameRate") { settings.set_number("frameRate", 7.0); }
+        if text_is(action, "thisKbps") { settings.set_number("kbps", 50.0); }
+        note(fmt("  {} done").s(action).js());
+    }
+    return js_undefined();
+}
+
+fn value_of(context: usize, unused: JsValue): JsValue {
+    reentry.calls++;
+    if reentry.calls == reentry.at { take_turn(true); }
+    return js_int(30);
+}
+
+// A call of the encoder's, logged as `name ok` or `name Error: ...`.
+fn attempt(name: JsValue, result: JsValue): void {
+    var outcome = result.failed() ? show(js_exception()) : js_literal("ok");
+    note(fmt("{} {}").v(name).v(outcome).js());
+}
+
+fn scenario(t: Test*): void {
+    var index = t.context;
+    reentry = default;
+    reentry.on_data = text_is(Scenarios[index * 3], "onData");
+    reentry.action = Scenarios[index * 3 + 1];
+    reentry.at = ScenarioAt[index];
+    reentry.log = js_array().keep();
+    var encoder = wait(hme().call0("createH264MP4Encoder")).keep();
+    reentry.encoder = encoder;
+    var size = js_object().with_number("width", Width).with_number("height", Height).with_number("groupOfPictures", 1.0);
+    js_global("Object").call2("assign", encoder, size).must();
+    if !reentry.on_data { encoder.set("frameRate", js_object().with("valueOf", js_function(value_of, 0))); }
+    var callback = js_function(on_data, 0);
+    if text_starts(reentry.action, "this") {
+        var handler = js_object().with("apply", js_function_arguments(on_data_this, 0));
+        callback = js_new2("Proxy", callback, handler).must();
+    }
+    encoder.set("onData", callback);
+    attempt(js_literal("initialize"), encoder.call0("initialize"));
+    if text_is(reentry.action, "addAudio") || text_is(reentry.action, "addAudioChunk") {
+        var track = js_object().with("codec", js_literal("aac")).with_number("sampleRate", 48000.0).with_number("numberOfChannels", 1.0);
+        if text_is(reentry.action, "addAudio") { track.set_number("bitrate", 64000.0); }
+        var added = encoder.call1("addAudioTrack", track);
+        if added.failed() { note(fmt("addAudioTrack {}").v(show(js_exception())).js()); }
+    }
+    for (var i: u32 = 0; i < 4; i++) {
+        attempt(fmt("addFrame {}").u(convert(u64, i)).js(), encoder.call1("addFrameRgba", frame(i)));
+    }
+    var file = encoder.call0("finalize");
+    if file.failed() {
+        note(fmt("finalize {}").v(show(js_exception())).js());
+    } else {
+        note(fmt("finalize -> {}").v(file.get("length")).js());
+    }
+    attempt(js_literal("addFrame after"), encoder.call1("addFrameRgba", frame(9)));
+    attempt(js_literal("delete after"), encoder.call0("delete"));
+    note(fmt("valueOf calls: {}").u(convert(u64, reentry.calls)).js());
+    var log = reentry.log.call1("join", js_literal("\n"));
+    reentry.log.release();
+    reentry.encoder.release();
+    assert_equal(log, js_text(Scenarios[index * 3 + 2]), js_undefined());
+}
+
+fn register(): void {
+    package_open();
+    for (var i: usize = 0; i < ScenarioCount; i++) {
+        var from = text_is(Scenarios[i * 3], "onData") ? "onData, at piece" : "a frameRate valueOf, at call";
+        test(fmt("{} from {} {}").s(Scenarios[i * 3 + 1]).s(from).u(convert(u64, ScenarioAt[i])).text(), scenario, i);
+    }
+}
+
+export fn test_main(host: u32): u32 { return run_test_file(host, register); }

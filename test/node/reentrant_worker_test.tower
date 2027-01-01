@@ -1,0 +1,331 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The caller's code calls the worker encoder back while the encoder is inside one of its own calls: onData inside
+// addFrame's writing and inside finalize, getters of frames, frame options, tracks, chunks and sounds. The encoder
+// keeps working on the objects it still holds, which gives the results here; nothing may crash, trap or touch
+// memory that was let go.
+import tower;
+import library.js;
+import library.js_async;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.frames;
+import .support.package;
+
+var width = 64;
+var height = 48;
+
+// What onData does at piece `at` (Reentry.action).
+enum Action: u32 { Delete, DeleteThenThrow, Finalize, FinalizeTwice, AddFrame, Audio }
+
+struct Reentry {
+    encoder: JsValue;
+    pieces: u32;
+    bytes: f64;
+    at: u32;
+    action: Action;
+    // A promise that onData started, and the messages of what it tried.
+    started: JsValue;
+    said: JsValue;
+}
+
+struct ReentrantTests { frames: JsValue; reentry: Reentry; }
+var reentrant_tests: ReentrantTests = default;
+
+fn raw(i: u32): JsValue {
+    return js_object().with("data", reentrant_tests.frames.at(i)).with("format", js_literal("rgba"));
+}
+
+// "ok", or the message of what the promise rejected with.
+fn outcome(promise: JsValue): JsValue {
+    var result = settle(promise);
+    if result.failed() { return js_exception().get("message"); }
+    return js_literal("ok");
+}
+
+// What a call threw, or "ok".
+fn thrown(result: JsValue): JsValue {
+    if result.failed() { return js_exception().get("message"); }
+    return js_literal("ok");
+}
+
+fn audio_track(): JsValue { return js_parse('{ codec: "aac", sampleRate: 48000, numberOfChannels: 1 }'); }
+
+// One channel of silence, in the planar float format.
+fn samples(): JsValue {
+    var planes = js_array();
+    planes.push(js_new1("Float32Array", js_int(4800)));
+    return planes;
+}
+
+fn sound(): JsValue { return js_object().with("data", samples()).with("sampleRate", js_int(48000)); }
+
+fn chunk(): JsValue {
+    // An AAC packet of silence, enough for the container.
+    return js_new1("Uint8Array", js_parse('[33, 16, 4, 96, 140, 28]'));
+}
+
+fn on_data(context: usize, piece: JsValue): JsValue {
+    var reentry = bits(Reentry*, context);
+    reentry.pieces++;
+    reentry.bytes = reentry.bytes + piece.get_number("length");
+    if reentry.pieces != reentry.at { return js_undefined(); }
+    var encoder = reentry.encoder;
+    match reentry.action {
+        Action.Delete => { encoder.call0("delete"); }
+        Action.DeleteThenThrow => {
+            encoder.call0("delete");
+            return js_throw(js_new1("Error", js_literal("after delete")));
+        }
+        Action.Finalize => { start(reentry, encoder.call0("finalize")); }
+        Action.FinalizeTwice => { start(reentry, encoder.call0("finalize")); }
+        Action.AddFrame => { start(reentry, encoder.call1("addFrame", raw(9))); }
+        _ => {
+            reentry.said.push(thrown(encoder.call1("addAudioTrack", audio_track())));
+            reentry.said.push(thrown(encoder.call2("addAudioChunk", chunk(), js_number(0.02))));
+            start(reentry, encoder.call1("addAudio", sound()));
+        }
+    }
+    return js_undefined();
+}
+
+// Keeps the promise that onData started, for the test to look at later: handled from now on.
+fn start(reentry: Reentry*, promise: JsValue): void {
+    reentry.started = promise.keep();
+    promise.call1("catch", js_function(nothing, 0));
+}
+
+fn nothing(context: usize, unused: JsValue): JsValue { return js_undefined(); }
+
+// An encoder whose onData does `action` at piece `at`.
+fn open(at: u32, action: Action, settings: JsValue): JsValue {
+    var reentry = &reentrant_tests.reentry;
+    reentry.encoder.release();
+    reentry.started.release();
+    reentry.said.release();
+    *reentry = default;
+    reentry.at = at;
+    reentry.action = action;
+    reentry.started = js_undefined();
+    reentry.said = js_array().keep();
+    var options = js_object().with("width", js_int(width)).with("height", js_int(height)).with("workers", js_int(1))
+        .with("groupOfPictures", js_int(1)).with("onData", js_function(on_data, bits(usize, reentry))).assign(settings);
+    reentry.encoder = wait(hme().call1("createH264MP4WorkerEncoder", options)).keep();
+    return reentry.encoder;
+}
+
+// Adds `count` frames one after the other, then finalizes: what each call gave, then the length of the file.
+fn run(encoder: JsValue, count: u32): JsValue {
+    var results = js_array();
+    for (var i: u32 = 0; i < count; i++) { results.push(outcome(encoder.call1("addFrame", raw(i)))); }
+    var file = settle(encoder.call0("finalize"));
+    results.push(file.failed() ? js_exception().get("message") : file.get("length"));
+    return results;
+}
+
+fn deleted(): u8* { return "The encoder was deleted"; }
+
+fn delete_in_on_data(t: Test*): void {
+    for (var at: u32 = 1; at <= 3; at++) {
+        var encoder = open(at, Action.Delete, js_object());
+        var results = run(encoder, 4);
+        var wanted = js_array();
+        wanted.push(js_literal("ok"));
+        wanted.push(js_literal("ok"));
+        if at == 3 { wanted.push(js_literal("ok")); } else { wanted.push(js_literal(deleted())); }
+        wanted.push(js_literal(deleted()));
+        wanted.push(js_literal(deleted()));
+        assert_deep_equal(results, wanted, fmt("delete at piece {}").u(at).js());
+        // The piece that was being made is still delivered.
+        var pieces = reentrant_tests.reentry.pieces;
+        assert_equal_int(convert(i64, pieces), at == 1 ? 2 : convert(i64, at), fmt("pieces after a delete at piece {}").u(at).js());
+        encoder.call0("delete").must();
+        assert_rejects(encoder.call1("addFrame", raw(0)), error_message(deleted()), js_undefined());
+    }
+}
+
+fn delete_then_throw(t: Test*): void {
+    var encoder = open(1, Action.DeleteThenThrow, js_object());
+    var wanted = js_parse('["ok", "ok", "The encoder was deleted", "The encoder was deleted", "The encoder was deleted"]');
+    assert_deep_equal(run(encoder, 4), wanted, js_undefined());
+    assert_equal_int(convert(i64, reentrant_tests.reentry.pieces), 1, js_literal("the throw ends the piece's flush"));
+}
+
+fn finalize_in_on_data(t: Test*): void {
+    var encoder = open(2, Action.Finalize, js_object());
+    var results = js_array();
+    for (var i: u32 = 0; i < 4; i++) { results.push(outcome(encoder.call1("addFrame", raw(i)))); }
+    // Frame 2 was added before piece 2, frame 3 after it.
+    assert_deep_equal(results, js_parse('["ok", "ok", "ok", "The video is already finished"]'), js_undefined());
+    var file = wait(reentrant_tests.reentry.started);
+    assert_equal(file.get("length"), js_int(0), js_literal("with onData, finalize gives an empty array"));
+    assert_equal_int(convert(i64, reentrant_tests.reentry.pieces), 4, js_literal("the header and 3 groups of one frame"));
+    assert_rejects(encoder.call0("finalize"), error_message("The video is already finished"), js_undefined());
+    encoder.call0("delete").must();
+}
+
+fn add_frame_in_on_data(t: Test*): void {
+    var encoder = open(2, Action.AddFrame, js_object());
+    var results = run(encoder, 4);
+    assert_deep_equal(results, js_parse('["ok", "ok", "ok", "ok", 0]'), js_undefined());
+    assert_equal(outcome(reentrant_tests.reentry.started), js_literal("ok"), js_literal("the frame that onData added"));
+    assert_equal_int(convert(i64, reentrant_tests.reentry.pieces), 6, js_literal("the header and 5 groups of one frame"));
+    encoder.call0("delete").must();
+}
+
+fn audio_in_on_data(t: Test*): void {
+    var encoder = open(2, Action.Audio, js_object());
+    var results = run(encoder, 3);
+    assert_deep_equal(results, js_parse('["ok", "ok", "ok", 0]'), js_undefined());
+    var said = reentrant_tests.reentry.said;
+    said.push(outcome(reentrant_tests.reentry.started));
+    var late = "Add the audio track before the second group of pictures when using onData";
+    var wanted = js_array();
+    wanted.push(js_literal(late));
+    wanted.push(js_literal("Call addAudioTrack before addAudioChunk"));
+    wanted.push(js_literal(late));
+    assert_deep_equal(said, wanted, js_undefined());
+    encoder.call0("delete").must();
+}
+
+fn on_data_of_finalize(t: Test*): void {
+    // 3 frames: the header and 3 fragments, the last of which finalize makes.
+    var encoder = open(4, Action.Delete, js_object());
+    var results = run(encoder, 3);
+    assert_deep_equal(results, js_parse('["ok", "ok", "ok", 0]'), js_literal("delete inside finalize"));
+    assert_rejects(encoder.call1("addFrame", raw(0)), error_message(deleted()), js_undefined());
+    assert_rejects(encoder.call0("finalize"), error_message(deleted()), js_undefined());
+    encoder.call0("delete").must();
+
+    encoder = open(4, Action.FinalizeTwice, js_object());
+    results = run(encoder, 3);
+    assert_deep_equal(results, js_parse('["ok", "ok", "ok", 0]'), js_literal("finalize inside finalize"));
+    assert_rejects(reentrant_tests.reentry.started, error_message("The video is already finished"), js_undefined());
+    encoder.call0("delete").must();
+}
+
+// A getter of `name` on `object` that deletes the encoder, then gives `value`.
+fn deleting(object: JsValue, name: u8*, value: JsValue): JsValue {
+    // The getter may run more than once, for as long as the test file runs.
+    var descriptor = js_object().with("get", js_function(deleting_get, convert(usize, value.dup().permanent().handle))).with("enumerable", js_bool(true));
+    js_global("Object").call3("defineProperty", object, js_literal(name), descriptor).must();
+    return object;
+}
+
+fn deleting_get(context: usize, unused: JsValue): JsValue {
+    reentrant_tests.reentry.encoder.call0("delete");
+    return js_value(convert(u32, context));
+}
+
+fn plain(): JsValue {
+    var options = js_object().with("width", js_int(width)).with("height", js_int(height)).with("workers", js_int(1));
+    var reentry = &reentrant_tests.reentry;
+    reentry.encoder.release();
+    reentry.encoder = wait(hme().call1("createH264MP4WorkerEncoder", options)).keep();
+    return reentry.encoder;
+}
+
+fn frame_getters(t: Test*): void {
+    var encoder = plain();
+    var frame = deleting(js_object().with("format", js_literal("rgba")), "data", reentrant_tests.frames.at(0));
+    assert_rejects(encoder.call1("addFrame", frame), error_message(deleted()), js_literal("the data of a raw frame"));
+    encoder.call0("delete").must();
+
+    encoder = plain();
+    wait(encoder.call1("addFrame", raw(0)));
+    var frame_options = deleting(js_object(), "duration", js_number(0.5));
+    assert_rejects(encoder.call2("addFrame", raw(1), frame_options), error_message(deleted()), js_literal("the duration of a frame"));
+    assert_rejects(encoder.call0("finalize"), error_message(deleted()), js_undefined());
+    encoder.call0("delete").must();
+}
+
+fn audio_getters(t: Test*): void {
+    var encoder = plain();
+    var track = deleting(js_parse('{ sampleRate: 48000, numberOfChannels: 1 }'), "codec", js_literal("aac"));
+    assert_equal(thrown(encoder.call1("addAudioTrack", track)), js_literal("ok"), js_literal("addAudioTrack goes on with the track"));
+    assert_throws(encoder.call2("addAudioChunk", chunk(), js_number(0.02)), error_message(deleted()), js_undefined());
+    encoder.call0("delete").must();
+
+    encoder = plain();
+    encoder.call1("addAudioTrack", audio_track()).must();
+    var copied = js_object().with("byteLength", js_int(6)).with("duration", js_int(20000));
+    copied.set("copyTo", js_function(copy_chunk_deleting, 0));
+    assert_equal(thrown(encoder.call1("addAudioChunk", copied)), js_literal("ok"), js_literal("addAudioChunk goes on with the chunk"));
+    assert_rejects(encoder.call0("finalize"), error_message(deleted()), js_undefined());
+    encoder.call0("delete").must();
+
+    encoder = plain();
+    var source = deleting(js_object().with("data", samples()), "sampleRate", js_int(48000));
+    assert_rejects(encoder.call1("addAudio", source), error_message("Cannot read properties of undefined (reading 'useSoundTrack')"),
+        js_literal("the container is gone when addAudio needs it"));
+    encoder.call0("delete").must();
+}
+
+// chunk.copyTo(destination): deletes the encoder, then copies the packet.
+fn copy_chunk_deleting(context: usize, destination: JsValue): JsValue {
+    reentrant_tests.reentry.encoder.call0("delete");
+    destination.call1("set", chunk());
+    return js_undefined();
+}
+
+fn nullish_frames(t: Test*): void {
+    var encoder = plain();
+    assert_rejects(encoder.call1("addFrame", js_undefined()), error_named("TypeError", "Cannot destructure property 'transfer' of 'source' as it is undefined."),
+        js_undefined());
+    assert_rejects(encoder.call1("addFrame", js_null()), error_named("TypeError", "Cannot destructure property 'transfer' of 'source' as it is null."),
+        js_undefined());
+    encoder.call0("delete").must();
+}
+
+// The bridge's callbacks are arrow functions, without a `this`, so onData is a Proxy of one: its apply trap gets
+// (target, this, arguments).
+struct ThroughThis { pieces: JsValue; count: u32; }
+var through_this: ThroughThis = default;
+
+// function (piece) { pieces.push(piece); if (++count === 3) this.frameRate = 10; }
+fn through_this_apply(context: usize, arguments: JsValue): JsValue {
+    through_this.pieces.push(arguments.at(2).at(0));
+    through_this.count++;
+    if through_this.count == 3 { arguments.at(1).set("frameRate", js_int(10)); }
+    return js_undefined();
+}
+
+// onData is called as a method of the settings, which it may change through `this`: later frames get the new rate.
+fn settings_through_this(t: Test*): void {
+    through_this = {pieces: js_array(), count: 0};
+    var handler = js_object().with("apply", js_function_arguments(through_this_apply, 0));
+    var on_data = js_new2("Proxy", js_function(nothing, 0), handler);
+    var options = js_object().with("width", js_int(width)).with("height", js_int(height)).with("workers", js_int(1))
+        .with("groupOfPictures", js_int(2)).with("kbps", js_int(40)).with("onData", on_data);
+    var encoder = wait(hme().call1("createH264MP4WorkerEncoder", options));
+    for (var i: u32 = 0; i < 10; i++) { wait(encoder.call1("addFrame", raw(i))); }
+    assert_equal(encoder.get("frameRate"), js_int(10), js_literal("onData changed the settings"));
+    assert_equal(wait(encoder.call0("finalize")).get("length"), js_int(0), js_undefined());
+    encoder.call0("delete").must();
+    // Frames 6 to 9 have the budget of 10 frames a second.
+    assert_equal(js_concat_pieces(through_this.pieces).get("length"), js_int(SettingsThroughThisBytes), js_undefined());
+}
+
+var SettingsThroughThisBytes: i32 = 2981;
+
+fn reentrant(context: usize): void {
+    test("onData deletes the encoder at its first, second or third piece", delete_in_on_data, 0);
+    test("onData deletes the encoder, then throws", delete_then_throw, 0);
+    test("onData finalizes the encoder", finalize_in_on_data, 0);
+    test("onData adds a frame", add_frame_in_on_data, 0);
+    test("onData adds audio", audio_in_on_data, 0);
+    test("onData of finalize deletes the encoder, or finalizes it again", on_data_of_finalize, 0);
+    test("getters of a raw frame and of frame options delete the encoder", frame_getters, 0);
+    test("getters of an audio track, chunk or sound delete the encoder", audio_getters, 0);
+    test("addFrame(undefined) and addFrame(null) throw what destructuring throws", nullish_frames, 0);
+    test("onData changes the settings through this", settings_through_this, 0);
+}
+
+fn register(): void {
+    package_open();
+    reentrant_tests.frames = patterns(width, height, 10).keep();
+    describe("re-entrant calls of the worker encoder", reentrant, 0);
+}
+
+export fn test_main(host: u32): u32 { return run_test_file(host, register); }

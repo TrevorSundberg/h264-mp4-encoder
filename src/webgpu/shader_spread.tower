@@ -1,0 +1,69 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// spread: compares some likely vectors at full resolution: first those of the search before and of the
+// last frame, and then twice those of the neighbors, so that good ones spread.
+import tower;
+import library.float_vectors;
+import library.vector_lanes;
+import library.vector_bits;
+import library.graphics.shader_modules;
+import shader_common;
+import shader_motion_common;
+
+[workgroup] var best: u32;
+[workgroup] var spread_sums: i32[16];
+fn spread_places(): Places16 {
+    return {places: {{0, 0}, {-1, 0}, {1, 0}, {0, -1}, {0, 1}, {1, -1}, {-1, 1}, {1, 1}, {-1, -1}, {-2, 0}, {2, 0}, {0, -2}, {0, 2}, {3, 1}, {-3, -1}, {0, 0}}};
+}
+var SPREAD_NEAR: Places16 = comptime(spread_places());
+
+/// The vector of the last frame, in full pixels.
+fn last_at(p: i32_2): i32_2 {
+    var q = bits_lanes(u32_2, clamp(p, splat2i(0), bits_lanes(i32_2, size()) - 1));
+    var word = motion[(q.y * COLUMNS + q.x) * 4];
+    return word == NO_VECTOR ? splat2i(0) : (unpack_vector(word) + 2) >> 2;
+}
+fn likely(i: u32, mb: i32_2): i32_2 {
+    var v = splat2i(0);
+    if i < 15 {
+        if wave.x > 0 || i < 7 { v = vector_at(wave.x, mb + SPREAD_NEAR.places[i]); } else { v = last_at(mb + SPREAD_NEAR.places[i - 7]); }
+    }
+    return limit(v, mb);
+}
+
+[compute(64, 1, 1)]
+fn spread(invocation: ComputeInvocation): void {
+    var id = invocation.local_index;
+    var group = group_of(invocation.workgroup_id, MOVING, COLUMNS);
+    var mb = bits_lanes(i32_2, group);
+    // Every fourth row will do in the first round, and then every second, of which an invocation has two.
+    var stride: u32 = wave.x == 0 ? 4 : 2;
+    var p = mb * 16 + likely(id / 4, mb) + PAD;
+    var x = bits(u32, p.x);
+    var shift = x % 4 * 8;
+    var sum = splat4f(0.0);
+    for (var row = id % 4 * 4 + stride / 4; row < id % 4 * 4 + 4; row += stride) {
+        var at = (bits(u32, p.y) + row) * REF_LUMA + x / 4;
+        var own = (group.y * 16 + row) * LUMA + group.x * 4;
+        var a = reference[at];
+        for (var i: u32 = 0; i < 4; i++) {
+            var b = reference[at + i + 1];
+            var word = shift == 0 ? a : (a >> shift) | (b << (32 - shift));
+            sum = sum + abs(convert_lanes(f32_4, unpack(word)) - convert_lanes(f32_4, unpack(picture[own + i])));
+            a = b;
+        }
+    }
+    atomic_add(&spread_sums[id / 4], convert(i32, sum.x + sum.y + sum.z + sum.w));
+    if id == 0 { atomic_store(&best, 0xffffffff); }
+    workgroup_barrier();
+    if id < 16 {
+        var left: i32_2 = {-1, 0};
+        var up: i32_2 = {0, -1};
+        var corner: i32_2 = {1, -1};
+        var guess = median(vector_at(wave.x, mb + left), vector_at(wave.x, mb + up), vector_at(wave.x, mb + corner));
+        var cost = convert(f32, stride) * convert(f32, atomic_load(&spread_sums[id])) + frame.lambda * vector_bits((likely(id, mb) - guess) * 4);
+        atomic_min(&best, (convert(u32, cost * 16.0) << 4) | id);
+    }
+    workgroup_barrier();
+    if id == 0 { search[(wave.x + 1) * COUNT + group.y * COLUMNS + group.x] = pack_vector(likely(atomic_load(&best) & 15, mb)); }
+}

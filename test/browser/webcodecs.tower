@@ -1,0 +1,482 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import library.js_async;
+import library.bytes;
+import library.bytes_types;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.ffmpeg;
+import .support.frames;
+import .support.mp4;
+import harness;
+
+// The backend that uses the browser's own encoder. Its files differ between browsers and machines,
+// so these tests decode them with ffmpeg and look at the pictures. The bodies that run in the page
+// are in page/webcodecs_page.tower.
+
+// The numbers that the frames of a file show. ffmpeg must not print a single warning.
+fn numbers_in(file: JsValue, width: i32, height: i32): JsValue {
+    var frames = decode(save(file, "mp4"), width, height);
+    var numbers = js_array();
+    for (var f: u32 = 0; f < frames.length(); f++) {
+        var frame = frames.at(f);
+        var number = 0;
+        for (var bit = 0; bit < 8; bit++) {
+            var x = convert(i32, (convert(f64, bit) + 0.5) * (convert(f64, width) / 8.0));
+            if pixel_at(frame, width, height, x, 16).at(0).number() > 128.0 { number |= 1 << bit; }
+        }
+        numbers.push(js_int(number));
+    }
+    return numbers;
+}
+fn up_to(count: i32): JsValue {
+    var values = js_array();
+    for (var i = 0; i < count; i++) { values.push(js_int(i)); }
+    return values;
+}
+fn keys_of(file: JsValue): JsValue {
+    var samples = video_track(file).get("samples");
+    var keys = js_array();
+    for (var i: u32 = 0; i < samples.length(); i++) {
+        if samples.at(i).get("isKey").truthy() { keys.push(js_int(convert(i32, i))); }
+    }
+    return keys;
+}
+// The hex of the sequence parameter sets of a sample, joined.
+fn sets_of(samples: JsValue, i: u32): JsValue {
+    var units = nal_units(samples.at(i).get("data"));
+    var sets = js_array();
+    for (var u: u32 = 0; u < units.length(); u++) {
+        var unit = units.at(u);
+        if unit.get("type").same(js_int(7)) { sets.push(js_global("Buffer").call1("from", unit.get("data")).call1("toString", js_literal("hex"))); }
+    }
+    return sets.call0("join");
+}
+// The key frame with which another encoder took over: from there on, the parameter sets differ from
+// those of the first. -1 for none (undefined).
+fn switch_of(file: JsValue): i32 {
+    var samples = video_track(file).get("samples");
+    var first = sets_of(samples, 0);
+    var keys = keys_of(file);
+    for (var k: u32 = 0; k < keys.length(); k++) {
+        var key = keys.at(k).u32();
+        if !sets_of(samples, key).same(first) { return convert(i32, key); }
+    }
+    return -1;
+}
+
+// encodeNumbered(settings) in the page, with `each` named "finalRate", "changes" or none.
+fn numbered_in(page: Page*, settings: JsValue, each: u8*, changes: JsValue): JsValue {
+    var argument = js_object().with("settings", settings).with("changes", changes);
+    if each != null { argument.set_key(js_literal("each"), js_text(each)); }
+    return Page_run(page, "webcodecs_numbered", argument);
+}
+
+// A test that is skipped, with the reason, where there is no such encoder.
+struct EncoderTest { body: PageBody; only: u8*; extra: usize; }
+fn run_encoder_test(t: Test*, page: Page*, context: usize): void {
+    var spec = bits(EncoderTest*, context);
+    var skipping = needs_ffmpeg();
+    if skipping != null {
+        t.skip_with(skipping);
+        return;
+    }
+    var reason = Page_run(page, "webcodecs_reason", spec.only == null ? js_undefined() : js_text(spec.only));
+    if reason.truthy() {
+        var kind = spec.only == null ? js_literal("WebCodecs") : js_text(spec.only + 7);
+        var short = reason.call2("replace", js_new2("RegExp", js_literal("^Error: | Use the backend.*"), js_literal("g")), js_literal(""));
+        t.skip_with(fmt("no {} encoder: {}").v(kind).v(short).text());
+        return;
+    }
+    spec.body(t, page, context);
+}
+fn encoder_test(title: u8*, body: PageBody, only: u8*): void {
+    var spec = alloc(EncoderTest, 1);
+    *spec = {body: body, only: only, extra: 0};
+    page_test(title, run_encoder_test, bits(usize, spec));
+}
+
+fn without_encoder(t: Test*, page: Page*, context: usize): void {
+    var messages = Page_run(page, "webcodecs_without_encoder", js_undefined());
+    if messages.length() == 1 {
+        assert_match(messages.at(0), "^There is no WebCodecs VideoEncoder here.* Use the backend \"auto\" or \"wasm\" instead\\.$", "", js_undefined());
+    } else {
+        var sizes: u8*[2] = {"8176x64", "320x180"};
+        for (var i: u32 = 0; i < 2; i++) {
+            if messages.at(i).equals("created") {
+                t.diagnostic(fmt("{} is supported").s(sizes[i]).js());
+            } else {
+                var wanted = fmt("This browser has no usable WebCodecs encoder for H.264 at {}. Use the backend \"auto\" or \"wasm\" instead.").s(sizes[i]).js();
+                assert_equal(messages.at(i), wanted, js_undefined());
+            }
+        }
+    }
+    assert_not_equal(messages.at(messages.length() - 1), js_literal("created"), js_undefined());
+}
+
+// colors and labels: the context is { only, width, height } of the test.
+struct ColorsTest { only: u8*; width: i32; height: i32; }
+fn colors_and_labels(t: Test*, page: Page*, context: usize): void {
+    var spec = bits(ColorsTest*, bits(EncoderTest*, context).extra);
+    var width = spec.width;
+    var height = spec.height;
+    var wrong = js_array();
+    var largest = 0.0;
+    var spaces: u8*[2] = {"bt709", "bt601"};
+    var stripe_count = convert(i32, colors().length());
+    for (var s = 0; s < 2; s++) {
+        var color_space = spaces[s];
+        var raw = stripes(width, height, "i420", color_space);
+        var argument = js_object()
+            .with("width", js_int(width))
+            .with("height", js_int(height))
+            .with("colorSpace", js_text(color_space))
+            .with("colors", colors())
+            .with("i420", js_global("Buffer").call1("from", raw).call1("toString", js_literal("base64")))
+            .with("worker", fmt("/page/broken-worker.js?only={}").s(spec.only).js());
+        var files = Page_run(page, "webcodecs_colors", argument);
+        var entries = js_global("Object").call1("entries", files);
+        assert_ok(entries.length() >= 5, null);
+        for (var e: u32 = 0; e < entries.length(); e++) {
+            var title = entries.at(e).at(0);
+            var path = save(bytes_from_base64(entries.at(e).at(1)), "mp4");
+            var stream = probe(path).get("streams").at(0);
+            var labels = js_array3(js_literal(s == 0 ? "bt709" : "smpte170m"), js_literal("tv"), js_int(0));
+            assert_deep_equal(js_array3(stream.get("color_space"), stream.get("color_range"), stream.get("has_b_frames")), labels, title);
+            var frames = decode(path, width, height);
+            var frame = frames.at(frames.length() - 1);
+            for (var i = 0; i < stripe_count; i++) {
+                var x = convert(i32, (convert(f64, i) + 0.5) * convert(f64, width) / convert(f64, stripe_count));
+                var color = stripe_at(x, width);
+                var actual = yuv_to_rgb(pixel_at(frame, width, height, x, height / 2), color_space);
+                var error = 0.0;
+                for (var c: u32 = 0; c < 3; c++) {
+                    var difference = actual.at(c).number() - color.at(c).number();
+                    if difference < 0.0 { difference = -difference; }
+                    if difference > error { error = difference; }
+                }
+                if error > largest { largest = error; }
+                if error > 4.0 {
+                    var rounded = actual.call1("map", js_global("Math").get("round"));
+                    wrong.push(fmt("{}, {}: {} became {}").s(color_space).v(title).v(color).v(rounded).js());
+                }
+            }
+        }
+    }
+    t.diagnostic(fmt("largest error {} of 255").fixed(largest, 1).js());
+    assert_deep_equal(wrong, js_array(), js_undefined());
+}
+fn colors_test(only: u8*, width: i32, height: i32): void {
+    var colors_spec = alloc(ColorsTest, 1);
+    *colors_spec = {only: only, width: width, height: height};
+    var spec = alloc(EncoderTest, 1);
+    *spec = {body: colors_and_labels, only: only, extra: bits(usize, colors_spec)};
+    page_test(fmt("{}: colors and labels at {}x{}").s(only + 7).i(width).i(height).text(), run_encoder_test, bits(usize, spec));
+}
+
+fn odd_size(t: Test*, page: Page*, context: usize): void {
+    var only = bits(EncoderTest*, context).only;
+    var sizes: i32[6] = {641, 361, 640, 361, 641, 360};
+    for (var k = 0; k < 3; k++) {
+        var width = sizes[k * 2];
+        var height = sizes[k * 2 + 1];
+        var argument = js_object().with("width", js_int(width)).with("height", js_int(height)).with("worker", fmt("/page/broken-worker.js?only={}").s(only).js());
+        var result = Page_run(page, "webcodecs_odd", argument);
+        assert_equal(result.get("error"), js_undefined(), js_undefined());
+        var columns = width + width % 2;
+        var rows = height + height % 2;
+        var path = save(bytes_from_base64(result.get("file")), "mp4");
+        var stream = probe(path).get("streams").at(0);
+        assert_deep_equal(js_array2(stream.get("width"), stream.get("height")), js_array2(js_int(columns), js_int(rows)), js_undefined());
+        var source: ByteBuffer = default;
+        defer bytes_dispose(&source);
+        bytes_from_base64(result.get("luma")).bytes_into(&source);
+        var count = convert(usize, columns * rows);
+        var wanted = alloc(u8, count);
+        defer free(wanted);
+        for (var i: usize = 0; i < count; i++) {
+            var row = convert(i32, i / convert(usize, columns));
+            var column = convert(i32, i % convert(usize, columns));
+            var y = row < height - 1 ? row : height - 1;
+            var x = column < width - 1 ? column : width - 1;
+            wanted[i] = source.data[convert(usize, y * width + x)];
+        }
+        var frames = decode(path, columns, rows);
+        var last: ByteBuffer = default;
+        defer bytes_dispose(&last);
+        frames.at(frames.length() - 1).bytes_into(&last);
+        // The edges alone, too, which are too small a part to change the first number.
+        var edge_last: ByteBuffer = default;
+        defer bytes_dispose(&edge_last);
+        var edge_wanted: ByteBuffer = default;
+        defer bytes_dispose(&edge_wanted);
+        for (var i: usize = 0; i < count; i++) {
+            if i % convert(usize, columns) >= convert(usize, columns - 2) || i >= convert(usize, columns * (rows - 2)) {
+                bytes_push(&edge_last, last.data[i]);
+                bytes_push(&edge_wanted, wanted[i]);
+            }
+        }
+        var all = psnr(js_typed_copy(JsArray.Uint8, last.data, count), js_typed_copy(JsArray.Uint8, wanted, count));
+        var edges = psnr(js_typed_copy(JsArray.Uint8, edge_last.data, edge_last.length), js_typed_copy(JsArray.Uint8, edge_wanted.data, edge_wanted.length));
+        t.diagnostic(fmt("{}x{}: {} dB, at the edges {} dB").i(width).i(height).fixed(all, 1).fixed(edges, 1).js());
+        assert_ok_with(all > 30.0 && edges > 28.0, fmt("{}x{}: {} dB, at the edges {} dB").i(width).i(height).n(all).n(edges).js());
+    }
+}
+
+fn keep_order(t: Test*, page: Page*, context: usize): void {
+    var files = Page_run(page, "webcodecs_order", js_undefined());
+    var entries = js_global("Object").call1("entries", files);
+    for (var e: u32 = 0; e < entries.length(); e++) {
+        assert_deep_equal(numbers_in(bytes_from_base64(entries.at(e).at(1)), 320, 180), up_to(60), entries.at(e).at(0));
+    }
+}
+
+fn groups(t: Test*, page: Page*, context: usize): void {
+    for (var c = 0; c < 2; c++) {
+        var settings = js_parse(c == 0 ? "{ kbps: 800 }" : "{}")
+            .assign(js_parse('{ groupOfPictures: 10, finalRate: 25, durations: [undefined, 0.5, 0.25] }'));
+        var result = numbered_in(page, settings, "finalRate", js_undefined());
+        assert_equal(result.get("error"), js_undefined(), js_undefined());
+        assert_deep_equal(js_array2(result.get("backends"), result.get("workers")), js_parse('[["webcodecs", "webcodecs"], 1]'), js_undefined());
+        var file = bytes_from_base64(result.get("file"));
+        var track = video_track(file);
+        var samples = track.get("samples");
+        var timescale = track.get_number("timescale");
+        var durations = js_array();
+        for (var i: u32 = 0; i < 5; i++) { durations.push(js_number(samples.at(i).get_number("duration") / timescale)); }
+        assert_deep_equal(durations, js_parse('[0.04, 0.5, 0.25, 0.04, 0.04]'), js_undefined());
+        var keys = keys_of(file);
+        var every = true;
+        for (var key = 0; key <= 40; key += 10) { if !keys.call1("includes", js_int(key)).truthy() { every = false; } }
+        assert_ok_with(every, fmt("key frames {}").v(keys).js());
+        assert_deep_equal(numbers_in(file, 320, 180), up_to(45), js_undefined());
+        // Nothing but slices: the parameter sets are in the header.
+        for (var i: u32 = 0; i < samples.length(); i++) {
+            var sample = samples.at(i);
+            var wanted = sample.get("isKey").truthy() ? 5 : 1;
+            var units = nal_units(sample.get("data"));
+            var only_slices = true;
+            for (var u: u32 = 0; u < units.length(); u++) { if !units.at(u).get("type").same(js_int(wanted)) { only_slices = false; } }
+            assert_ok(only_slices, null);
+        }
+    }
+    var single = numbered_in(page, js_parse('{ groupOfPictures: 0 }'), "finalRate", js_undefined());
+    assert_equal(keys_of(bytes_from_base64(single.get("file"))).at(0), js_int(0), js_undefined());
+    assert_deep_equal(numbers_in(bytes_from_base64(single.get("file")), 320, 180), up_to(45), js_undefined());
+}
+
+fn settings_halfway(t: Test*, page: Page*, context: usize): void {
+    var settings: u8*[3] = {"{ kbps: 500 }", "{ kbps: 500, groupOfPictures: 0 }", "{}"};
+    var changes: u8*[3] = {
+        "{ 15: { kbps: 2000 }, 30: { kbps: 300, frameRate: 60 } }",
+        "{ 15: { kbps: 2000 } }",
+        "{ 15: { quantizationParameter: 45 }, 25: { kbps: 700 }, 40: { kbps: 0 } }",
+    };
+    for (var k = 0; k < 3; k++) {
+        var chosen = js_parse(settings[k]);
+        var result = numbered_in(page, chosen, "changes", js_parse(changes[k]));
+        assert_equal(result.get("error"), js_undefined(), js_undefined());
+        assert_deep_equal(numbers_in(bytes_from_base64(result.get("file")), 320, 180), up_to(45), js_json(chosen));
+    }
+    var messages = Page_run(page, "webcodecs_settings_messages", js_undefined());
+    var wanted = js_array();
+    wanted.push(js_literal("kbps must be an integer from 0 to 2147483647, not -1"));
+    wanted.push(js_literal("speed must be an integer from 0 to 10, not 11"));
+    wanted.push(js_literal("quantizationParameter must be an integer from 10 to 51, not 9"));
+    wanted.push(js_literal("frameRate must be greater than 0, not 0"));
+    wanted.push(js_literal("A 320x180 i420 frame has 86400 bytes, not 3"));
+    wanted.push(js_literal("accepted"));
+    wanted.push(js_literal("accepted"));
+    wanted.push(js_literal("The video is already finished"));
+    assert_deep_equal(messages, wanted, js_undefined());
+}
+
+fn odd_multiples(t: Test*, page: Page*, context: usize): void {
+    var sizes: i32[6] = {322, 182, 1000, 562, 398, 214};
+    for (var k = 0; k < 3; k++) {
+        var width = sizes[k * 2];
+        var height = sizes[k * 2 + 1];
+        var settings = js_object().with("width", js_int(width)).with("height", js_int(height)).with("frames", js_int(20));
+        var result = numbered_in(page, settings, null, js_undefined());
+        var error = result.get("error");
+        if error.truthy() {
+            t.diagnostic(fmt("{}x{}: {}").i(width).i(height).v(error).js());
+            assert_match(error, "no usable WebCodecs encoder", "", js_undefined());
+            continue;
+        }
+        assert_deep_equal(numbers_in(bytes_from_base64(result.get("file")), width, height), up_to(20), fmt("{}x{}").i(width).i(height).js());
+    }
+}
+
+fn on_data_audio(t: Test*, page: Page*, context: usize): void {
+    var result = Page_run(page, "webcodecs_ondata_audio", js_undefined());
+    assert_equal(result.get("error"), js_undefined(), js_undefined());
+    // A header and at least five groups.
+    assert_ok_with(result.get("pieces").number() >= 6.0, fmt("{} pieces").v(result.get("pieces")).js());
+    assert_equal(result.get("rest"), js_int(0), js_undefined());
+    var file = bytes_from_base64(result.get("file"));
+    assert_equal_int(convert(i64, video_track(file).get("samples").length()), 45, js_undefined());
+    var samples = audio_track(file).get("samples");
+    var firsts = js_array();
+    for (var i: u32 = 0; i < samples.length(); i++) { firsts.push(samples.at(i).get("data").at(0)); }
+    var wanted = js_array();
+    for (var i = 0; i < 40; i++) { wanted.push(js_int(i + 1)); }
+    assert_deep_equal(firsts, wanted, js_undefined());
+}
+
+fn tiny_queue(t: Test*, page: Page*, context: usize): void {
+    for (var queued = 0; queued <= 2; queued++) {
+        var settings = js_object().with("maxQueuedFrames", js_int(queued)).with("groupOfPictures", js_int(0));
+        var result = numbered_in(page, settings, null, js_undefined());
+        assert_equal(result.get("error"), js_undefined(), js_undefined());
+        assert_deep_equal(numbers_in(bytes_from_base64(result.get("file")), 320, 180), up_to(45), js_undefined());
+    }
+}
+
+fn delete_halfway(t: Test*, page: Page*, context: usize): void {
+    var results = Page_run(page, "webcodecs_delete_halfway", js_undefined());
+    assert_deep_equal(results, js_parse('["The encoder was deleted", "disk full"]'), js_undefined());
+}
+
+fn semi_transparent(t: Test*, page: Page*, context: usize): void {
+    var file = Page_run(page, "webcodecs_semi_transparent", js_undefined());
+    var frames = decode(save(bytes_from_base64(file), "mp4"), 320, 180);
+    var frame = frames.at(frames.length() - 1);
+    var alphas: f64[4] = {0.0, 0.25, 0.5, 1.0};
+    var color: f64[3] = {228.0, 62.0, 62.0};
+    for (var k = 0; k < 4; k++) {
+        var actual = yuv_to_rgb(pixel_at(frame, 320, 180, k * 80 + 40, 90), "bt709");
+        var close = true;
+        for (var c: u32 = 0; c < 3; c++) {
+            var difference = color[c] * alphas[k] - actual.at(c).number();
+            if difference < -5.0 || difference > 5.0 { close = false; }
+        }
+        var rounded = actual.call1("map", js_global("Math").get("round"));
+        assert_ok_with(close, fmt("alpha {} became {}").n(alphas[k]).v(rounded).js());
+    }
+}
+
+// An encoder that fails: [fault, frame, settings, what "webcodecs" says].
+struct Fault { fault: u8*; at: i32; settings: u8*; message: u8*; stream: bool; }
+
+fn fault_run(page: Page*, fault: Fault*, only: u8*, backend: u8*, slow: u8*): JsValue {
+    // A bitrate lets "auto" use WebCodecs even when the encoder has no constant-quality mode.
+    var settings = js_object().with("groupOfPictures", js_int(20)).with("kbps", js_int(900)).assign(js_parse(fault.settings))
+        .with("backend", js_text(backend))
+        .with("worker", fmt("/page/broken-worker.js?only={}&{}fault={}&at={}").s(only).s(slow).s(fault.fault).i(fault.at).js());
+    return numbered_in(page, settings, null, js_undefined());
+}
+
+fn encoder_fails(t: Test*, page: Page*, context: usize): void {
+    var fault = bits(Fault*, bits(EncoderTest*, context).extra);
+    // A GPU that draws the page need not encode H.264. Select one real encoder for all
+    // attempts. Prefer software to keep fault injection independent of GPU availability.
+    var trial = numbered_in(page, js_parse('{ frames: 1, kbps: 900, worker: "/page/broken-worker.js?only=prefer-software" }'), null, js_undefined());
+    var only = trial.get("error").is_undefined() ? "prefer-software" : "prefer-hardware";
+    assert_equal(fault_run(page, fault, only, "webcodecs", "").get("error"), js_text(fault.message), js_undefined());
+    // "auto" may use our encoder in the first attempt, while the browser looks for its hardware.
+    var result = js_undefined();
+    for (var attempt = 0; attempt < 5; attempt++) {
+        result = fault_run(page, fault, only, "auto", "slow&");
+        assert_equal(result.get("error"), js_undefined(), js_undefined());
+        if result.get("backends").at(0).equals("webcodecs") { break; }
+        wait(sleep(1000.0));
+    }
+    assert_deep_equal(result.get("backends"), js_parse('["webcodecs", "wasm"]'), js_undefined());
+    assert_deep_equal(fault_run(page, fault, only, "auto", "slow&").get("backends"), js_parse('["wasm", "wasm"]'), js_literal("the next video must not use the broken encoder again"));
+    var file = bytes_from_base64(result.get("file"));
+    assert_deep_equal(numbers_in(file, 320, 180), up_to(45), js_undefined());
+    // Ours continues with a key frame at the first missing frame, which the encoder may still have held.
+    var switched = switch_of(file);
+    // Firefox on Linux holds all of them until the end, and then the whole video is ours.
+    if fault.at != 0 && !(suite_is("firefox") && switched < 0) {
+        assert_ok_with(switched > 0 && switched <= fault.at, fmt("switched at {}, key frames {}").v(switched < 0 ? js_undefined() : js_int(switched)).v(keys_of(file)).js());
+    } else {
+        assert_equal(switched < 0 ? js_undefined() : js_int(switched), js_undefined(), js_undefined());
+    }
+    // After the switch and then before it, which needs the first parameter sets again. WebKit
+    // on Linux plays all fragments, but seeks only in the first ones.
+    var shown = js_array();
+    if !(suite_is("webkit") && fault.stream) { shown.push(js_int(fault.at + 5 < 44 ? fault.at + 5 : 44)); }
+    shown.push(js_int(3));
+    var played = Page_run(page, "webcodecs_play", js_object().with("file", result.get("file")).with("shown", shown));
+    for (var i: u32 = 0; i < played.length(); i++) {
+        var entry = played.at(i);
+        assert_equal(entry.get("error"), js_undefined(), js_undefined());
+        var pixels = entry.get("pixels");
+        var number = 0;
+        for (var bit: u32 = 0; bit < pixels.length(); bit++) {
+            if pixels.at(bit).at(0).number() > 128.0 { number |= 1 << convert(i32, bit); }
+        }
+        assert_equal(js_int(number), shown.at(i), js_literal("the frame that a <video> shows"));
+    }
+}
+
+fn fault_test(fault: u8*, at: i32, settings: u8*, message: u8*): void {
+    var stream = js_parse(settings).get("stream").truthy();
+    var spec_fault = alloc(Fault, 1);
+    *spec_fault = {fault: fault, at: at, settings: settings, message: message, stream: stream};
+    var spec = alloc(EncoderTest, 1);
+    *spec = {body: encoder_fails, only: null, extra: bits(usize, spec_fault)};
+    page_test(fmt("{} at frame {}{}").s(fault).i(at).s(stream ? ", with onData" : "").text(), run_encoder_test, bits(usize, spec));
+}
+
+fn stops_responding(t: Test*, page: Page*, context: usize): void {
+    var result = numbered_in(page, js_parse('{ worker: "/page/broken-worker.js?fault=mute&at=12" }'), null, js_undefined());
+    assert_match(result.get("error"), "^Error: The browser's encoder (stopped responding|dropped frames)$", "", js_undefined());
+}
+
+fn faults(context: usize): void {
+    fault_test("error", 33, "{}", "EncodingError: The GPU process crashed");
+    fault_test("error", 0, "{}", "EncodingError: The GPU process crashed");
+    fault_test("error", 20, "{ stream: true, wait: false }", "EncodingError: The GPU process crashed");
+    fault_test("throw", 27, "{ kbps: 900 }", "TypeError: The frame is refused");
+    fault_test("swap", 25, "{ stream: true }", "Error: The browser's encoder reordered or dropped frames");
+    fault_test("drop", 25, "{ groupOfPictures: 0 }", "Error: The browser's encoder reordered or dropped frames");
+    fault_test("drop", 44, "{}", "Error: The browser's encoder dropped frames");
+    encoder_test("one that stops responding does not hang", stops_responding, null);
+}
+
+fn auto_encodes(t: Test*, page: Page*, context: usize): void {
+    var skipping = needs_ffmpeg();
+    if skipping != null {
+        t.skip_with(skipping);
+        return;
+    }
+    var cases: u8*[4] = {"{ width: 2, height: 2 }", "{ width: 8176, height: 32 }", "{ width: 640, height: 360, kbps: 1000 }", "{ width: 640, height: 360 }"};
+    for (var k = 0; k < 4; k++) {
+        var settings = js_parse(cases[k]);
+        var result = Page_run(page, "webcodecs_auto", settings);
+        assert_equal(result.get("error"), js_undefined(), js_undefined());
+        t.diagnostic(fmt("{}: {}").j(settings).v(result.get("backends")).js());
+        var frames = decode(save(bytes_from_base64(result.get("file")), "mp4"), settings.get_i32("width"), settings.get_i32("height"));
+        assert_equal_int(convert(i64, frames.length()), 5, js_undefined());
+    }
+}
+
+fn webcodecs_group(context: usize): void {
+    page_test("without an encoder, the error says what to do", without_encoder, 0);
+    var kinds: u8*[2] = {"prefer-hardware", "prefer-software"};
+    for (var k = 0; k < 2; k++) {
+        colors_test(kinds[k], 1280, 720);
+        colors_test(kinds[k], 640, 360);
+    }
+    for (var k = 0; k < 2; k++) {
+        encoder_test(fmt("{}: the last column and row of an odd size are repeated").s(kinds[k] + 7).text(), odd_size, kinds[k]);
+    }
+    encoder_test("frames keep their order, and sources are captured before addFrame returns", keep_order, null);
+    encoder_test("groups, durations and a frame rate that changes at the end", groups, null);
+    encoder_test("settings that change halfway", settings_halfway, null);
+    encoder_test("sizes that are not multiples of 16", odd_multiples, null);
+    encoder_test("onData, with audio", on_data_audio, null);
+    encoder_test("a tiny queue never blocks, also if the encoder holds frames back", tiny_queue, null);
+    encoder_test("delete halfway and a throwing onData reject everything that is pending", delete_halfway, null);
+    encoder_test("semi-transparent canvases are blended with black", semi_transparent, null);
+    describe("an encoder that fails", faults, 0);
+    page_test("\"auto\" encodes whatever ours can", auto_encodes, 0);
+}
+
+fn webcodecs_tests(): void { describe("WebCodecs", webcodecs_group, 0); }

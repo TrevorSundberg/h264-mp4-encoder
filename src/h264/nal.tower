@@ -1,0 +1,103 @@
+// NAL units: start codes, writing of syntax elements, and the end of a NAL unit, where the escapes that
+// standard.tower finds go in.
+//
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md). Based on minih264, see THIRD_PARTY_LICENSES.md.
+import tower;
+import types;
+import standard;
+import bitstream;
+import library.c_integers;
+
+// Syntax elements, named after their descriptors in the standard
+
+// u(n): n bits
+fn put_u(enc: Encoder*, n: i32, value: i32): void {
+    bs_put_bits(&enc.bs, bits(u32, n), bits(u32, value));
+}
+
+// u(1): one bit
+fn put_u1(enc: Encoder*, value: i32): void {
+    bs_put_bits(&enc.bs, 1, bits(u32, value));
+}
+
+// ue(v): unsigned Exp-Golomb code
+fn put_ue(enc: Encoder*, value: i32): void {
+    bs_put_golomb(&enc.bs, bits(u32, value));
+}
+
+// se(v): signed Exp-Golomb code
+fn put_se(enc: Encoder*, value: i32): void {
+    bs_put_sgolomb(&enc.bs, value);
+}
+
+// NAL encoding
+// Starts a NAL unit with a start code
+fn nal_start(enc: Encoder*, nal_hdr: i32): void {
+    var d = enc.out + enc.out_pos;
+    d[0] = 0;
+    d[1] = 0;
+    d[2] = 0;
+    d[3] = 1; // start code
+    enc.out_pos += bits(u32, STARTCODE_4BYTES);
+    d += STARTCODE_4BYTES + ((0 - bits(i32, enc.out_pos)) & 3);   // the bit buffer writes aligned words
+    bs_init_bits(&enc.bs, d);
+    put_u(enc, 8, nal_hdr);
+}
+
+// nal_end keeps the positions of up to this many escapes. Escapes are rare (P = 2^-22 per byte of random data,
+// about one in 2 MB; a frame of the encoder's output has a few), so NAL units with more take a simpler, slower way.
+var NAL_ESCAPES_KEPT: i32 = 64;
+
+// Ends a NAL unit: aligns it to bytes and inserts the escapes
+fn nal_end(enc: Encoder*): void {
+    var nal = enc.out + enc.out_pos;
+
+    put_u1(enc, 1); // stop bit
+    var bs_bytes = bits(i32, bs_byte_align(&enc.bs) >> 3);
+    bs_flush(&enc.bs);
+
+    // One scan finds where the escapes go and each byte moves once, straight to its place: the bit writer started at
+    // the 4-byte boundary at or after the NAL unit (origin), and the part of the stream after the j-th escape ends up
+    // j bytes further. Parts that move towards the end go first, from the last one; the others then from the first one,
+    // so that no part overwrites one that has yet to move. A NAL unit with more escapes than are kept is moved as a
+    // whole first, to make room, and again while the escapes are inserted.
+    var origin = bits(u8*, enc.bs.origin);
+    var at: i32[NAL_ESCAPES_KEPT];
+    var cnt_esc = 0;
+    for (var i = next_escape(origin, 0, bs_bytes); i < bs_bytes; i = next_escape(origin, i, bs_bytes)) {
+        if cnt_esc < NAL_ESCAPES_KEPT {
+            at[cnt_esc] = i;
+        }
+        cnt_esc++;
+    }
+    if cnt_esc > NAL_ESCAPES_KEPT {
+        copy(nal + cnt_esc, origin, convert(usize, bs_bytes));
+        bs_bytes = nal_put_esc(nal, nal + cnt_esc, bs_bytes);
+    } else {
+        // part j is bytes at[j - 1] (0 for j = 0) to at[j] (bs_bytes for j = cnt_esc) of the stream, and moves
+        // j - gap bytes
+        var gap = bits(i32, convert(u32, bits(usize, origin) - bits(usize, nal)));
+        for (var j = cnt_esc; j > gap; j--) {
+            var from = at[j - 1];
+            var to = j == cnt_esc ? bs_bytes : at[j];
+            copy(nal + from + j, origin + from, convert(usize, to - from));
+            nal[from + j - 1] = 3;
+        }
+        var last = min(gap, cnt_esc);
+        for (var j = 0; j <= last; j++) {
+            var from = j == 0 ? 0 : at[j - 1];
+            var to = j == cnt_esc ? bs_bytes : at[j];
+            if j != 0 {
+                nal[from + j - 1] = 3;
+            }
+            if j != gap {
+                copy(nal + from + j, origin + from, convert(usize, to - from));
+            }
+        }
+        bs_bytes += cnt_esc;
+    }
+    if enc.run_param.nalu_callback != null {
+        enc.run_param.nalu_callback(nal, bs_bytes, enc.run_param.nalu_callback_token);
+    }
+    enc.out_pos += bits(u32, bs_bytes);
+}

@@ -1,0 +1,72 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import library.js_async;
+import library.js.values;
+import helpers;
+import suite_sources_page;
+import suite_frames_page;
+import suite_media_page;
+
+// The parts of test/browser/suite.tower that run in the page: each function here is the
+// body of one of the tests that every browser runs.
+
+// <script src> of a file, with the version 1 example: [length, isArray, workerLength].
+fn suite_script_v1(context: usize, argument: JsValue): JsValue {
+    var hme = js_global("HME");
+    var encoder = js_await(hme.call0("createH264MP4Encoder")).must();
+    encoder.set_number("width", 100.0);
+    encoder.set_number("height", 100.0);
+    encoder.call0("initialize").must();
+    var size = encoder.get_number("width") * encoder.get_number("height") * 4.0;
+    var gray = js_new1("Uint8Array", js_number(size)).must().call1("fill", js_int(128));
+    encoder.call1("addFrameRgba", gray).must();
+    encoder.call0("finalize").must();
+    var result = encoder.get("FS").call1("readFile", encoder.get("outputFilename")).must();
+    encoder.call0("delete").must();
+    var options = js_object();
+    options.set_number("width", 100.0);
+    options.set_number("height", 100.0);
+    var parallel = js_await(hme.call1("createH264MP4WorkerEncoder", options)).must();
+    var frame = js_object();
+    frame.set("data", js_new1("Uint8Array", js_int(40000)).call1("fill", js_int(128)));
+    frame.set_literal("format", "rgba");
+    js_await(parallel.call1("addFrame", frame)).must();
+    var file = js_await(parallel.call0("finalize")).must();
+    parallel.call0("delete").must();
+    var answer = js_array();
+    answer.push(result.get("length"));
+    answer.push(js_bool(result.instanceof("Uint8Array")));
+    answer.push(file.get("length"));
+    return answer;
+}
+
+fn add_rgba(context: usize, encoder: JsValue, i: i32): JsValue {
+    var frame = js_object();
+    frame.set("data", expected_rgba(i));
+    frame.set_literal("format", "rgba");
+    return encoder.call1("addFrame", frame).must();
+}
+
+// slim loads simd.wasm by itself: [same with the sync encoder, same with workers].
+fn suite_slim(context: usize, argument: JsValue): JsValue {
+    var embedded = reference();
+    js_global_this().set("HME", page_import(js_literal("/package/dist/slim.mjs")));
+    var files = js_array();
+    files.push(js_bool(same(reference(), embedded)));
+    files.push(js_bool(same(encode_worker(add_rgba, 0, js_undefined()), embedded)));
+    return files;
+}
+
+fn suite_add(functions: JsValue, name: u8*, body: function(JsValue, usize, JsValue)): void {
+    functions.set(name, js_async_function(body, 0));
+}
+
+fn suite_page_functions(functions: JsValue): void {
+    suite_add(functions, "suite_script_v1", suite_script_v1);
+    suite_add(functions, "suite_slim", suite_slim);
+    suite_sources_page_functions(functions);
+    suite_frames_page_functions(functions);
+    suite_media_page_functions(functions);
+}

@@ -1,0 +1,112 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// CI compares the native build with the package artifact produced on Linux.
+// The comparison itself needs no toolchain or command interpreter.
+import tower;
+import library.build_text;
+import library.bytes;
+import library.bytes_types;
+import library.libc;
+import library.vector;
+import system;
+
+// scripts/build.mjs supplies the architecture of the Node process that selected the tools.
+fn verify_architecture(wanted: u8*): void {
+    var actual = environment("H264_TOOL_ARCH", null);
+    if actual == null { fail("--expect-arch requires scripts/build.mjs", null); }
+    if !text_equal(actual, wanted) {
+        var message: ByteBuffer = default;
+        text_set(&message, "expected Node architecture ");
+        text_add(&message, wanted);
+        text_add(&message, ", got ");
+        fail(message.data, actual);
+    }
+}
+
+fn verify_file(local: u8*, reference: u8*): void {
+    var a: ByteBuffer = default;
+    defer bytes_dispose(&a);
+    var b: ByteBuffer = default;
+    defer bytes_dispose(&b);
+    file_read_or_fail(local, &a);
+    file_read_or_fail(reference, &b);
+    if a.length != b.length || memcmp(a.data, b.data, a.length) != 0 {
+        fail("output differs from the reference package: ", local);
+    }
+}
+
+// In build/ only the top-level Wasm files are part of this comparison. The
+// published directories below it are checked independently, in full.
+fn output_names(path: u8*, modules_only: bool, names: vector(u8*)*): void {
+    if file_status(path).kind != FileKind.Directory || !directory_list(path, names) {
+        fail("cannot read output directory ", path);
+    }
+    if !modules_only { return; }
+    var count: usize = 0;
+    foreach (var name in names) {
+        if text_ends(name, ".wasm") {
+            names.data[count] = name;
+            count++;
+        } else {
+            free(name);
+        }
+    }
+    names.length = count;
+}
+
+// Compare sorted names on both sides, including case on case-insensitive hosts.
+fn verify_directory(local: u8*, reference: u8*, modules_only: bool): usize {
+    var a: vector(u8*) = default;
+    defer names_dispose(&a);
+    var b: vector(u8*) = default;
+    defer names_dispose(&b);
+    output_names(local, modules_only, &a);
+    output_names(reference, modules_only, &b);
+    var left: ByteBuffer = default;
+    defer bytes_dispose(&left);
+    var right: ByteBuffer = default;
+    defer bytes_dispose(&right);
+    var count: usize = 0;
+    for (var i: usize = 0; i < a.length || i < b.length; i++) {
+        if i < a.length { path_join(&left, local, a.data[i]); }
+        if i < b.length { path_join(&right, reference, b.data[i]); }
+        if i == b.length || (i < a.length && strcmp(a.data[i], b.data[i]) < 0) {
+            fail("unexpected local output ", left.data);
+        }
+        if i == a.length || !text_equal(a.data[i], b.data[i]) {
+            fail("missing local output for ", right.data);
+        }
+        var kind = file_status(left.data).kind;
+        if kind != file_status(right.data).kind { fail("different output kinds at ", left.data); }
+        if kind == FileKind.Directory && !modules_only {
+            count += verify_directory(left.data, right.data, false);
+        } else if kind == FileKind.File {
+            verify_file(left.data, right.data);
+            count++;
+        } else {
+            fail("expected a regular output file at ", left.data);
+        }
+    }
+    return count;
+}
+
+fn verify_outputs(root: u8*): void {
+    var directories: u8*[6] = {"dist", "embuild", "build/demo", "build/bench", "build/test", "build"};
+    var reference: ByteBuffer = default;
+    defer bytes_dispose(&reference);
+    var count: usize = 0;
+    foreach (var directory in &directories) {
+        path_join(&reference, root, directory);
+        var files = verify_directory(directory, reference.data, text_equal(directory, "build"));
+        if files == 0 { fail("no package outputs in ", directory); }
+        count += files;
+    }
+    var line: ByteBuffer = default;
+    defer bytes_dispose(&line);
+    text_set(&line, "Verified ");
+    text_add_unsigned(&line, convert(u64, count));
+    text_add(&line, " generated files against ");
+    text_add(&line, root);
+    text_add(&line, "\n");
+    say(line.data);
+}

@@ -1,0 +1,351 @@
+// SIMD kernels of the H.264 encoder: intra prediction and the choice of intra 4x4 modes.
+//
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md). Based on minih264, see THIRD_PARTY_LICENSES.md.
+import tower;
+import library.simd128;
+import library.sse2;
+import library.optimization;
+import .types;
+import library.c_integers;
+import common;
+
+// The sum of the 4 bytes at p: two pairwise widening additions of the bytes in lane 0
+[optimize(OptimizeAlwaysInline)]
+fn sum_4_bytes(p: Pixel*): u32 {
+    return bits(u32, i32x4_extract_lane(u32x4_extadd_pairwise_u16x8(u16x8_extadd_pairwise_u8x16(v128_load32_zero(p))), 0));
+}
+
+// The rounded mean of the available neighbors, or 128 without any, in all four bytes
+fn intra_predict_dc(left: Pixel*, top: Pixel*, log_side: i32): u32 {
+    // One pass over all 16 pixels is cheaper than one for every four
+    if log_side == 4 {
+        var s = i64x2_const_splat(0);
+        if !is_null(top) { s = u16x8_extadd_pairwise_u8x16(v128_load(top)); }
+        if !is_null(left) { s = i16x8_add(s, u16x8_extadd_pairwise_u8x16(v128_load(left))); }
+        if is_null(top) && is_null(left) { return 128 * 0x01010101; }
+        return bits(u32, is_null(top) || is_null(left) ? (sum_lanes_u16(s) + 8) >> 4 : (sum_lanes_u16(s) + 16) >> 5) * 0x01010101;
+    }
+    var dc: u32 = 0;
+    var side: u32 = 1 << bits(u32, log_side);
+    var round: u32 = 0;
+    if !is_null(left) {
+        round += side >> 1;
+        for (var i: u32 = 0; i < side; i += 4) { dc += sum_4_bytes(&left[i]); }
+    }
+    if !is_null(top) {
+        round += side >> 1;
+        for (var i: u32 = 0; i < side; i += 4) { dc += sum_4_bytes(&top[i]); }
+    }
+    dc += round;
+    if round == side { dc >>= 1; }
+    dc >>= bits(u32, log_side);
+    if round == 0 { dc = 128; }
+    return dc * 0x01010101;
+}
+
+// The neighbors of a 4x4 block have these names below:
+//
+//    UL U0 U1 U2 U3 U4 U5 U6 U7
+//    L0 xx xx xx xx
+//    L1 xx xx xx xx
+//    L2 xx xx xx xx
+//    L3 xx xx xx xx
+//
+// UL is edge[-1], U0..U7 are edge[0..7], L0..L3 are edge[-2..-5].
+
+// Four rows of the horizontal 16x16 prediction (mode 1): each row is its left pixel 16 times.
+[optimize(OptimizeAlwaysInline)]
+fn predict_4_rows_h(predict: Pixel*, left: Pixel*): void {
+    mm_store_si128(bits(m128i*, predict), v128_load8_splat(left));
+    mm_store_si128(bits(m128i*, &predict[16]), v128_load8_splat(&left[1]));
+    mm_store_si128(bits(m128i*, &predict[32]), v128_load8_splat(&left[2]));
+    mm_store_si128(bits(m128i*, &predict[48]), v128_load8_splat(&left[3]));
+}
+
+fn intra_predict_16x16(predict: Pixel*, left: Pixel*, top: Pixel*, mode: i32): void {
+    var cloop = 16;
+    if mode < 1 {
+        var a = mm_load_si128(bits(m128i*, top));
+        loop {
+            mm_store_si128(bits(m128i*, predict), a);
+            predict += 16;
+            cloop--;
+            if cloop == 0 { break; }
+        }
+    } else if mode == 1 {
+        // The 16 rows are written out: the compiler would keep a loop, because it rates the splat of a byte as costly
+        predict_4_rows_h(predict, left);
+        predict_4_rows_h(&predict[64], &left[4]);
+        predict_4_rows_h(&predict[128], &left[8]);
+        predict_4_rows_h(&predict[192], &left[12]);
+    } else {  // mode 2
+        var dc = bits(i32, intra_predict_dc(left, top, 4));
+        var dc128 = mm_shuffle_epi32(mm_cvtsi32_si128(dc), 0);
+        loop {
+            mm_store_si128(bits(m128i*, predict), dc128);
+            predict += 16;
+            cloop--;
+            if cloop == 0 { break; }
+        }
+    }
+}
+
+// Four rows of intra_16x16_sad in horizontal mode (mode 1).
+[optimize(OptimizeAlwaysInline)]
+fn sad_4_rows_h(sum: v128, inp: Pixel*, left: Pixel*): v128 {
+    sum = add_sad_row(sum, v128_load(inp), v128_load8_splat(left));
+    sum = add_sad_row(sum, v128_load(&inp[16]), v128_load8_splat(&left[1]));
+    sum = add_sad_row(sum, v128_load(&inp[32]), v128_load8_splat(&left[2]));
+    return add_sad_row(sum, v128_load(&inp[48]), v128_load8_splat(&left[3]));
+}
+
+// Difference to a prediction of intra_predict_16x16, which rarely wins and need not be stored for this.
+// The rows of mode 1 are written out, as there.
+fn intra_16x16_sad(inp: Pixel*, left: Pixel*, top: Pixel*, mode: i32): i32 {
+    var sum = i64x2_const_splat(0);
+    if mode == 1 {
+        sum = sad_4_rows_h(sum, inp, left);
+        sum = sad_4_rows_h(sum, &inp[64], &left[4]);
+        sum = sad_4_rows_h(sum, &inp[128], &left[8]);
+        sum = sad_4_rows_h(sum, &inp[192], &left[12]);
+    } else {
+        var row = mode < 1 ? v128_load(top) : i32x4_splat(bits(i32, intra_predict_dc(left, top, 4)));
+        for (var i: i32 = 0; i < 16; i++) {
+            sum = add_sad_row(sum, v128_load(&inp[16 * i]), row);
+        }
+    }
+    return sum_lanes_u16(sum);
+}
+
+// Four rows of the horizontal chroma prediction (mode 1): U's left pixel in the low 8 bytes, V's (8 further on) in
+// the high 8.
+[optimize(OptimizeAlwaysInline)]
+fn predict_4_chroma_rows_h(predict: Pixel*, left: Pixel*): void {
+    mm_store_si128(bits(m128i*, predict), i64x2_shuffle(v128_load8_splat(left), v128_load8_splat(&left[8]), 0, 2));
+    mm_store_si128(bits(m128i*, &predict[16]), i64x2_shuffle(v128_load8_splat(&left[1]), v128_load8_splat(&left[9]), 0, 2));
+    mm_store_si128(bits(m128i*, &predict[32]), i64x2_shuffle(v128_load8_splat(&left[2]), v128_load8_splat(&left[10]), 0, 2));
+    mm_store_si128(bits(m128i*, &predict[48]), i64x2_shuffle(v128_load8_splat(&left[3]), v128_load8_splat(&left[11]), 0, 2));
+}
+
+fn intra_predict_chroma(predict: Pixel*, left: Pixel*, top: Pixel*, mode: i32): void {
+    var cloop = 8;
+    if mode < 1 {
+        var a = mm_load_si128(bits(m128i*, top));
+        loop {
+            mm_store_si128(bits(m128i*, predict), a);
+            predict += 16;
+            cloop--;
+            if cloop == 0 { break; }
+        }
+    } else if mode == 1 {
+        // left[0] in the 8 bytes of U and left[8] in those of V: two splats and one interleave of their halves
+        predict_4_chroma_rows_h(predict, left);
+        predict_4_chroma_rows_h(&predict[64], &left[4]);
+    } else {  // mode 2
+        var d = bits(u32*, predict);
+        var d128 = bits(m128i*, predict);
+        cloop = 2;
+        loop {
+            var dc = intra_predict_dc(left, top, 2);
+            d[0] = dc;
+            d[1] = dc;
+            d[16] = dc;
+            d[17] = intra_predict_dc(pix_offset(left, 4), pix_offset(top, 4), 2);
+            if !is_null(top) {
+                d[1] = intra_predict_dc(null, top + 4, 2);
+            }
+            if !is_null(left) {
+                d[16] = intra_predict_dc(null, left + 4, 2);
+            }
+            d += 2;
+            left = pix_offset(left, 8);
+            top = pix_offset(top, 8);
+            cloop--;
+            if cloop == 0 { break; }
+        }
+        var tmp = mm_load_si128(d128); d128++;
+        mm_store_si128(d128, tmp); d128++;
+        mm_store_si128(d128, tmp); d128++;
+        mm_store_si128(d128, tmp); d128++;
+        tmp = mm_load_si128(d128); d128++;
+        mm_store_si128(d128, tmp); d128++;
+        mm_store_si128(d128, tmp); d128++;
+        mm_store_si128(d128, tmp); d128++;
+    }
+}
+
+// The choice among the 4x4 modes. All candidates are measured together: their sums are reduced
+// in one tree, and a horizontal minimum over (sum, trial order) picks what trying them in turn would.
+// Blocks are 16 pixels in one vector here, which keeps the encoder from waiting for its own small stores.
+[optimize(OptimizeAlwaysInline)]
+fn load_4x4(p: Pixel*, stride: i32): v128 {
+    var v = v128_load32_zero(p);
+    v = v128_load32_lane(&p[stride], v, 1);
+    v = v128_load32_lane(&p[2 * stride], v, 2);
+    return v128_load32_lane(&p[3 * stride], v, 3);
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn store_4x4(p: Pixel*, stride: i32, v: v128): void {
+    v128_store32_lane(p, v, 0);
+    v128_store32_lane(&p[stride], v, 1);
+    v128_store32_lane(&p[2 * stride], v, 2);
+    v128_store32_lane(&p[3 * stride], v, 3);
+}
+
+// Trial order, except that DC comes first
+var trial_to_mode: u8[9] = { 0, 3, 7, 1, 8, 4, 6, 5, 2 };
+
+// The border bytes that the DC of each combination of AVAIL_L and AVAIL_T sums
+var dc_mask: u32[4][4] = {
+    { 0, 0, 0, 0 }, { 0, 0xFFFFFF00, 0x000000FF, 0 }, { 0xFFFFFFFF, 0, 0, 0 }, { 0xFFFFFFFF, 0xFFFFFF00, 0x000000FF, 0 }
+};
+
+// The trials that each combination of AVAIL_T, AVAIL_L and AVAIL_TL cannot make
+var missing_trials: u64[2][8] = {
+    // T alone, L alone, T and L, then with TL
+    { 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF }, { 0xFFFF000000000000, 0xFFFFFFFFFFFFFFFF },
+    { 0x0000FFFFFFFFFFFF, 0xFFFFFFFFFFFF0000 }, { 0, 0xFFFFFFFFFFFF0000 },
+    { 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF }, { 0xFFFF000000000000, 0xFFFFFFFFFFFFFFFF },
+    { 0x0000FFFFFFFFFFFF, 0xFFFFFFFFFFFF0000 }, { 0, 0 }
+};
+
+// Stores a prediction and returns the four sums of its absolute differences
+[optimize(OptimizeAlwaysInline)]
+fn try_mode(pred: Pixel*, v: v128, inp: v128): v128 {
+    v128_store(pred, v);
+    return i32x4_extadd_pairwise_i16x8(u16x8_extadd_pairwise_u8x16(abs_diff_u8(v, inp)));
+}
+
+// In the comments below, v[n..] is v without its first n bytes, with zeros behind it, and a|b interleaves the first
+// elements of a and b.
+[optimize(OptimizeAlwaysInline)]
+fn choose_4x4_mode(inp: v128, best: v128*, avail: i32, edge: Pixel*, mpred: i32, penalty: i32): i32 {
+    var pred: Pixel[16][9];
+    var zero = i64x2_const_splat(0);
+    var border: v128;
+    var s1: v128;
+    var s2: v128;
+    var avg2: v128;
+    var avg3: v128;
+    var top: v128;
+    var top2: v128;
+    var top3: v128;
+    var t: v128;
+    var u: v128;
+    var sums: v128;
+    var dc128: v128;
+    var unavailable: v128;
+    var dc: u32;
+    var round: u32;
+    var key: u32;
+    var best_sad: i32;
+    var sad: i32;
+
+    // border: L3 L2 L1 L0 UL U0 .. U7, then U7 repeated
+    border = v128_load(&edge[-5]);
+    if (avail & AVAIL_TR) != 0 {
+        border = i32x4_replace_lane(border, 3, bits(i32, 0x01010101 * convert(u32, edge[7])));
+    } else {
+        border = i64x2_replace_lane(border, 1, bits(i64, 0x0101010101010101 * convert(u64, edge[3])));
+    }
+    s1 = i8x16_shuffle(border, zero, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
+    s2 = i8x16_shuffle(border, zero, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17);
+    avg2 = u8x16_avgr(border, s1);          // (a + b + 1) >> 1
+    avg3 = i8x16_sub(u8x16_avgr(border, s2), v128_and(v128_xor(border, s2), i8x16_const_splat(1)));
+    avg3 = u8x16_avgr(avg3, s1);            // (a + 2b + c + 2) >> 2
+
+    // DC
+    {
+        var sides = avail & (AVAIL_L | AVAIL_T);
+        dc = bits(u32, sum_lanes_u16(u16x8_extadd_pairwise_u8x16(v128_and(border, v128_load(&dc_mask[sides][0])))));
+        round = sides == (AVAIL_L | AVAIL_T) ? 4 : 2;
+        dc = sides != 0 ? (dc + round) >> (round == 4 ? 3 : 2) : 128;
+        dc128 = i8x16_splat(bits(i8, convert(u8, dc & 255)));
+        v128_store(&pred[8][0], dc128);
+        best_sad = sum_lanes_u16(u16x8_extadd_pairwise_u8x16(abs_diff_u8(dc128, inp)));
+        if mpred != 2 { best_sad += penalty; }
+    }
+
+    {
+        var a: v128;
+        var b: v128;
+        var c: v128;
+        var d: v128;
+        // 0: vertical, 3: diagonal down left, 7: vertical left
+        top = i8x16_shuffle(border, zero, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20);     // border[5..]
+        top2 = i8x16_shuffle(avg2, zero, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20);      // avg2[5..]
+        top3 = i8x16_shuffle(avg3, zero, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20);      // avg3[5..]
+        t = try_mode(&pred[0][0], i32x4_shuffle(top, top, 0, 0, 0, 0), inp);
+        a = t;
+        // u = top3 | top3[1..]
+        u = i32x4_shuffle(top3, i8x16_shuffle(top3, zero, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16), 0, 4, 1, 5);
+        // Rows top3, top3[1..], top3[2..], top3[3..]
+        t = try_mode(&pred[1][0], i64x2_shuffle(u, i32x4_shuffle(
+                i8x16_shuffle(top3, zero, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17),
+                i8x16_shuffle(top3, zero, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18), 0, 4, 1, 5), 0, 2), inp);
+        a = i16x8_narrow_i32x4(a, t);
+        // Rows top2, top3, top2[1..], top3[1..]
+        t = try_mode(&pred[2][0], i32x4_shuffle(i32x4_shuffle(top2,
+                i8x16_shuffle(top2, zero, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16), 0, 4, 1, 5), u, 0, 4, 1, 5), inp);
+        b = t;
+
+        // 1: horizontal, 8: horizontal up. rev = L0 L1 L2 L3 L3 L3 ...
+        {
+            var rev = i8x16_shuffle(border, border, 3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+            var next = i8x16_shuffle(rev, zero, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);   // rev[1..]
+            var next2 = i8x16_shuffle(rev, zero, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17);  // rev[2..]
+            var up2: v128;
+            var up3: v128;
+            u = i8x16_shuffle(rev, rev, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);            // rev | rev
+            // Each pixel of rev four times
+            t = try_mode(&pred[3][0], i8x16_shuffle(u, u, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23), inp);
+            b = i16x8_narrow_i32x4(b, t);
+            up2 = u8x16_avgr(rev, next);
+            up3 = i8x16_sub(u8x16_avgr(rev, next2), v128_and(v128_xor(rev, next2), i8x16_const_splat(1)));
+            up3 = u8x16_avgr(up3, next);
+            u = i8x16_shuffle(up2, up3, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);            // up2 | up3
+            top = i8x16_shuffle(u, zero, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17);         // u[2..]
+            t = try_mode(&pred[4][0], i16x8_shuffle(u, top, 0, 8, 1, 9, 2, 10, 3, 11), inp);
+            c = t;
+        }
+
+        // 4: diagonal down right, 6: horizontal down, 5: vertical right
+        t = try_mode(&pred[5][0], i8x16_shuffle(avg3, avg3, 3, 4, 5, 6, 2, 3, 4, 5, 1, 2, 3, 4, 0, 1, 2, 3), inp);
+        c = i16x8_narrow_i32x4(c, t);
+        // avg2 | avg3
+        u = i8x16_shuffle(avg2, avg3, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+        t = try_mode(&pred[6][0], i8x16_shuffle(u, u, 6, 7, 9, 11, 4, 5, 6, 7, 2, 3, 4, 5, 0, 1, 2, 3), inp);
+        d = t;
+        t = try_mode(&pred[7][0], i8x16_shuffle(u, u, 8, 10, 12, 14, 7, 9, 11, 13, 5, 8, 10, 12, 3, 7, 9, 11), inp);
+        d = i16x8_narrow_i32x4(d, t);
+
+        a = i16x8_narrow_i32x4(i32x4_extadd_pairwise_i16x8(a), i32x4_extadd_pairwise_i16x8(b));
+        c = i16x8_narrow_i32x4(i32x4_extadd_pairwise_i16x8(c), i32x4_extadd_pairwise_i16x8(d));
+        sums = i16x8_narrow_i32x4(i32x4_extadd_pairwise_i16x8(a), i32x4_extadd_pairwise_i16x8(c));
+    }
+
+    // A lane is (sum + penalty) << 3 | trial. The sum is at most 4080, and the penalty far below 4096.
+    t = v128_andnot(i16x8_splat(wrap_i16(penalty)), i16x8_eq(i16x8_const(0, 3, 7, 1, 8, 4, 6, 5), i16x8_splat(wrap_i16(mpred))));
+    sums = i16x8_shl(i16x8_add(sums, t), 3);
+    sums = v128_or(sums, i16x8_const(0, 1, 2, 3, 4, 5, 6, 7));
+    unavailable = v128_load(&missing_trials[avail & (AVAIL_T | AVAIL_L | AVAIL_TL)][0]);
+    sums = v128_or(sums, unavailable);
+    sums = u16x8_min(sums, i32x4_shuffle(sums, sums, 2, 3, 2, 3));
+    sums = u16x8_min(sums, i32x4_shuffle(sums, sums, 1, 1, 1, 1));
+    sums = u16x8_min(sums, u32x4_shr(sums, 16));
+    key = convert(u32, u16x8_extract_lane(sums, 0));
+    sad = bits(i32, key >> 3);
+    key = sad < best_sad ? key & 7 : 8;
+    best_sad = min(sad, best_sad);
+
+    *best = v128_load(&pred[key][0]);
+    return convert(i32, trial_to_mode[key]) + (best_sad << 4);
+}
+
+fn intra_choose_4x4_mode(blockin: Pixel*, blockpred: Pixel*, avail: i32, edge: Pixel*, mpred: i32, penalty: i32): i32 {
+    var best: v128;
+    var result = choose_4x4_mode(load_4x4(blockin, 16), &best, avail, edge, mpred, penalty);
+    store_4x4(blockpred, 16, best);
+    return result;
+}

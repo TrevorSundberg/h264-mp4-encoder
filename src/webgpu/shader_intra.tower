@@ -1,0 +1,481 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Key frames. A macroblock needs the finished ones to its left, above, and above to the right,
+// so those with the same x + 2y are encoded together. In P frames, the macroblocks that `pick`
+// has marked, by steps.
+import tower;
+import library.float_vectors;
+import library.vector_lanes;
+import library.vector_bits;
+import library.graphics.shader_modules;
+import shader_common;
+import shader_transform;
+import shader_whole;
+
+// Every pixel of the 9 modes of 4x4 blocks (clause 8.3.1.2) is one of 40 values: the 13 pixels
+// around the block, from the left column upwards to the end of the row above; the means of each
+// and the next one; the means of each, twice, with both neighbors; and the mean of the block.
+fn pixel_of(mode: i32, x: i32, y: i32): i32 {
+    var mean2 = 13;
+    var mean3 = 26;
+    if mode == 0 { return 5 + x; }
+    if mode == 1 { return 3 - y; }
+    if mode == 2 { return 39; }
+    if mode == 3 { return mean3 + 6 + x + y; }
+    if mode == 4 { return mean3 + 4 + x - y; }
+    if mode == 5 {
+        if 2 * x - y < -1 { return mean3 + 5 - y; }
+        return ((y & 1) != 0 ? mean3 : mean2) + 4 + x - (y >> 1);
+    }
+    if mode == 6 {
+        if 2 * y - x < -1 { return mean3 + 3 + x; }
+        return (x & 1) != 0 ? mean3 + 4 - y + (x >> 1) : mean2 + 3 - y + (x >> 1);
+    }
+    if mode == 7 { return (y & 1) != 0 ? mean3 + 6 + x + (y >> 1) : mean2 + 5 + x + (y >> 1); }
+    if x + 2 * y > 5 { return 0; }
+    if x + 2 * y == 5 { return mean3; }
+    return ((x & 1) != 0 ? mean3 : mean2) + 2 - y - (x >> 1);
+}
+struct PixelTable { words: u32[36]; }
+fn pixel_table(): PixelTable {
+    var table: PixelTable = default;
+    for (var i: i32 = 0; i < 36; i++) {
+        var word: u32 = 0;
+        for (var x: i32 = 3; x >= 0; x--) { word = word * 256 + bits(u32, pixel_of(i >> 2, x, i & 3)); }
+        table.words[i] = word;
+    }
+    return table;
+}
+/// The places among the 40 values of the 4 rows of each mode, a byte for every pixel.
+var PIXELS: PixelTable = comptime(pixel_table());
+
+[workgroup] var source_chroma: u32[32];
+[workgroup] var chroma: i32[162];
+[workgroup] var flat_chroma: i32[8];
+[workgroup] var plane_chroma: i32_3[2];
+/// The 40 values of two blocks
+[workgroup] var values: i32[80];
+[workgroup] var best: u32[2];
+[workgroup] var sums: i32[8];
+[workgroup] var total_4: i32;
+[workgroup] var predicted: i32[256];
+[workgroup] var work: i32[512];
+[workgroup] var found: i32[384];
+/// In each column of a block
+[workgroup] var counted: u32[96];
+[workgroup] var counts: u32[24];
+[workgroup] var modes: u32[16];
+[workgroup] var codes: u32[16];
+[workgroup] var dc: i32[16];
+[workgroup] var dc_levels: i32[24];
+/// Whether the macroblock is predicted as a whole, how, and the mode of chroma
+[workgroup] var choice: u32_4;
+
+fn chroma_at(c: i32, x: i32, y: i32): i32 { return chroma[c * 81 + (y + 1) * 9 + x + 1]; }
+
+fn source_chroma_block(c: u32, p: u32_2): Block {
+    var i = c * 16 + p.y * 8 + p.x;
+    return block_of(unpack(source_chroma[i]), unpack(source_chroma[i + 2]), unpack(source_chroma[i + 4]), unpack(source_chroma[i + 6]));
+}
+
+fn edge(p: i32_2, i: i32, has_right: bool): i32 {
+    if i < 4 { return at(InIntra, p.x - 1, p.y + 3 - max(i, 0)); }
+    return at(InIntra, p.x + min(i, has_right ? 12 : 8) - 5, p.y - 1);
+}
+fn row_4(base: u32, pixels: u32): i32_4 {
+    var places = unpack(pixels) + bits(i32, base);
+    return {values[places.x], values[places.y], values[places.z], values[places.w]};
+}
+fn row_chroma(mode: u32, c: i32, x: i32, y: i32): i32_4 {
+    if mode == 0 { return splat4i(flat_chroma[c * 4 + y / 4 * 2 + x / 4]); }
+    if mode == 1 { return splat4i(chroma_at(c, -1, y)); }
+    if mode == 2 { return {chroma_at(c, x, -1), chroma_at(c, x + 1, -1), chroma_at(c, x + 2, -1), chroma_at(c, x + 3, -1)}; }
+    return sloped(plane_chroma[c], x, y, 3);
+}
+
+fn predict_chroma(mode: u32, plane: u32, p: u32_2): Block {
+    var x = bits(i32, p.x) * 4;
+    var y = bits(i32, p.y) * 4;
+    var c = bits(i32, plane);
+    if mode == 0 { return repeat_row(splat4i(flat_chroma[plane * 4 + p.y * 2 + p.x])); }
+    if mode == 1 {
+        return block_of(splat4i(chroma_at(c, -1, y)), splat4i(chroma_at(c, -1, y + 1)),
+                        splat4i(chroma_at(c, -1, y + 2)), splat4i(chroma_at(c, -1, y + 3)));
+    }
+    if mode == 2 { return repeat_row({chroma_at(c, x, -1), chroma_at(c, x + 1, -1), chroma_at(c, x + 2, -1), chroma_at(c, x + 3, -1)}); }
+    return sloped_block(plane_chroma[plane], x, y, 3);
+}
+
+// Four invocations share a block, and take a row or a column each: id % 4 of block id / 4. After
+// every step they swap, through one half of `work` and then the other.
+fn put_line(id: u32, half: u32, v: i32_4): void {
+    var at = half * 256 + id / 4 * 16 + id % 4;
+    work[at] = v.x; work[at + 4] = v.y; work[at + 8] = v.z; work[at + 12] = v.w;
+}
+fn get_line(id: u32, half: u32): i32_4 {
+    var at = half * 256 + id * 4;
+    return {work[at], work[at + 1], work[at + 2], work[at + 3]};
+}
+fn start_row(id: u32, pixels: u32, prediction: i32_4): void {
+    var at = id * 4;
+    predicted[at] = prediction.x; predicted[at + 1] = prediction.y; predicted[at + 2] = prediction.z; predicted[at + 3] = prediction.w;
+    put_line(id, 0, forward_line(unpack(pixels) - prediction));
+}
+/// Returns the first coefficient, which is not quantized if there is a transform of its own for it.
+fn code_column(id: u32, block: u32, scale: i32_4, unscale: i32_4, shift: u32, has_dc: bool): i32 {
+    var c = forward_line(get_line(id, 0));
+    var first = c.x;
+    if has_dc && id % 4 == 0 { c.x = 0; }
+    var is_odd = id % 2 == 1;
+    var level = quantize_column(c, is_odd ? scale.zyzy : scale.xzxz, (1 << shift) / 3, shift);
+    var at = block * 16 + id % 4 * 4;
+    found[at] = level.x; found[at + 1] = level.y; found[at + 2] = level.z; found[at + 3] = level.w;
+    var some = min(abs(level), splat4i(1));
+    counted[block * 4 + id % 4] = bits(u32, some.x + some.y + some.z + some.w);
+    put_line(id, 1, level * (is_odd ? unscale.zyzy : unscale.xzxz));
+    return first;
+}
+fn back_to_columns(id: u32, coefficients: i32_4): void { put_line(id, 0, inverse_line(coefficients)); }
+/// The finished pixels of a column
+fn finish_column(id: u32): i32_4 {
+    var at = id / 4 * 16 + id % 4;
+    var prediction: i32_4 = {predicted[at], predicted[at + 4], predicted[at + 8], predicted[at + 12]};
+    return clamp(prediction + ((inverse_line(get_line(id, 0)) + 32) >> 6), splat4i(0), splat4i(255));
+}
+/// In the block p of luma
+fn store_column(p: u32_2, column: u32, v: i32_4): void {
+    var at = p.y * 128 + p.x * 4 + column + 33;
+    luma[at] = v.x; luma[at + 32] = v.y; luma[at + 64] = v.z; luma[at + 96] = v.w;
+}
+fn quantize_dc(value: i32_4, scale: i32, shift: u32): i32_4 {
+    var level = (abs(value) * scale + (1 << shift) / 3) >> shift;
+    return select_lanes(level, -level, less_lanes(value, splat4i(0)));
+}
+fn other_block(corner: u32_2): u32_2 { return {corner.x - 2, corner.y + 1}; }
+
+[compute(64, 1, 1)]
+fn intra(invocation: ComputeInvocation): void {
+    var group = invocation.workgroup_id;
+    var id = invocation.local_index;
+    // In a P frame, those that `pick` has marked are predicted as a whole.
+    var is_key = frame.is_key == 1;
+    // Near either endpoint the number of groups is floor(distance / 2) + 1.
+    // A dispatch on Y encodes odd distance. The middle and singleton waves
+    // use their own uniforms. No dispatch crosses a diagonal boundary.
+    var diagonal = wave.x;
+    var first_row = wave.y;
+    if is_key && (wave.x == 0 || wave.x == COLUMNS + 2 * ROWS - 3) {
+        var extent = invocation.workgroup_count;
+        var row_offset = extent.x + extent.y - 2; // One axis always has length one.
+        var distance = row_offset * 2 + (extent.y > 1 ? 1 : 0);
+        if wave.x == 0 {
+            diagonal = distance;
+        } else {
+            diagonal = wave.x - distance;
+            first_row = wave.y - row_offset;
+        }
+    }
+    var my = first_row + group.x + group.y;
+    var mx = diagonal - 2 * my;
+    if !is_key {
+        var marked = todo[TODO + wave.x * PER_CHAIN + group.x];
+        my = marked / COLUMNS;
+        mx = marked % COLUMNS;
+    }
+    var mb = my * COLUMNS + mx;
+    var luma_at = my * 16 * LUMA + mx * 4;
+    var chroma_base = my * 8 * CHROMA + mx * 2;
+    var has_left = mx > 0;
+    var has_top = my > 0;
+    var has_corner = has_top && mx + 1 < COLUMNS;
+
+    source[id] = picture[luma_at + id / 4 * LUMA + id % 4];
+    if id < 32 { source_chroma[id] = picture[(id >= 16 ? V_AT : U_AT) + chroma_base + id % 16 / 2 * CHROMA + id % 2]; }
+    if id < 21 {
+        var value: i32 = 128;
+        if has_top && (id > 0 || has_left) && (id < 17 || has_corner) {
+            var x = mx * 16 + id - 1;
+            value = bits(i32, (recon[(my * 16 - 1) * LUMA + x / 4] >> (x % 4 * 8)) & 255);
+        }
+        luma[id] = value;
+    }
+    if id < 16 {
+        var value = splat2i(128);
+        if has_left {
+            var words: u32_2 = {recon[luma_at + id * LUMA - 1], recon[(id >= 8 ? V_AT : U_AT) + chroma_base + id % 8 * CHROMA - 1]};
+            value = bits_lanes(i32_2, words >> 24);
+        }
+        luma[(id + 1) * 32] = value.x;
+        chroma[id / 8 * 81 + (id % 8 + 1) * 9] = value.y;
+    }
+    if id < 18 {
+        var value: i32 = 128;
+        if has_top && (id % 9 > 0 || has_left) {
+            var x = mx * 8 + id % 9 - 1;
+            value = bits(i32, (recon[(id >= 9 ? V_AT : U_AT) + (my * 8 - 1) * CHROMA + x / 4] >> (x % 4 * 8)) & 255);
+        }
+        chroma[id / 9 * 81 + id % 9] = value;
+    }
+    if id < 2 { atomic_store(&best[id], 0xffffffff); }
+    if id < 8 { atomic_store(&sums[id], 0); }
+    if id == 0 { atomic_store(&total_4, 0); }
+    workgroup_barrier();
+
+    // Clauses 8.3.3 and 8.3.4, what takes a sum over the edges
+    if id < 2 {
+        sum_edges(InIntra, id, has_left, has_top);
+    } else if id < 4 {
+        var c = bits(i32, id) - 2;
+        var slope = splat2i(0);
+        for (var i: i32 = 0; i < 4; i++) {
+            var d: i32_2 = {chroma_at(c, 4 + i, -1) - chroma_at(c, 2 - i, -1), chroma_at(c, -1, 4 + i) - chroma_at(c, -1, 2 - i)};
+            slope = slope + d * (i + 1);
+        }
+        plane_chroma[c] = prepend_lane(16 * (chroma_at(c, -1, 7) + chroma_at(c, 7, -1)), (slope * 34 + 32) >> 6);
+    } else if id < 12 {
+        var c = (bits(i32, id) - 4) / 4;
+        var place: u32_2 = {id % 2, id / 2 % 2};
+        var p = bits_lanes(i32_2, place);
+        var row: i32 = 2;
+        var column: i32 = 2;
+        for (var i: i32 = 0; i < 4; i++) { row += chroma_at(c, p.x * 4 + i, -1); column += chroma_at(c, -1, p.y * 4 + i); }
+        var value: i32 = 128;
+        if has_left && has_top && p.x == p.y { value = (row + column) >> 3; }
+        else if has_top && (p.x >= p.y || !has_left) { value = row >> 2; }
+        else if has_left { value = column >> 2; }
+        flat_chroma[id - 4] = value;
+    }
+    workgroup_barrier();
+
+    // The whole macroblock at once
+    // The corner may belong to a macroblock that is not finished, at the start of a chain in a P frame.
+    var has_plane = has_left && has_top && (is_key || wave.x > 0 || motion[(mb - COLUMNS - 1) * 4] != NO_VECTOR);
+    var is_possible: bool[4] = {has_top, has_left, true, has_plane};
+    if is_possible[id / 16] {
+        var p: u32_2 = {id % 4, id / 4 % 4};
+        atomic_add(&sums[id / 16], satd(subtract(source_block(p), predict_16(InIntra, id / 16, p))));
+    }
+    // The modes of chroma have the first three the other way around.
+    var chroma_order: u32[4] = {2, 1, 0, 3};
+    if id < 32 && is_possible[chroma_order[id / 8]] {
+        var p: u32_2 = {id % 2, id / 2 % 2};
+        atomic_add(&sums[4 + id / 8], satd(subtract(source_chroma_block(id / 4 % 2, p), predict_chroma(id / 8, id / 4 % 2, p))));
+    }
+
+    // Every 4x4 block by itself. Those with the same x + 2y are independent, so there are 10 steps
+    // of one or two blocks, and an invocation for each mode of both.
+    var left_mb = mb - (has_left ? 1 : 0);
+    var left_modes = has_left ? {blocks[left_mb * BLOCK + MODES], blocks[left_mb * BLOCK + MODES + 1]} : splat2u(0x22222222);
+    var above = mb - (has_top ? COLUMNS : 0);
+    var top_modes = has_top ? {blocks[above * BLOCK + MODES], blocks[above * BLOCK + MODES + 1]} : splat2u(0x22222222);
+    var shift = 15 + frame.qp / 6;
+    var mode = id % 9;
+    var pixels: u32_4 = {PIXELS.words[mode * 4], PIXELS.words[mode * 4 + 1], PIXELS.words[mode * 4 + 2], PIXELS.words[mode * 4 + 3]};
+    for (var step: u32 = 0; step < 10 && is_key; step++) {
+        var first_x = step < 4 ? step : 2 + step % 2;
+        var corner: u32_2 = {first_x, (step - first_x) / 2};
+        var is_double = step > 1 && step < 8;
+        // The 40 values of each block, three by an invocation, and the last one of each by two others
+        if id < (is_double ? 26 : 13) || id == 32 || (id == 33 && is_double) {
+            var is_second = id == 33 || (id >= 13 && id < 26);
+            var p = is_second ? other_block(corner) : corner;
+            var q = bits_lanes(i32_2, p) * 4;
+            var base: u32 = is_second ? 40 : 0;
+            if id < 26 {
+                var b = block_number(p);
+                var has_right = b == 5 ? has_corner : b != 3 && b != 7 && b != 11 && b != 13 && b != 15;
+                var k = bits(i32, id % 13);
+                var value = edge(q, k, has_right);
+                var next = edge(q, k + 1, has_right);
+                values[base + id % 13] = value;
+                values[base + id % 13 + 13] = (value + next + 1) >> 1;
+                values[base + id % 13 + 26] = (edge(q, k - 1, has_right) + 2 * value + next + 2) >> 2;
+            } else {
+                var left = has_left || p.x > 0;
+                var top = has_top || p.y > 0;
+                var column = at(InIntra, q.x - 1, q.y) + at(InIntra, q.x - 1, q.y + 1) + at(InIntra, q.x - 1, q.y + 2) + at(InIntra, q.x - 1, q.y + 3);
+                var row = at(InIntra, q.x, q.y - 1) + at(InIntra, q.x + 1, q.y - 1) + at(InIntra, q.x + 2, q.y - 1) + at(InIntra, q.x + 3, q.y - 1);
+                values[base + 39] = top ? (left ? (row + column + 4) >> 3 : (row + 2) >> 2) : (left ? (column + 2) >> 2 : 128);
+            }
+        }
+        workgroup_barrier();
+
+        var slot = id / 9;
+        var p = slot == 1 ? other_block(corner) : corner;
+        var b = block_number(p);
+        var left = has_left || p.x > 0;
+        var top = has_top || p.y > 0;
+        var is_used = (slot == 0 || (slot == 1 && is_double)) && (mode == 2 || ((top || mode == 1 || mode == 8) && (left || mode == 0 || mode == 3 || mode == 7)));
+        var key: u32 = 0;
+        var code: u32 = 15;
+        if is_used {
+            // Clause 8.3.1.1: the smaller mode of the blocks to the left and above
+            var likely: u32 = 2;
+            if left && top {
+                var i = block_number({3, p.y});
+                var j = block_number({p.x, 3});
+                var a = (lane(left_modes, i / 8) >> (i % 8 * 4)) & 15;
+                var c = (lane(top_modes, j / 8) >> (j % 8 * 4)) & 15;
+                if p.x > 0 { a = modes[block_number({p.x - 1, p.y})]; }
+                if p.y > 0 { c = modes[block_number({p.x, p.y - 1})]; }
+                likely = min(a, c);
+            }
+            if mode != likely { code = mode - (mode > likely ? 1 : 0); }
+            var base = slot * 40;
+            var prediction = block_of(row_4(base, pixels.x), row_4(base, pixels.y), row_4(base, pixels.z), row_4(base, pixels.w));
+            var residual = subtract(source_block(p), prediction);
+            key = (bits(u32, satd(residual) + convert(i32, frame.lambda * (mode == likely ? 1.0 : 4.0))) << 4) | mode;
+            atomic_min(&best[slot], key);
+        }
+        workgroup_barrier();
+        if is_used && atomic_load(&best[slot]) == key {
+            modes[b] = mode;
+            codes[b] = code;
+            atomic_add(&total_4, bits(i32, key >> 4));
+        }
+        var is_working = id < (is_double ? 8 : 4);
+        var own = id / 4 == 1 ? other_block(corner) : corner;
+        if is_working {
+            var chosen = atomic_load(&best[id / 4]) & 15;
+            start_row(id, source[(own.y * 4 + id % 4) * 4 + own.x], row_4(id / 4 * 40, PIXELS.words[chosen * 4 + id % 4]));
+        }
+        workgroup_barrier();
+        if id < 2 { atomic_store(&best[id], 0xffffffff); }
+        if is_working { code_column(id, block_number(own), frame.scale, frame.unscale, shift, false); }
+        workgroup_barrier();
+        if is_working { back_to_columns(id, get_line(id, 1)); }
+        workgroup_barrier();
+        if is_working { store_column(own, id % 4, finish_column(id)); }
+        workgroup_barrier();
+    }
+
+    if id == 0 {
+        var least = splat2i(1 << 30);
+        var chosen = splat2u(0);
+        for (var i: u32 = 0; i < 4; i++) {
+            var sum: i32_2 = {atomic_load(&sums[i]), atomic_load(&sums[4 + i]) + convert(i32, frame.lambda * convert(f32, min(i * 2 + 1, 5)))};
+            if sum.x < least.x && is_possible[i] { least.x = sum.x; chosen.x = i; }
+            if sum.y < least.y && is_possible[chroma_order[i]] { least.y = sum.y; chosen.y = i; }
+        }
+        var whole: u32 = !is_key || least.x <= atomic_load(&total_4) + convert(i32, frame.lambda * 6.0) ? 1 : 0;
+        choice = {whole, chosen.x, chosen.y, 0};
+    }
+    var chosen = workgroup_uniform_load(&choice);
+
+    if chosen.x == 1 {
+        var p = block_at(id / 4);
+        var place = p.y * 4 + p.x;
+        start_row(id, source[(p.y * 4 + id % 4) * 4 + p.x], row_16(InIntra, chosen.y, bits(i32, p.x) * 4, bits(i32, p.y * 4 + id % 4)));
+        workgroup_barrier();
+        var first = code_column(id, id / 4, frame.scale, frame.unscale, shift, true);
+        if id % 4 == 0 { dc[place] = first; }
+        if id < 16 { modes[id] = 2; }
+        workgroup_barrier();
+        if id == 0 {
+            var m = hadamard(block_of({dc[0], dc[1], dc[2], dc[3]}, {dc[4], dc[5], dc[6], dc[7]}, {dc[8], dc[9], dc[10], dc[11]}, {dc[12], dc[13], dc[14], dc[15]}));
+            var scale_shift = frame.qp / 6;
+            for (var i: u32 = 0; i < 4; i++) {
+                var rounded = m.rows[i] + select_lanes(splat4i(1), splat4i(0), less_lanes(m.rows[i], splat4i(0)));
+                m.rows[i] = quantize_dc(rounded / 2, frame.scale.x, shift + 1);
+                dc_levels[i * 4] = m.rows[i].x; dc_levels[i * 4 + 1] = m.rows[i].y; dc_levels[i * 4 + 2] = m.rows[i].z; dc_levels[i * 4 + 3] = m.rows[i].w;
+            }
+            m = hadamard(m); // Back to rows
+            for (var i: u32 = 0; i < 4; i++) {
+                var row = m.rows[i] * frame.dc_unscale * 16;
+                if scale_shift >= 6 { row = row << (scale_shift - 6); } else { row = (row + (1 << (5 - scale_shift))) >> (6 - scale_shift); }
+                dc[i * 4] = row.x; dc[i * 4 + 1] = row.y; dc[i * 4 + 2] = row.z; dc[i * 4 + 3] = row.w;
+            }
+        }
+        workgroup_barrier();
+        var row = get_line(id, 1);
+        if id % 4 == 0 { row.x = dc[place]; }
+        back_to_columns(id, row);
+        workgroup_barrier();
+        store_column(p, id % 4, finish_column(id));
+        workgroup_barrier();
+    }
+
+    // Chroma
+    var chroma_shift = 15 + frame.chroma_qp / 6;
+    var p: u32_2 = {id / 4 % 2, id / 8 % 2};
+    var plane = id / 16;
+    if id < 32 {
+        start_row(id, source_chroma[plane * 16 + (p.y * 4 + id % 4) * 2 + p.x], row_chroma(chosen.z, bits(i32, plane), bits(i32, p.x) * 4, bits(i32, p.y * 4 + id % 4)));
+    }
+    workgroup_barrier();
+    if id < 32 {
+        var first = code_column(id, 16 + id / 4, frame.chroma_scale, frame.chroma_unscale, chroma_shift, true);
+        if id % 4 == 0 { dc[id / 4] = first; }
+    }
+    workgroup_barrier();
+    if id < 2 {
+        var i = id * 4;
+        var c: i32_4 = {dc[i], dc[i + 1], dc[i + 2], dc[i + 3]};
+        var t = quantize_dc({c.x + c.y + c.z + c.w, c.x - c.y + c.z - c.w, c.x + c.y - c.z - c.w, c.x - c.y - c.z + c.w}, frame.chroma_scale.x, chroma_shift + 1);
+        var sums_of_t: i32_4 = {t.x + t.y + t.z + t.w, t.x - t.y + t.z - t.w, t.x + t.y - t.z - t.w, t.x - t.y - t.z + t.w};
+        var d = (sums_of_t * frame.chroma_unscale.x) >> 1;
+        dc_levels[16 + i] = t.x; dc_levels[17 + i] = t.y; dc_levels[18 + i] = t.z; dc_levels[19 + i] = t.w;
+        dc[i] = d.x; dc[i + 1] = d.y; dc[i + 2] = d.z; dc[i + 3] = d.w;
+    }
+    workgroup_barrier();
+    if id < 32 {
+        var row = get_line(id, 1);
+        if id % 4 == 0 { row.x = dc[id / 4]; }
+        back_to_columns(id, row);
+    }
+    workgroup_barrier();
+    if id < 32 {
+        var v = finish_column(id);
+        var at = plane * 81 + p.y * 36 + p.x * 4 + id % 4 + 10;
+        chroma[at] = v.x; chroma[at + 9] = v.y; chroma[at + 18] = v.z; chroma[at + 27] = v.w;
+    }
+    if id < 24 { counts[id] = counted[id * 4] + counted[id * 4 + 1] + counted[id * 4 + 2] + counted[id * 4 + 3]; }
+    workgroup_barrier();
+
+    // Everything into the buffers
+    var i = (id / 4 + 1) * 32 + id % 4 * 4 + 1;
+    recon[luma_at + id / 4 * LUMA + id % 4] = pack({luma[i], luma[i + 1], luma[i + 2], luma[i + 3]});
+    if id < 32 {
+        var j = id / 16 * 81 + (id % 16 / 2 + 1) * 9 + id % 2 * 4 + 1;
+        recon[(id >= 16 ? V_AT : U_AT) + chroma_base + id % 16 / 2 * CHROMA + id % 2] = pack({chroma[j], chroma[j + 1], chroma[j + 2], chroma[j + 3]});
+    }
+    var out = mb * LEVELS;
+    for (var k = id; k < 192; k += 64) {
+        if counts[k / 8] > 0 { levels[out + k] = pack_vector({found[k * 2], found[k * 2 + 1]}); }
+    }
+    if id < 8 { levels[out + LUMA_DC + id] = pack_vector({dc_levels[id * 2], dc_levels[id * 2 + 1]}); }
+    if id < 4 {
+        levels[out + CHROMA_DC + id] = pack_vector({dc_levels[16 + id * 2], dc_levels[17 + id * 2]});
+        motion[mb * 4 + id] = NO_VECTOR;
+    }
+    if id == 0 {
+        var pattern: u32 = 0;
+        for (var j: u32 = 0; j < 16; j++) { if counts[j] > 0 { pattern |= 1 << (j / 4); } }
+        var flags = INTRA | (chosen.z << 10);
+        if chosen.x == 1 {
+            flags |= INTRA_16 | (chosen.y << 8);
+            if pattern > 0 { pattern = 15; }
+        }
+        var has_some = splat2u(0);
+        for (var j: u32 = 0; j < 8; j++) {
+            var some: u32_2 = {counts[16 + j], bits(u32, abs(dc_levels[16 + j]))};
+            has_some = has_some | some;
+        }
+        flags |= pattern | (has_some.x > 0 ? 32 : has_some.y > 0 ? 16 : 0);
+        var to = mb * BLOCK;
+        blocks[to] = flags;
+        for (var j: u32 = 0; j < 2; j++) {
+            var packed: u32 = 0;
+            var coded_modes: u32 = 0;
+            for (var k: u32 = 0; k < 8; k++) { packed |= modes[j * 8 + k] << (k * 4); coded_modes |= codes[j * 8 + k] << (k * 4); }
+            blocks[to + MODES + j] = packed;
+            blocks[to + CODES + j] = coded_modes;
+        }
+        for (var row: u32 = 0; row < 6; row++) {
+            var packed: u32 = 0;
+            for (var j: u32 = 0; j < 4; j++) { packed |= counts[row < 4 ? block_number({j, row}) : row * 4 + j] << (j * 8); }
+            blocks[to + COUNTS + row] = packed;
+        }
+        blocks[to + RUN] = 0;
+    }
+}

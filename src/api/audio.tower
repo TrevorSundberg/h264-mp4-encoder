@@ -1,0 +1,709 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Raw audio of any kind for the core's audio encoder (the hme_audio_* exports, src/audio/audio.tower). The samples stay
+// in JavaScript until they go into the core's memory, piece by piece.
+import tower;
+import library.js;
+import library.bytes;
+import library.bytes_types;
+import js_helpers;
+import nullish_errors;
+import native;
+import .module.hme;
+
+// Raw audio whose kind is settled.
+struct Sound {
+    // One Uint8Array for each channel, or a single one in which the channels alternate (a JavaScript array).
+    planes: JsValue;
+    // A SampleFormat of hme.tower.
+    kind: u32;
+    is_big_endian: bool;
+    sample_rate: u32;
+    channels: u32;
+    // Samples per channel.
+    length: usize;
+    // The channel mask of a WAV file, or 0 for the usual order.
+    speakers: u32;
+}
+
+// What the header of a file has to say about a track that this library encodes.
+struct SoundHeader {
+    config: ByteBuffer;
+    sample_rate: u32;
+    channels: u32;
+    // Samples by which the decoded sound is late.
+    delay: u32;
+}
+
+var MaxChannels: u32 = 8;
+
+// Samples per channel that go into linear memory at once.
+fn sound_piece(): usize { return 16384; }
+
+// The kinds in the order of SampleFormat in hme.tower, with the bytes of a sample.
+fn kind_name(kind: u32): u8* {
+    match kind {
+        0 => { return "u8"; }
+        1 => { return "s8"; }
+        2 => { return "s16"; }
+        3 => { return "s24"; }
+        4 => { return "s32"; }
+        5 => { return "f32"; }
+        6 => { return "f64"; }
+        7 => { return "alaw"; }
+        8 => { return "ulaw"; }
+        _ => { return null; }
+    }
+}
+
+fn kind_bytes(kind: u32): u32 {
+    match kind {
+        2 => { return 2; }
+        3 => { return 3; }
+        4 => { return 4; }
+        5 => { return 4; }
+        6 => { return 8; }
+        _ => { return 1; }
+    }
+}
+
+// `${name} must be from ${low} to ${high}, not ${String(value)}` unless the value is a number in [low, high].
+fn check_range(name: u8*, value: JsValue, low: i64, high: i64): JsValue {
+    if value.type() == JsType.Number {
+        var number = value.number();
+        if number >= convert(f64, low) && number <= convert(f64, high) { return js_undefined(); }
+    }
+    var text: Text = default;
+    defer text.dispose();
+    text.add(name);
+    text.add(" must be from ");
+    text.add_integer(low);
+    text.add(" to ");
+    text.add_integer(high);
+    text.add(", not ");
+    text.add_value(value);
+    return js_throw(text.error(JsErrorKind.RangeError));
+}
+
+fn check_sound(sample_rate: JsValue, channels: JsValue): JsValue {
+    var result = check_range("sampleRate", sample_rate, 1000, 1000000);
+    if result.ok() { result = check_range("numberOfChannels", channels, 1, convert(i64, MaxChannels)); }
+    if result.ok() && !is_integer(channels) {
+        result = throw_with_value(JsErrorKind.RangeError, "numberOfChannels must be an integer, not ", channels, "");
+    }
+    return result;
+}
+
+// /^(.+?)(be)?(-planar)?$/.exec(text): the shortest name that leaves "", "be", "-planar" or "be-planar".
+// False if nothing matches, which needs a name of at least one character and no line terminator.
+fn parse_format(text: ByteBuffer*, name_length: usize*, is_big_endian: bool*, is_planar: bool*): bool {
+    var data = text.data;
+    var length = text.length;
+    for (var i: usize = 0; i < length; i++) {
+        var byte = data[i];
+        if byte == 10 || byte == 13 { return false; }
+        // U+2028 and U+2029, the other line terminators of JavaScript.
+        if byte == 226 && i + 2 < length && data[i + 1] == 128 && (data[i + 2] == 168 || data[i + 2] == 169) { return false; }
+    }
+    var ends_planar = length >= 7 && bytes_compare(data + length - 7, 7, "-planar", 7) == 0;
+    if ends_planar && length >= 10 && bytes_compare(data + length - 9, 2, "be", 2) == 0 {
+        *name_length = length - 9;
+        *is_big_endian = true;
+        *is_planar = true;
+        return true;
+    }
+    if ends_planar && length >= 8 {
+        *name_length = length - 7;
+        *is_big_endian = false;
+        *is_planar = true;
+        return true;
+    }
+    if length >= 3 && bytes_compare(data + length - 2, 2, "be", 2) == 0 {
+        *name_length = length - 2;
+        *is_big_endian = true;
+        *is_planar = false;
+        return true;
+    }
+    *name_length = length;
+    *is_big_endian = false;
+    *is_planar = false;
+    return length >= 1;
+}
+
+// Settles the kind of raw samples. `arrays` (a JavaScript array of Uint8Array) has one for each channel if
+// there is more than one.
+fn describe(arrays: JsValue, format: JsValue, sample_rate: JsValue, channels: JsValue, out: Sound*): JsValue {
+    // RegExp.prototype.exec converts the format with ToString, as String.prototype.concat does.
+    var format_text = js_literal("").call1("concat", format);
+    if format_text.failed() { return format_text; }
+    var text: ByteBuffer = default;
+    defer bytes_dispose(&text);
+    if !format_text.utf8(&text) { return js_failed(); }
+    var name_length: usize = 0;
+    var is_big_endian = false;
+    var is_planar = false;
+    var kind: i32 = -1;
+    if parse_format(&text, &name_length, &is_big_endian, &is_planar) {
+        for (var i: u32 = 0; i < SampleFormat.Count; i++) {
+            var known = kind_name(i);
+            var known_length: usize = 0;
+            while known[known_length] != 0 { known_length++; }
+            if known_length == name_length && bytes_compare(text.data, name_length, known, known_length) == 0 {
+                kind = convert(i32, i);
+            }
+        }
+    }
+    if kind < 0 || (is_big_endian && kind_bytes(convert(u32, kind)) == 1) {
+        var message: Text = default;
+        defer message.dispose();
+        message.add("Unknown audio format: ");
+        message.add_value(format_text);
+        return js_throw(message.error(JsErrorKind.RangeError));
+    }
+    var checked = check_sound(sample_rate, channels);
+    if checked.failed() { return checked; }
+    var channel_count = channels.number();
+    var planes = arrays;
+    if is_planar && arrays.length() == 1 {
+        var size = convert(f64, arrays.at(0).length()) / channel_count;
+        planes = js_array();
+        for (var i: u32 = 0; convert(f64, i) < channel_count; i++) {
+            planes.append(arrays.at(0).call2("subarray", js_number(convert(f64, i) * size), js_number(convert(f64, i + 1) * size)));
+        }
+    }
+    var plane_count = planes.length();
+    var width = convert(f64, kind_bytes(convert(u32, kind))) * (channel_count / convert(f64, plane_count));
+    var first_length = planes.at(0).length();
+    var length = convert(f64, first_length) / width;
+    var is_whole = length == js_trunc(length) && length - length == 0.0;
+    var total: f64 = 0.0;
+    for (var i: u32 = 0; i < plane_count; i++) {
+        var plane_length = planes.at(i).length();
+        if plane_length != first_length { is_whole = false; }
+        total += convert(f64, plane_length);
+    }
+    if !is_whole {
+        var message: Text = default;
+        defer message.dispose();
+        message.add_number(total);
+        message.add(" bytes are not a whole number of ");
+        message.add_value(format_text);
+        message.add(" samples for ");
+        message.add_value(channels);
+        message.add(" channels");
+        return js_throw(message.error(JsErrorKind.RangeError));
+    }
+    out.planes = planes;
+    out.kind = convert(u32, kind);
+    out.is_big_endian = is_big_endian;
+    out.sample_rate = convert(u32, js_round(sample_rate.number()));
+    out.channels = convert(u32, channel_count);
+    out.length = convert(usize, length);
+    out.speakers = 0;
+    return js_undefined();
+}
+
+// Unlike to_bytes, this does not take a Blob or a list of numbers for a sound without samples.
+fn samples_of(data: JsValue): JsValue {
+    // /ArrayBuffer]$/.test(Object.prototype.toString.call(data)): ArrayBuffer or SharedArrayBuffer, of any realm.
+    if !js_global("ArrayBuffer").call1("isView", data).truthy() {
+        var name = data.brand();
+        if name.failed() { return name; }
+        var text: ByteBuffer = default;
+        defer bytes_dispose(&text);
+        if !name.utf8(&text) { return js_failed(); }
+        if text.length < 11 || bytes_compare(text.data + text.length - 11, 11, "ArrayBuffer", 11) != 0 {
+            return js_throw_error(JsErrorKind.TypeError, "Audio data must be a typed array or an ArrayBuffer");
+        }
+    }
+    return to_bytes(data);
+}
+
+// ---------------------------------------------------------------------------------------
+// WAV files
+// ---------------------------------------------------------------------------------------
+
+fn little_16(data: u8*): u32 { return convert(u32, data[0]) | (convert(u32, data[1]) << 8); }
+fn little_32(data: u8*): u32 { return little_16(data) | (little_16(data + 2) << 16); }
+
+fn same_name(data: u8*, name: u8*): bool { return bytes_compare(data, 4, name, 4) == 0; }
+
+// A SampleFormat as the kind found so far (-1 for none).
+fn sample_kind(format: u32): i32 { return convert(i32, format); }
+
+// Bytes of the file at a position that the loop knows to be inside it.
+fn wav_read(file: JsValue, at: f64, out: u8*, count: usize): usize {
+    return file.read_bytes(convert(usize, at), out, count);
+}
+
+// Finds the samples in a WAV file.
+fn read_wav(file: JsValue, out: Sound*): JsValue {
+    var length = convert(f64, file.length());
+    var header: u8[12] = default;
+    var have = wav_read(file, 0.0, &header[0], 12);
+    var is_riff = same_name(&header[0], "RIFF") || same_name(&header[0], "RF64") || same_name(&header[0], "BW64");
+    if have < 12 || !is_riff || !same_name(&header[8], "WAVE") {
+        return js_throw_error(JsErrorKind.Error, "This is not a WAV file");
+    }
+    var kind: i32 = -1;
+    var sample_rate: f64 = 0.0;
+    var channels: f64 = 0.0;
+    var block_size: f64 = 0.0;
+    var speakers: u32 = 0;
+    // The size of files with more than 4 GB.
+    var long_size = js_infinity();
+    // Without samples, the size is 0, but also in a file that was never completed.
+    var is_complete = convert(f64, little_32(&header[4])) + 8.0 == length;
+    var at: f64 = 12.0;
+    while at + 8.0 <= length {
+        var chunk: u8[8] = default;
+        wav_read(file, at, &chunk[0], 8);
+        var size = convert(f64, little_32(&chunk[4]));
+        var start = at + 8.0;
+        if same_name(&chunk[0], "ds64") && start + 16.0 <= length {
+            var sizes: u8[8] = default;
+            wav_read(file, start + 8.0, &sizes[0], 8);
+            long_size = convert(f64, little_32(&sizes[0])) + convert(f64, little_32(&sizes[4])) * 4294967296.0;
+            if long_size == 0.0 { long_size = js_infinity(); }
+        } else if same_name(&chunk[0], "fmt ") && size >= 16.0 && start + size <= length {
+            var fields: u8[26] = default;
+            wav_read(file, start, &fields[0], size >= 26.0 ? 26 : 16);
+            var is_extended = little_16(&fields[0]) == 65534 && size >= 26.0;
+            var tag = little_16(is_extended ? &fields[24] : &fields[0]);
+            channels = convert(f64, little_16(&fields[2]));
+            sample_rate = convert(f64, little_32(&fields[4]));
+            block_size = convert(f64, little_16(&fields[12]));
+            speakers = is_extended ? little_32(&fields[20]) : 0;
+            var bytes = block_size / channels;
+            kind = -1;
+            if tag == 1 {
+                if bytes == 1.0 { kind = sample_kind(SampleFormat.U8); }
+                if bytes == 2.0 { kind = sample_kind(SampleFormat.S16); }
+                if bytes == 3.0 { kind = sample_kind(SampleFormat.S24); }
+                if bytes == 4.0 { kind = sample_kind(SampleFormat.S32); }
+            } else if tag == 3 {
+                if bytes == 8.0 { kind = sample_kind(SampleFormat.F64); }
+                if bytes == 4.0 { kind = sample_kind(SampleFormat.F32); }
+            } else if tag == 6 {
+                kind = sample_kind(SampleFormat.ALaw);
+            } else if tag == 7 {
+                kind = sample_kind(SampleFormat.ULaw);
+            }
+            if kind < 0 {
+                var message: Text = default;
+                defer message.dispose();
+                message.add("Unsupported WAV file: format ");
+                message.add_integer(convert(i64, tag));
+                message.add(" with ");
+                message.add_number(bytes * 8.0);
+                message.add(" bits");
+                return js_throw(message.error(JsErrorKind.Error));
+            }
+        } else if same_name(&chunk[0], "data") && kind >= 0 {
+            var stated = size == 4294967295.0 ? long_size : (size != 0.0 ? size : (is_complete ? 0.0 : js_infinity()));
+            var available = js_min(stated, length - start);
+            var remainder = block_size == 0.0 ? js_nan() : js_remainder_integer(available, convert(i64, block_size));
+            var arrays = js_array();
+            arrays.append(file.call2("subarray", js_number(start), js_number(start + available - remainder)));
+            var described = describe(arrays, js_literal(kind_name(convert(u32, kind))), js_number(sample_rate),
+                js_number(channels), out);
+            if described.failed() { return described; }
+            out.speakers = speakers;
+            return js_undefined();
+        }
+        at = start + size + js_remainder_integer(size, 2);
+    }
+    return js_throw_error(JsErrorKind.Error, "The WAV file has no samples");
+}
+
+// ---------------------------------------------------------------------------------------
+// Every input of addAudio
+// ---------------------------------------------------------------------------------------
+
+// The formats that typed arrays stand for. Uint8Array is not among them, as it is used for bytes of any kind.
+fn array_format(data: JsValue): JsValue {
+    var name = data.brand();
+    if name.failed() { return name; }
+    if name.equals("Int8Array") { return js_literal("s8"); }
+    if name.equals("Int16Array") { return js_literal("s16"); }
+    if name.equals("Int32Array") { return js_literal("s32"); }
+    if name.equals("Float32Array") { return js_literal("f32"); }
+    if name.equals("Float64Array") { return js_literal("f64"); }
+    return js_undefined();
+}
+
+// ToLength, as Array.from({ length }) reads the count.
+fn array_length(value: JsValue, out: f64*): bool {
+    var number: f64 = 0.0;
+    if !js_to_number(value, &number) { return false; }
+    var whole = js_integer_or_infinity(number);
+    *out = whole <= 0.0 ? 0.0 : js_min(whole, 9007199254740991.0);
+    return true;
+}
+
+// An AudioBuffer of Web Audio: one Float32Array for each channel.
+fn read_audio_buffer(source: JsValue, out: Sound*): JsValue {
+    var channels = source.get("numberOfChannels");
+    if channels.failed() { return channels; }
+    var sample_rate = source.get("sampleRate");
+    if sample_rate.failed() { return sample_rate; }
+    var count: f64 = 0.0;
+    if !array_length(channels, &count) { return js_failed(); }
+    var planes = js_array();
+    for (var i: f64 = 0.0; i < count; i += 1.0) {
+        var plane = to_bytes(source.call1("getChannelData", js_number(i)));
+        if plane.failed() { return plane; }
+        planes.append(plane);
+    }
+    return describe(planes, js_literal("f32-planar"), sample_rate, channels, out);
+}
+
+// `format.endsWith("-planar")` of an AudioData, whose format is a string unless something imitates it.
+fn ends_planar(format: JsValue, result: bool*): bool {
+    if format.is_string() {
+        var text: ByteBuffer = default;
+        defer bytes_dispose(&text);
+        if !format.utf8(&text) { return false; }
+        *result = text.length >= 7 && bytes_compare(text.data + text.length - 7, 7, "-planar", 7) == 0;
+        return true;
+    }
+    // JavaScriptCore quotes the expression in its message; `format2` is the name that callers have always seen there.
+    if format.is_nullish() {
+        js_throw(nullish_read_error("format2", "endsWith", format.is_null()));
+        return false;
+    }
+    var method = format.get("endsWith");
+    if method.failed() { return false; }
+    if !method.is_function() {
+        js_throw(not_function_error("format2.endsWith", method, "format2.endsWith(\"-planar\")"));
+        return false;
+    }
+    var arguments: JsValue[1] = {js_literal("-planar")};
+    var answer = method.invoke_with(format, &arguments[0], 1);
+    if answer.failed() { return false; }
+    *result = answer.truthy();
+    return true;
+}
+
+// An AudioData of WebCodecs: copied plane by plane.
+fn read_audio_data(source: JsValue, out: Sound*): JsValue {
+    var format = source.get("format");
+    if format.failed() { return format; }
+    var channels = source.get("numberOfChannels");
+    if channels.failed() { return channels; }
+    var sample_rate = source.get("sampleRate");
+    if sample_rate.failed() { return sample_rate; }
+    if !format.truthy() { return js_throw_error(JsErrorKind.Error, "The AudioData is closed, or its format is unknown"); }
+    var is_planar = false;
+    if !ends_planar(format, &is_planar) { return js_failed(); }
+    var count: f64 = 1.0;
+    if is_planar && !array_length(channels, &count) { return js_failed(); }
+    var planes = js_array();
+    for (var i: f64 = 0.0; i < count; i += 1.0) {
+        var options = js_object();
+        options.set_number("planeIndex", i);
+        var plane = js_new1("Uint8Array", source.call1("allocationSize", options));
+        if plane.failed() { return plane; }
+        var copy_options = js_object();
+        copy_options.set_number("planeIndex", i);
+        if source.call2("copyTo", plane, copy_options).failed() { return js_failed(); }
+        planes.append(plane);
+    }
+    return describe(planes, format, sample_rate, channels, out);
+}
+
+// Samples of any format, or a WAV file.
+fn read_raw_audio(source: JsValue, out: Sound*): JsValue {
+    var data = source.get("data");
+    if data.failed() { return data; }
+    var format = source.get("format");
+    if format.failed() { return format; }
+    if format.equals("wav") {
+        var file = samples_of(data);
+        if file.failed() { return file; }
+        return read_wav(file, out);
+    }
+    var is_list = js_global("Array").call1("isArray", data).truthy();
+    var arrays = data;
+    if !is_list {
+        arrays = js_array();
+        arrays.push(data);
+    }
+    var known = format;
+    if known.is_nullish() {
+        known = array_format(arrays.at(0));
+        if known.failed() { return known; }
+    }
+    var count = arrays.length();
+    if !known.truthy() {
+        if count != 0 { return js_throw_error(JsErrorKind.Error, "The audio data needs a format, such as \"s16\""); }
+        return js_throw_error(JsErrorKind.Error, "The audio data has no channels");
+    }
+    var channels = source.get("numberOfChannels");
+    if channels.failed() { return channels; }
+    if channels.is_nullish() { channels = is_list ? js_usize(convert(usize, count)) : js_undefined(); }
+    if is_list && !channels.same(js_usize(convert(usize, count))) {
+        var message: Text = default;
+        defer message.dispose();
+        message.add("There are ");
+        message.add_integer(convert(i64, count));
+        message.add(" arrays for ");
+        message.add_value(channels);
+        message.add(" channels");
+        return js_throw(message.error(JsErrorKind.RangeError));
+    }
+    var planes = js_array();
+    for (var i: u32 = 0; i < count; i++) {
+        var plane = samples_of(arrays.at(i));
+        if plane.failed() { return plane; }
+        planes.append(plane);
+    }
+    var sample_rate = source.get("sampleRate");
+    if sample_rate.failed() { return sample_rate; }
+    return describe(planes, known, sample_rate, channels, out);
+}
+
+// Brings anything that addAudio accepts into one form, without copying where that can be avoided.
+fn read_sound(source: JsValue, out: Sound*): JsValue {
+    var is_buffer = js_in_named(source, "getChannelData", "source");
+    if is_buffer.failed() { return is_buffer; }
+    if is_buffer.truthy() { return read_audio_buffer(source, out); }
+    var is_data = js_in_named(source, "copyTo", "source");
+    if is_data.failed() { return is_data; }
+    if is_data.truthy() { return read_audio_data(source, out); }
+    return read_raw_audio(source, out);
+}
+
+// The object that the message "sound" carries (protocol.tower): the sound with these planes.
+fn Sound_to_object(sound: Sound*, planes: JsValue): JsValue {
+    var object = js_object();
+    object.set("planes", planes);
+    object.set_number("kind", convert(f64, sound.kind));
+    object.set_bool("isBigEndian", sound.is_big_endian);
+    object.set_number("sampleRate", convert(f64, sound.sample_rate));
+    object.set_number("numberOfChannels", convert(f64, sound.channels));
+    object.set_number("length", convert(f64, sound.length));
+    object.set_number("speakers", convert(f64, sound.speakers));
+    return object;
+}
+
+fn sound_from_object(object: JsValue, out: Sound*): void {
+    out.planes = object.get("planes");
+    out.kind = object.get_u32("kind");
+    out.is_big_endian = object.get_bool("isBigEndian");
+    out.sample_rate = object.get_u32("sampleRate");
+    out.channels = object.get_u32("numberOfChannels");
+    out.length = convert(usize, object.get_number("length"));
+    out.speakers = object.get_u32("speakers");
+}
+
+// ---------------------------------------------------------------------------------------
+// Tracks and the encoder
+// ---------------------------------------------------------------------------------------
+
+// Fills in the bitrate: enough to be hard to tell from the original, and less if that has a low rate.
+// Returns the SoundTrack object { codec, numberOfChannels, sampleRate, bitrate }.
+fn complete_track(track: JsValue): JsValue {
+    var codec = track.get("codec");
+    if codec.failed() { return codec; }
+    var sample_rate = track.get("sampleRate");
+    if sample_rate.failed() { return sample_rate; }
+    var channels = track.get("numberOfChannels");
+    if channels.failed() { return channels; }
+    var bitrate = track.get("bitrate");
+    if bitrate.failed() { return bitrate; }
+    var checked = check_sound(sample_rate, channels);
+    if checked.failed() { return checked; }
+    if !bitrate.is_undefined() {
+        checked = check_range("bitrate", bitrate, 1, 100000000);
+        if checked.failed() { return checked; }
+    }
+    var rate = sample_rate.number();
+    var bits_per_second = 0.0;
+    if bitrate.is_undefined() {
+        var each = codec.equals("aac") ? 64000.0 : 48000.0;
+        bits_per_second = channels.number() * js_min(each, 1.5 * rate);
+    } else {
+        bits_per_second = bitrate.number();
+    }
+    var complete = js_object();
+    complete.set("codec", codec);
+    complete.set("numberOfChannels", channels);
+    complete.set_number("sampleRate", js_round(rate));
+    complete.set_number("bitrate", js_round(bits_per_second));
+    return complete;
+}
+
+// A call of an hme_audio_* export with the encoder as its first argument: the result as a JavaScript value,
+// failed if the core trapped.
+fn audio_call(native: Native*, audio: u32, name: u8*, arguments: JsValue*, count: usize): JsValue {
+    if count == 0 { return native.call1(name, audio); }
+    var all: JsValue[6] = default;
+    all[0] = js_u32(audio);
+    for (var i: usize = 0; i < count; i++) { all[i + 1] = arguments[i]; }
+    return native.invoke(name, &all[0], count + 1);
+}
+
+// A u32 result; 0 with the exception pending if the core trapped.
+fn audio_u32(native: Native*, audio: u32, name: u8*): u32 { return native_u32(native.call1(name, audio)); }
+
+// hme_audio_create for a SoundTrack object; 0 with "Out of memory" pending.
+fn create_audio(native: Native*, track: JsValue): u32 {
+    var codec: u32 = track.get("codec").equals("aac") ? AudioCodec.Aac : AudioCodec.Opus;
+    var arguments: JsValue[4] = {js_u32(codec), js_u32(js_to_uint32(track.get_number("sampleRate"))),
+        js_u32(js_to_uint32(track.get_number("numberOfChannels"))), js_u32(js_to_uint32(track.get_number("bitrate")))};
+    var created = native.invoke("hme_audio_create", &arguments[0], 4);
+    if created.failed() { return 0; }
+    var audio = native_u32(created);
+    if audio == 0 { out_of_memory(); }
+    return audio;
+}
+
+// What the encoder will make of the track: the rate, channels, delay and setup bytes that hme_audio_create gives it
+// (src/audio/audio.tower). They are worked out here, as the header of a file may be needed before any sound, and a worker
+// encoder has no core instance on the page to ask; test/node/native_test.tower compares them with the core's.
+// `header.config` must be empty; the caller disposes it.
+fn header_of(track: JsValue, header: SoundHeader*): JsValue {
+    var rate = js_to_uint32(track.get_number("sampleRate"));
+    var channels = js_to_uint32(track.get_number("numberOfChannels"));
+    var config: u8[29] = default;
+    var size: usize = 0;
+    if track.get("codec").equals("aac") {
+        header.channels = channels == 4 || channels == 7 ? channels + 1 : channels;
+        // The lowest rate that keeps everything, at most 48 kHz.
+        var rates: u32[9] = {48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000};
+        var index: u32 = rate > 48000 && rate % 11025 == 0 ? 1 : 0;
+        while index < 8 && rates[index + 1] >= rate { index++; }
+        header.sample_rate = rates[index];
+        header.delay = 2048;
+        // AudioSpecificConfig: object type 2 (low complexity), rate index (3 for 48 kHz), channel layout
+        var setup: u32 = 2 << 11;
+        setup |= (index + 3) << 7 | (header.channels == 8 ? 7 : header.channels) << 3;
+        config[0] = convert(u8, setup >> 8);
+        config[1] = convert(u8, setup & 255);
+        size = 2;
+    } else {
+        header.channels = channels;
+        header.sample_rate = 48000;
+        header.delay = 120;
+        // "OpusHead", version 1, channels, pre-skip, input rate, no gain, mapping family. The last is 1 for more than two
+        // channels; then follow the number of streams, that of pairs among them, and the place of each channel in them.
+        var pairs: u32 = channels == 1 ? 0 : channels < 4 ? 1 : channels < 7 ? 2 : 3;
+        var head: u8[21] = {b'O', b'p', b'u', b's', b'H', b'e', b'a', b'd', 1, convert(u8, channels), 120, 0,
+            convert(u8, rate & 255), convert(u8, rate >> 8 & 255), convert(u8, rate >> 16 & 255), convert(u8, rate >> 24),
+            0, 0, channels > 2 ? 1 : 0, convert(u8, channels - pairs), convert(u8, pairs)};
+        copy(&config[0], &head[0], 21);
+        size = 19;
+        if channels > 2 {
+            var places: u8*[6] = {"021", "0123", "04123", "041235", "0412356", "06123457"};
+            for (var i: u32 = 0; i < channels; i++) { config[21 + i] = places[channels - 3][i] - b'0'; }
+            size = 21 + convert(usize, channels);
+        }
+    }
+    return bytes_append(&header.config, &config[0], size) ? js_undefined() : out_of_memory();
+}
+
+// Receives each packet: a copy of its bytes, and its duration in seconds.
+struct SoundEncoder {
+    native: Native*;
+    // The hme_audio in the core's memory.
+    audio: u32;
+    rate: u32;
+    sink: function(void, usize, JsValue, f64);
+    context: usize;
+}
+
+fn sound_encoder_create(native: Native*, track: JsValue, sink: function(void, usize, JsValue, f64), context: usize): SoundEncoder* {
+    var audio = create_audio(native, track);
+    if audio == 0 { return null; }
+    var encoder = alloc(SoundEncoder, 1);
+    if encoder == null {
+        native.call1("hme_audio_destroy", audio);
+        out_of_memory();
+        return null;
+    }
+    *encoder = default;
+    encoder.native = native;
+    encoder.audio = audio;
+    encoder.rate = audio_u32(native, audio, "hme_audio_rate");
+    encoder.sink = sink;
+    encoder.context = context;
+    return encoder;
+}
+
+fn check_audio(result: JsValue): JsValue {
+    if result.failed() { return result; }
+    var status = native_i32(result);
+    if status >= 0 { return js_undefined(); }
+    if status == Status.ErrorMemory { return out_of_memory(); }
+    return js_throw_error(JsErrorKind.Error, "The audio encoder failed");
+}
+
+// Hands every packet that is ready to the sink.
+fn SoundEncoder_encode(encoder: SoundEncoder*): JsValue {
+    var native = encoder.native;
+    for (;;) {
+        var encoded = audio_call(native, encoder.audio, "hme_audio_encode", null, 0);
+        var checked = check_audio(encoded);
+        if checked.failed() { return checked; }
+        var size = native_i32(encoded);
+        if size == 0 { return js_undefined(); }
+        var scope = js_scope_open();
+        var output = native.call1("hme_audio_output", encoder.audio);
+        var data = output.failed() ? output : native.copy(native_u32(output), convert(usize, size));
+        var duration = data.failed() ? data : native.call1("hme_audio_duration", encoder.audio);
+        if duration.ok() {
+            encoder.sink(encoder.context, data, convert(f64, native_u32(duration)) / convert(f64, encoder.rate));
+        }
+        scope.close();
+        if duration.failed() { return js_failed(); }
+    }
+}
+
+fn SoundEncoder_add(encoder: SoundEncoder*, sound: Sound*): JsValue {
+    var native = encoder.native;
+    var source: JsValue[3] = {js_u32(sound.sample_rate), js_u32(sound.channels), js_u32(sound.speakers)};
+    var checked = check_audio(audio_call(native, encoder.audio, "hme_audio_source", &source[0], 3));
+    if checked.failed() { return checked; }
+    var plane_count = convert(usize, sound.planes.length());
+    if plane_count != 1 && plane_count != convert(usize, sound.channels) {
+        return js_throw_error(JsErrorKind.RangeError, "Invalid input size");
+    }
+    var width = convert(usize, kind_bytes(sound.kind)) * (convert(usize, sound.channels) / plane_count);
+    var piece = sound.length < sound_piece() ? sound.length : sound_piece();
+    var allocated = native.call1("hme_alloc", convert(u32, piece * width * plane_count));
+    if allocated.failed() { return allocated; }
+    var input = native_u32(allocated);
+    if input == 0 { return out_of_memory(); }
+    var result = js_undefined();
+    for (var at: usize = 0; at < sound.length && result.ok(); at += sound_piece()) {
+        var count = sound.length - at < sound_piece() ? sound.length - at : sound_piece();
+        var scope = js_scope_open();
+        for (var i: usize = 0; i < plane_count && result.ok(); i++) {
+            var part = sound.planes.at(convert(u32, i)).call2("subarray", js_usize(at * width), js_usize((at + count) * width));
+            if !native.write(input + convert(u32, i * count * width), part, count * width) { result = js_failed(); }
+        }
+        scope.close();
+        if result.ok() {
+            var added: JsValue[5] = {js_u32(input), js_usize(count), js_u32(sound.kind), js_int(plane_count > 1 ? 1 : 0),
+                js_int(sound.is_big_endian ? 1 : 0)};
+            result = check_audio(audio_call(native, encoder.audio, "hme_audio_add", &added[0], 5));
+        }
+        if result.ok() { result = SoundEncoder_encode(encoder); }
+    }
+    native.free(input);
+    return result;
+}
+
+// Encodes what is left.
+fn SoundEncoder_finish(encoder: SoundEncoder*): JsValue {
+    var checked = check_audio(audio_call(encoder.native, encoder.audio, "hme_audio_finish", null, 0));
+    if checked.failed() { return checked; }
+    return SoundEncoder_encode(encoder);
+}
+
+fn SoundEncoder_destroy(encoder: SoundEncoder*): void {
+    if encoder == null { return; }
+    if encoder.native.is_open() { audio_call(encoder.native, encoder.audio, "hme_audio_destroy", null, 0); }
+    free(encoder);
+}

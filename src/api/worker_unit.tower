@@ -1,0 +1,10 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The worker program inside the core module: one unit of dist/simd.wasm and dist/scalar.wasm
+// (scripts/build/package_contents.tower), compiled like the glue. Its bridge imports become slots of the core's
+// function table when the build links the core, so the core still imports nothing; the worker script fills those slots
+// from the connector module in the core's custom section "hme.bridge" and then hands every message of the thread to
+// hme_worker_receive (worker.tower) with the instance's own exports, so that a worker encodes its frames and sounds in
+// one instance, with one memory.
+import tower;
+import worker;

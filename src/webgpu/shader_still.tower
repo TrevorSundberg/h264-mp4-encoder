@@ -1,0 +1,41 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// still: which macroblocks need a search (only when LISTED).
+import tower;
+import library.float_vectors;
+import library.vector_lanes;
+import library.vector_bits;
+import library.graphics.shader_modules;
+import shader_common;
+
+[compute(64, 1, 1)]
+fn still(invocation: ComputeInvocation): void {
+    var mb = invocation.global_id.x;
+    if mb >= COUNT { return; }
+    var p: u32_2 = {mb % COLUMNS, mb / COLUMNS};
+    // One word for each of its four rows, and those of the macroblocks around it
+    var from_word = (16 + p.y * 4) * LOW_WORDS + 4 + p.x;
+    var current = frame.low * LOW_ROWS * LOW_WORDS + from_word;
+    var previous = (1 - frame.low) * LOW_ROWS * LOW_WORDS + from_word;
+    var near: u32 = 0;
+    var far: u32 = 0;
+    for (var i: u32 = 0; i < 16; i++) {
+        var at = i * LOW_WORDS;
+        var now: u32_4 = {prints[current + at], prints[current + at + 1], prints[current + at + 2], prints[current + at + 3]};
+        var before: u32_4 = {prints[previous + at], prints[previous + at + 1], prints[previous + at + 2], prints[previous + at + 3]};
+        var change = now ^ before;
+        var three = change.x | change.y | change.z;
+        if i < 12 { near |= three; }
+        far |= three | change.w;
+    }
+    if p % 2 == splat2u(0) && far != 0 {
+        atomic_store(&moving[MOVING_SQUARES + atomic_add(&moving[4], 1)], p.y / 2 * ((COLUMNS + 1) / 2) + p.x / 2);
+    }
+    if near != 0 {
+        atomic_store(&moving[MOVING + atomic_add(&moving[0], 1)], mb);
+        return;
+    }
+    for (var i: u32 = 0; i < 4; i++) { search[i * COUNT + mb] = 0; }
+    // Only the vector in the middle
+    for (var i: u32 = 0; i < 32; i++) { costs[mb * 32 + i] = i == 13 ? 0xffff : 0xffffffff; }
+}

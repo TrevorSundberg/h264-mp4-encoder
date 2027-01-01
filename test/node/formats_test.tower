@@ -1,0 +1,310 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// What a decoder sees: pixel formats, colors, sizes, speeds and bitrates.
+import tower;
+import {text_length} from library.byte_span;
+import library.js;
+import library.js.node;
+import library.js_async;
+import library.float_math;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.frames;
+import .support.mp4;
+import .support.ffmpeg;
+import .support.package;
+
+struct FormatsTests {
+    // The build without SIMD, compiled only once: a promise for its module.
+    scalar: JsValue;
+}
+var formats_tests: FormatsTests = default;
+
+fn scalar_options(): JsValue { return js_object().with("wasm", wait(formats_tests.scalar)); }
+
+fn encode(settings: JsValue, frames: JsValue, format: u8*, options: JsValue): JsValue {
+    var encoder = wait(hme().call1("createH264MP4Encoder", options));
+    encoder.assign(settings).must();
+    encoder.call0("initialize").must();
+    var count = frames.length();
+    for (var i: u32 = 0; i < count; i++) { encoder.call2("addFrame", frames.at(i), js_text(format)).must(); }
+    var file = encoder.call0("finalize").must();
+    encoder.call0("delete").must();
+    return file;
+}
+
+fn one(value: JsValue): JsValue { var array = js_array(); array.push(value); return array; }
+
+var Formats: u8*[6] = {"rgba", "bgra", "rgb", "bgr", "i420", "nv12"};
+var Spaces: u8*[2] = {"bt709", "bt601"};
+
+// context: color space * 10 + format
+fn colors_of(t: Test*): void {
+    var width = 640;
+    var height = 64;
+    var space = Spaces[t.context / 10];
+    var format = Formats[t.context % 10];
+    // Fine quantization, so that what remains is the error of the conversion.
+    var settings = js_object().with("width", js_int(width)).with("height", js_int(height)).with("colorSpace", js_text(space))
+        .with("quantizationParameter", js_int(15));
+    var path = save_mp4(encode(settings, one(stripes(width, height, format, space)), format, js_undefined()));
+    var stream = probe(path).get("streams").at(0);
+    assert_equal(stream.get("color_space"), js_text(space == "bt709" ? "bt709" : "smpte170m"), js_undefined());
+    assert_equal(stream.get("color_range"), js_literal("tv"), js_undefined());
+    assert_equal(stream.get("pix_fmt"), js_literal("yuv420p"), js_undefined());
+    var frame = decode(path, width, height).at(0);
+    var palette = colors();
+    for (var i: u32 = 0; i < 10; i++) {
+        var color = palette.at(i);
+        var actual = yuv_to_rgb(pixel_at(frame, width, height, convert(i32, i) * 64 + 32, 32), space);
+        var rounded = js_array();
+        for (var c: u32 = 0; c < 3; c++) { rounded.push(js_number(js_round(actual.at(c).number()))); }
+        for (var c: u32 = 0; c < 3; c++) {
+            var off = actual.at(c).number() - color.at(c).number();
+            assert_ok_with(f64_abs(off) <= 2.0, fmt("{} became {}").v(color).v(rounded).js());
+        }
+    }
+}
+
+fn colors_suite(context: usize): void {
+    for (var s: usize = 0; s < 2; s++) {
+        for (var f: usize = 0; f < 6; f++) {
+            test(fmt("{} as {}").s(Formats[f]).s(Spaces[s]).text(), colors_of, s * 10 + f);
+        }
+    }
+}
+
+fn all_orders(t: Test*): void {
+    var wasm = scalar_options();
+    // SIMD converts 16 pixels at once, and the rest one by one.
+    var sizes: i32[72] = default;
+    for (var i = 0; i < 34; i++) {
+        sizes[i * 2] = i + 1;
+        sizes[i * 2 + 1] = 3;
+    }
+    sizes[68] = 176; sizes[69] = 144; sizes[70] = 201; sizes[71] = 77;
+    for (var s = 0; s < 36; s++) {
+        var scope = js_scope_open();
+        var width = sizes[s * 2];
+        var height = sizes[s * 2 + 1];
+        var settings = js_object().with("width", js_int(width)).with("height", js_int(height)).with("quantizationParameter", js_int(12))
+            .with("colorSpace", js_literal(width % 2 != 0 ? "bt709" : "bt601"));
+        var rgba = js_array();
+        for (var i = 0; i < 3; i++) { rgba.push(noise(convert(usize, width * height * 4), convert(u32, i + width))); }
+        var wanted = encode(settings, rgba, "rgba", js_undefined());
+        var others: u8*[3] = {"bgra", "rgb", "bgr"};
+        for (var f = 0; f < 3; f++) {
+            var frames = js_array();
+            for (var i: u32 = 0; i < 3; i++) { frames.push(reorder(rgba.at(i), others[f])); }
+            assert_deep_equal(encode(settings, frames, others[f], js_undefined()), wanted, fmt("{}, {}x{}").s(others[f]).i(width).i(height).js());
+            assert_deep_equal(encode(settings, frames, others[f], wasm), wanted, fmt("{}, {}x{}, without SIMD").s(others[f]).i(width).i(height).js());
+        }
+        scope.close();
+    }
+}
+
+fn every_size(t: Test*): void {
+    var sizes: i32[28] = {2, 2, 2, 64, 64, 2, 16, 16, 18, 34, 30, 14, 126, 98, 130, 66, 642, 362, 1, 1, 1, 64, 17, 2, 31, 33, 641, 361};
+    for (var s = 0; s < 14; s++) {
+        var width = sizes[s * 2];
+        var height = sizes[s * 2 + 1];
+        var frames = patterns(width, height, 4);
+        var settings = js_object().with("width", js_int(width)).with("height", js_int(height)).with("quantizationParameter", js_int(20));
+        var path = save_mp4(encode(settings, frames, "rgba", js_undefined()));
+        var stream = probe(path).get("streams").at(0);
+        var even_width = width + width % 2;
+        var even_height = height + height % 2;
+        assert_deep_equal(js_array2(stream.get("width"), stream.get("height")), js_array2(js_int(even_width), js_int(even_height)), js_undefined());
+        assert_equal(decode(path, even_width, even_height).get("length"), js_int(4), fmt("{}x{}").i(width).i(height).js());
+    }
+}
+
+// An image whose last column and row appear twice if the size is odd.
+fn extend(data: JsValue, width: i32, height: i32, bytes: i32): JsValue {
+    var columns = width + width % 2;
+    var rows = height + height % 2;
+    var source_size = convert(usize, data.byte_length());
+    var source = alloc(u8, source_size + 1);
+    defer free(source);
+    data.read_bytes(0, source, source_size);
+    var size = convert(usize, columns * rows * bytes);
+    var result = alloc(u8, size);
+    defer free(result);
+    extend_into(source, width, height, bytes, result);
+    return js_bytes(result, size);
+}
+
+fn extend_into(source: u8*, width: i32, height: i32, bytes: i32, result: u8*): void {
+    var columns = width + width % 2;
+    var rows = height + height % 2;
+    for (var y = 0; y < rows; y++) {
+        for (var x = 0; x < columns; x++) {
+            var from = ((y < height - 1 ? y : height - 1) * width + (x < width - 1 ? x : width - 1)) * bytes;
+            var to = (y * columns + x) * bytes;
+            for (var b = 0; b < bytes; b++) { result[convert(usize, to + b)] = source[convert(usize, from + b)]; }
+        }
+    }
+}
+
+fn encode_in_workers(settings: JsValue, frames: JsValue, format: u8*): JsValue {
+    var encoder = wait(hme().call1("createH264MP4WorkerEncoder", js_parse('{ workers: 2 }').assign(settings)));
+    var count = frames.length();
+    for (var i: u32 = 0; i < count; i++) {
+        wait(encoder.call1("addFrame", js_object().with("data", frames.at(i)).with("format", js_text(format))));
+    }
+    var file = wait(encoder.call0("finalize"));
+    encoder.call0("delete").must();
+    return file;
+}
+
+var OddSizes: i32[8] = {1, 1, 35, 20, 48, 33, 175, 99};
+
+fn odd_size(t: Test*): void {
+    var width = OddSizes[t.context * 2];
+    var height = OddSizes[t.context * 2 + 1];
+    var even = js_object().with("width", js_int(width + width % 2)).with("height", js_int(height + height % 2));
+    for (var f = 0; f < 6; f++) {
+        var scope = js_scope_open();
+        var format = Formats[f];
+        var is_rgb = format != "i420" && format != "nv12";
+        var chroma = ((width + width % 2) * (height + height % 2)) / 2;
+        var frames = js_array();
+        for (var i = 0; i < 4; i++) {
+            frames.push(is_rgb ? reorder(pattern(width, height, i), format) : noise(convert(usize, width * height + chroma), convert(u32, i + 1)));
+        }
+        var padded = js_array();
+        for (var i: u32 = 0; i < 4; i++) {
+            var frame = frames.at(i);
+            if is_rgb {
+                padded.push(extend(frame, width, height, convert(i32, text_length(format))));
+            } else {
+                var luma = extend(frame.call2("subarray", js_int(0), js_int(width * height)), width, height, 1);
+                var rest = frame.call1("subarray", js_int(width * height));
+                var joined = js_new1("Uint8Array", js_int(luma.get_i32("length") + rest.get_i32("length")));
+                joined.call2("set", luma, js_int(0));
+                joined.call2("set", rest, luma.get("length"));
+                padded.push(joined);
+            }
+        }
+        var settings = js_object().with("width", js_int(width)).with("height", js_int(height)).with("groupOfPictures", js_int(2))
+            .with("quantizationParameter", js_int(24));
+        var wanted = encode(js_object().spread(settings).assign(even), padded, format, js_undefined());
+        var track = video_track(wanted);
+        assert_deep_equal(js_array2(track.get("width"), track.get("height")), js_array2(even.get("width"), even.get("height")), js_undefined());
+        assert_deep_equal(encode(settings, frames, format, js_undefined()), wanted, js_text(format));
+        assert_deep_equal(encode_in_workers(settings, frames, format), wanted, fmt("{} in workers").s(format).js());
+        var denoised = js_object().spread(settings).with("temporalDenoise", js_bool(true));
+        var denoised_even = js_object().spread(settings).assign(even).with("temporalDenoise", js_bool(true));
+        assert_deep_equal(encode(denoised, frames, format, js_undefined()), encode(denoised_even, padded, format, js_undefined()),
+            fmt("{} with denoising").s(format).js());
+        assert_deep_equal(encode(settings, frames, format, scalar_options()), wanted, fmt("{} without SIMD").s(format).js());
+        scope.close();
+    }
+}
+
+fn other_size_refused(t: Test*): void {
+    var encoder = wait(hme().call0("createH264MP4Encoder"));
+    encoder.assign(js_parse('{ width: 33, height: 17 }')).must();
+    encoder.call0("initialize").must();
+    assert_throws(encoder.call2("addFrame", js_new1("Uint8Array", js_int(34 * 18 * 3 / 2)), js_literal("i420")),
+        error_named("RangeError", "A 33x17 i420 frame has 867 bytes, not 918"), js_undefined());
+    assert_throws(encoder.call2("addFrame", js_new1("Uint8Array", js_int(34 * 17 * 4)), js_literal("rgba")),
+        error_named("RangeError", "A 33x17 rgba frame has 2244 bytes, not 2312"), js_undefined());
+    // As they come from a BMP file, whose rows end at multiples of 4 bytes.
+    assert_throws(encoder.call2("addFrame", js_new1("Uint8Array", js_int(100 * 17)), js_literal("bgr")),
+        error_named("RangeError", "A 33x17 bgr frame has 1683 bytes, not 1700"), js_undefined());
+    encoder.call0("delete").must();
+}
+
+fn odd_suite(context: usize): void {
+    for (var s: usize = 0; s < 4; s++) { test(fmt("{}x{}").i(OddSizes[s * 2]).i(OddSizes[s * 2 + 1]).text(), odd_size, s); }
+    test("a frame of another size is refused", other_size_refused, 0);
+}
+
+fn every_speed(t: Test*): void {
+    var width = 176;
+    var height = 144;
+    var pixels = convert(usize, width * height);
+    var luma = js_array();
+    var yuv = alloc(u8, pixels * 3 / 2);
+    defer free(yuv);
+    var rgba = alloc(u8, pixels * 4);
+    defer free(rgba);
+    for (var i = 0; i < 12; i++) {
+        pattern(width, height, i).read_bytes(0, rgba, pixels * 4);
+        fill(yuv, 128, pixels * 3 / 2);
+        for (var at: usize = 0; at < pixels; at++) {
+            // yuv[at] = 16 + (rgba[at * 4 + 1] * 219) / 255, stored in a Uint8Array.
+            yuv[at] = convert(u8, f64_trunc(16.0 + (convert(f64, rgba[at * 4 + 1]) * 219.0) / 255.0));
+        }
+        luma.push(js_bytes(yuv, pixels * 3 / 2));
+    }
+    for (var speed = 0; speed <= 10; speed++) {
+        for (var d = 0; d < (speed < 2 ? 2 : 1); d++) {
+            var denoise = d == 1;
+            var settings = js_object().with("width", js_int(width)).with("height", js_int(height)).with("speed", js_int(speed))
+                .with("temporalDenoise", js_bool(denoise)).with("quantizationParameter", js_int(20));
+            var decoded = decode(save_mp4(encode(settings, luma, "i420", js_undefined())), width, height);
+            assert_equal(decoded.get("length"), js_int(12), js_undefined());
+            for (var i: u32 = 0; i < 12; i++) {
+                var quality = psnr(decoded.at(i), luma.at(i));
+                assert_ok_with(quality > (denoise ? 25.0 : 35.0),
+                    fmt("speed {}, denoise {}, frame {}: {} dB").i(speed).v(js_bool(denoise)).u(i).fixed(quality, 1).js());
+            }
+        }
+    }
+}
+
+fn quantizer_and_bitrate(t: Test*): void {
+    var width = 320;
+    var height = 240;
+    var frames = patterns(width, height, 60);
+    var sizes = js_array();
+    var values: f64[4] = default;
+    var quantizers: i32[4] = {10, 25, 40, 51};
+    for (var q = 0; q < 4; q++) {
+        var settings = js_object().with("width", js_int(width)).with("height", js_int(height)).with("quantizationParameter", js_int(quantizers[q]));
+        values[q] = encode(settings, frames, "rgba", js_undefined()).get_number("length");
+        sizes.push(js_number(values[q]));
+    }
+    // [...sizes].sort((a, b) => b - a)
+    for (var a = 0; a < 4; a++) {
+        for (var b = a + 1; b < 4; b++) {
+            if values[b] > values[a] { var swap = values[a]; values[a] = values[b]; values[b] = swap; }
+        }
+    }
+    var sorted = js_array();
+    for (var q = 0; q < 4; q++) { sorted.push(js_number(values[q])); }
+    assert_deep_equal(sizes, sorted, js_undefined());
+    // With only key frames, too, which need more to look like anything.
+    var rates: i32[8] = {500, 20, 1500, 20, 3000, 1, 8000, 1};
+    for (var r = 0; r < 4; r++) {
+        var kbps = rates[r * 2];
+        var group = rates[r * 2 + 1];
+        var settings = js_object().with("width", js_int(width)).with("height", js_int(height)).with("kbps", js_int(kbps))
+            .with("groupOfPictures", js_int(group));
+        // Two seconds.
+        var actual = (encode(settings, frames, "rgba", js_undefined()).get_number("length") * 8.0) / 1000.0 / 2.0;
+        assert_ok_with(actual > convert(f64, kbps) * 0.6 && actual < convert(f64, kbps) * 1.4,
+            fmt("{} instead of {} kbps with groups of {}").fixed(actual, 0).i(kbps).i(group).js());
+    }
+}
+
+fn register(): void {
+    package_open();
+    var bytes = js_node_builtin("node:fs").call1("readFileSync", js_new1("URL", package_resolve(js_literal("h264-mp4-encoder/scalar.wasm")))).must();
+    formats_tests.scalar = js_global("WebAssembly").call1("compile", bytes).keep();
+    // A rejection of the compilation is reported by the tests that wait for it.
+    formats_tests.scalar.call2("then", js_undefined(), js_function(ignore_rejection, 0));
+    describe_options("colors", needs_ffmpeg(), 0.0, colors_suite, 0);
+    test("all orders of the same colors give the same file, at every width", all_orders, 0);
+    test_options("every size, including those that need cropping", needs_ffmpeg(), 0.0, every_size, 0);
+    describe("odd sizes: the last column and row are repeated, and nothing else changes", odd_suite, 0);
+    test_options("every speed decodes to nearly the source, with and without denoising", needs_ffmpeg(), 0.0, every_speed, 0);
+    test("a lower quantizationParameter means a larger file, and kbps is met", quantizer_and_bitrate, 0);
+}
+
+fn ignore_rejection(context: usize, error: JsValue): JsValue { return js_undefined(); }
+
+export fn test_main(host: u32): u32 { return run_test_file(host, register); }

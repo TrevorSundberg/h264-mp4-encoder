@@ -1,0 +1,839 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Runs every kernel of the H.264 encoder in two versions on the same random input and requires identical results,
+// including the bytes around each destination. kernels.tower runs it on the plain and the SIMD kernels.
+//
+// kernels_compare takes the two versions as tables of function values (kernel_sets.tower): c is the reference (the
+// plain kernels), v the version under test. The functions that only the WebAssembly SIMD flavor has are checked
+// against what the reference kernels compute: the motion search, the deblocking strengths, the chroma busy test and
+// the CAVLC writer.
+import tower;
+import library.testing;
+import library.platform;
+import ..src.h264.types;
+import ..src.h264.tables;
+import library.c_integers;
+import ..src.h264.motion as motion;
+import ..src.h264.encoder as encoder;
+import ..src.h264.rate_control as rate_control;
+import ..src.h264.search as search;
+import ..src.h264.inter as inter;
+import ..src.h264.deblock as deblock;
+import ..src.h264.simd.transform as simd_transform;
+import ..src.h264.simd.cavlc as simd_cavlc;
+import kernel_sets;
+
+var STRIDE: i32 = 64;
+var SIZE: i32 = 64 * 64;
+var ROUNDS: i32 = 3000;
+
+// The state of one run.
+struct KernelsTest {
+    state: u64;                 // of the random numbers
+    source: u8*;                // SIZE bytes each, 16-byte aligned
+    other: u8*;
+    out_c: u8*;                 // the destination of the first version
+    out_v: u8*;                 // the destination of the second version
+    previous_c: u8*;            // the previous frame of the denoise filter, for each version
+    previous_v: u8*;
+    failures: i32;
+    last: u8*;                  // the name of the last failure printed
+}
+
+fn kernels_rnd(t: KernelsTest*): u32 {
+    t.state ^= t.state << 13;
+    t.state ^= t.state >> 7;
+    t.state ^= t.state << 17;
+    return convert(u32, t.state >> 32);
+}
+
+fn kernels_range(t: KernelsTest*, low: i32, high: i32): i32 {
+    return low + bits(i32, kernels_rnd(t) % bits(u32, high - low + 1));
+}
+
+// Noise, smooth gradients and flat areas reach different branches.
+fn kernels_fill(t: KernelsTest*, p: u8*, size: i32): void {
+    var kind = kernels_range(t, 0, 3);
+    var base = kernels_range(t, 0, 255);
+    var spread = kind == 0 ? 255 : kind == 1 ? 12 : kind == 2 ? 3 : 0;
+    for (var i: i32 = 0; i < size; i++) {
+        var v = base + kernels_range(t, -spread, spread) + (kind == 1 ? i % STRIDE : 0);
+        p[i] = wrap_u8(v < 0 ? 0 : v > 255 ? 255 : v);
+    }
+}
+
+fn kernels_text_length(text: u8*): usize {
+    var n: usize = 0;
+    while text[n] != 0 {
+        n++;
+    }
+    return n;
+}
+
+fn kernels_write(text: u8*): void {
+    platform_write(1, text, kernels_text_length(text));
+}
+
+fn kernels_write_number(value: i32): void {
+    var digits: u8[12];
+    var at = 11;
+    digits[at] = 0;
+    var magnitude: u32 = value < 0 ? 0 - bits(u32, value) : bits(u32, value);
+    loop {
+        at--;
+        digits[at] = wrap_u8(bits(i32, magnitude % 10) + 48);
+        magnitude /= 10;
+        if magnitude == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        at--;
+        digits[at] = 45;
+    }
+    kernels_write(&digits[at]);
+}
+
+fn kernels_check(t: KernelsTest*, name: u8*, ok: bool, detail: i32): void {
+    if !ok {
+        t.failures++;
+        if t.last != name {
+            kernels_write("FAIL ");
+            kernels_write(name);
+            kernels_write(" (");
+            kernels_write_number(detail);
+            kernels_write(")\n");
+            t.last = name;
+        }
+    }
+}
+
+fn kernels_same(a: u8*, b: u8*, size: i32): bool {
+    for (var i: i32 = 0; i < size; i++) {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn kernels_same_i16(a: i16*, b: i16*, count: i32): bool {
+    for (var i: i32 = 0; i < count; i++) {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Checks that both destinations hold the same bytes
+fn kernels_same_output(t: KernelsTest*, name: u8*, detail: i32): void {
+    kernels_check(t, name, kernels_same(t.out_c, t.out_v, SIZE), detail);
+}
+
+// The same random bytes in both destinations
+fn kernels_reset(t: KernelsTest*): void {
+    kernels_fill(t, t.out_c, SIZE);
+    copy(t.out_v, t.out_c, SIZE);
+}
+
+// A zeroed block of 64-byte aligned memory; raw receives the allocation to free.
+fn kernels_zeros(size: i32, raw: u8**): u8* {
+    var rounded = (size + 63) & ~63;
+    var block = alloc(u8, rounded + 64);
+    *raw = block;
+    var aligned = bits(u8*, (bits(usize, block) + 63) & ~convert(usize, 63));
+    fill(aligned, 0, rounded);
+    return aligned;
+}
+
+// The motion search works on a whole encoder: 5x4 macroblocks with a random reference picture.
+struct KernelsInter {
+    enc: Encoder*;
+    persist_raw: u8*;
+    scratch_raw: u8*;
+}
+
+fn kernels_inter_encoder(): KernelsInter {
+    var inter_enc: KernelsInter = default;
+    var param: CreateParams = default;
+    var persist = 0;
+    var scratch = 0;
+    param.width = 80;
+    param.height = 64;
+    param.const_input_flag = 1;
+    encoder.H264E_sizeof(&param, &persist, &scratch);
+    var enc = bits(Encoder*, kernels_zeros(persist, &inter_enc.persist_raw));
+    encoder.H264E_init(enc, &param);
+    encoder.enc_alloc_scratch(enc, &param, bits(usize, kernels_zeros(scratch, &inter_enc.scratch_raw)));
+    enc.run_param.qp_min = 10;
+    enc.run_param.qp_max = 51;
+    inter_enc.enc = enc;
+    return inter_enc;
+}
+
+fn kernels_same_block(a: Pixel*, b: Pixel*, w: i32, h: i32): bool {
+    var same = true;
+    for (var y: i32 = 0; y < h; y++) {
+        same = same && kernels_same(a + 16 * y, b + 16 * y, w);
+    }
+    return same;
+}
+
+// A luma prediction for part of a macroblock with the reference kernels
+fn kernels_predict(c: kernel_set*, enc: Encoder*, mv: Point, x: i32, y: i32, wh: Point, out: Pixel*): void {
+    var ref: Pixel* = enc.ref.yuv[0] + ((convert(i32, mv.y) >> 2) + y) * enc.ref.stride[0] + (convert(i32, mv.x) >> 2) + x;
+    c.qpel_interpolate_luma(ref, enc.ref.stride[0], out + 16 * y + x, wh, motion.point(mv.x & 3, mv.y & 3));
+}
+
+// The cost of a motion vector of this many bits
+fn kernels_mv_cost(bit_count: i32, lambda: i32): i32 {
+    return bit_count * lambda >> 4;
+}
+
+fn kernels_check_inter(t: KernelsTest*, c: kernel_set*, enc: Encoder*): void {
+    var sides: i32[2] = {8, 16};
+    var mb = motion.point(16, 16);
+    var inp: Pixel* = &enc.scratch.mb_pix_inp[0];
+    var stride = enc.ref.stride[0];
+    var cs: i32[4];
+
+    for (var i: i32 = 0; i < 3; i++) {
+        kernels_fill(t, enc.ref.yuv[i], (enc.frame.w * enc.frame.h) >> (i != 0 ? 2 : 0));
+        c.copy_borders(enc.ref.yuv[i], enc.frame.w >> (i != 0 ? 1 : 0), enc.frame.h >> (i != 0 ? 1 : 0), i != 0 ? 8 : 16);
+    }
+    fill(bits(u8*, enc.half.filled), 0, convert(usize, (enc.frame.nmbx + 2) * (HALF_PEL_ROWS / 16) * 2));
+    rate_control.rc_set_qp(enc, kernels_range(t, 10, 51));
+    fill(bits(u8*, &enc.scratch.memo[0]), 0, sizeof(SadMemo) * 256);
+
+    for (enc.mb.num = 0; enc.mb.num < enc.frame.nmb; enc.mb.num++) {
+        enc.mb.x = enc.mb.num % enc.frame.nmbx;
+        enc.mb.y = enc.mb.num / enc.frame.nmbx;
+        var limit = enc.frame.mv_limit;
+        var inner = enc.frame.mv_qpel_limit;
+        var whole_x = kernels_range(t, limit.tl.x / 4, limit.br.x / 4) * 4;
+        var whole_y = kernels_range(t, limit.tl.y / 4, limit.br.y / 4) * 4;
+        var whole = motion.point(whole_x, whole_y);
+        var mv_x = kernels_range(t, inner.tl.x, inner.br.x);
+        var mv_y = kernels_range(t, inner.tl.y, inner.br.y);
+        var mv = motion.point(mv_x, mv_y);
+
+        // The input is a noisy prediction, so that searches move and find something
+        kernels_predict(c, enc, mv, 0, 0, mb, inp);
+        var noise = kernels_range(t, 0, 12);
+        for (var i: i32 = 0; i < 256; i++) {
+            var value = convert(i32, inp[i]) + kernels_range(t, -noise, noise);
+            inp[i] = wrap_u8(max(0, min(255, value)));
+        }
+
+        var wh_x = sides[kernels_range(t, 0, 1)];
+        var wh_y = sides[kernels_range(t, 0, 1)];
+        var x = wh_x == 8 ? kernels_range(t, 0, 1) * 8 : 0;
+        var y = wh_y == 8 ? kernels_range(t, 0, 1) * 8 : 0;
+        var a: Pixel[256];
+        var b: Pixel[256];
+        kernels_predict(c, enc, mv, 0, 0, mb, &a[0]);
+        inter.predict_luma(enc, mv, x, y, wh_x, wh_y, &b[0]);
+        kernels_check(t, "predict_luma", kernels_same_block(&a[16 * y + x], &b[16 * y + x], wh_x, wh_y), (mv_x & 3) + (mv_y & 3) * 4);
+
+        var ref: Pixel* = enc.ref.yuv[0] + (whole_y >> 2) * stride + (whole_x >> 2);
+        var sad = c.sad_mb_8x8(ref, stride, inp, &cs[0]);
+        for (var again: i32 = 0; again < 2; again++) {
+            var sads = search.sads_at(enc, whole_x, whole_y);
+            kernels_check(t, "sads_at", search.block_sad(sads, 0) == cs[0] && search.block_sad(sads, 1) == cs[1] &&
+                search.block_sad(sads, 2) == cs[2] && search.block_sad(sads, 3) == cs[3], again);
+            kernels_check(t, "masked_sad", search.masked_sad(sads, 0xFFFFFFFFFFFFFFFF) == sad &&
+                search.masked_sad(sads, 0xFFFF0000) == cs[1], again);
+        }
+        kernels_check(t, "sad_at", search.sad_at(enc, whole_x, whole_y) == sad, 0);
+
+        var around: i32[4];
+        search.sad_neighbors(enc, whole_x, whole_y, &around[0]);
+        kernels_check(t, "sad_neighbors", around[0] == c.sad_mb_8x8(ref + 1, stride, inp, &cs[0]) &&
+            around[1] == c.sad_mb_8x8(ref - 1, stride, inp, &cs[0]) &&
+            around[2] == c.sad_mb_8x8(ref + stride, stride, inp, &cs[0]) &&
+            around[3] == c.sad_mb_8x8(ref - stride, stride, inp, &cs[0]), 0);
+
+        // Whatever a search returns, its cost has to be that of its vector. The cost it starts from can be too high,
+        // which must not make it go round in circles.
+        for (var i: i32 = 0; i < 4; i++) {
+            var fraction: FractionalSearch;
+            var lambda: i32 = g_lambda_mv_q4[enc.rc.qp];
+            var start = search.clip_start(enc, whole, 0);
+            var pred_x = mv_x + kernels_range(t, -9, 9);
+            var pred_y = mv_y + kernels_range(t, -9, 9);
+            var pred = motion.point(pred_x, pred_y);
+            var found = start;
+            var first = (i & 2) * kernels_range(t, 0, 500) +
+                search.masked_sad(search.sads_at(enc, start.x, start.y), 0xFFFFFFFFFFFFFFFF) +
+                kernels_mv_cost(motion.bits_se(convert(i32, start.x) - pred_x) + motion.bits_se(convert(i32, start.y) - pred_y), lambda);
+            var cost = search.search_macroblock(enc, &found, pred, first, &fraction, (i & 1) != 0);
+            kernels_predict(c, enc, found, 0, 0, mb, &a[0]);
+            kernels_check(t, "search_part", cost == first ? Point_u32(found) == Point_u32(start) : cost < first &&
+                cost == c.sad_mb_8x8(&a[0], 16, inp, &cs[0]) +
+                kernels_mv_cost(motion.bits_se(convert(i32, found.x) - pred_x) + motion.bits_se(convert(i32, found.y) - pred_y), lambda), i);
+        }
+
+        // Both chroma planes, in every partition
+        enc.mb.type = kernels_range(t, -1, 3);
+        enc.ptest = &b[0];
+        for (var i: i32 = 0; i < 4; i++) {
+            var vx = kernels_range(t, inner.tl.x, inner.br.x);
+            var vy = kernels_range(t, inner.tl.y, inner.br.y);
+            enc.mb.mv[i] = motion.mv_sub(motion.point(vx, vy), motion.point(enc.mb.x * 64, enc.mb.y * 64));
+        }
+        var type = max(enc.mb.type, 0);
+        var w = (type & 2) != 0 ? 4 : 8;
+        var h = (type & 1) != 0 ? 4 : 8;
+        inter.interpolate_chroma(enc, motion.mb_abs_mv(enc, enc.mb.mv[0]));
+        for (var i: i32 = 0; i < 64 / (w * h); i++) {
+            var v = motion.mb_abs_mv(enc, enc.mb.mv[i]);
+            var px = w == 4 ? (i & 1) * 4 : 0;
+            var py = w == 4 ? (i >> 1) * 4 : i * 4;
+            for (var plane: i32 = 1; plane < 3; plane++) {
+                var from: Pixel* = enc.ref.yuv[plane] + ((convert(i32, v.y) >> 3) + py) * enc.ref.stride[plane] + (convert(i32, v.x) >> 3) + px;
+                c.qpel_interpolate_chroma(from, enc.ref.stride[plane], &a[16 * py + px + 8 * (plane - 1)], motion.point(w, h),
+                    motion.point(v.x & 7, v.y & 7));
+            }
+        }
+        kernels_check(t, "interpolate_chroma", kernels_same_block(&a[0], &b[0], 16, 8), enc.mb.type);
+    }
+}
+
+// The block coefficients of transform_sub_quant_dequant, which wants the 16 DC values right before the blocks.
+struct KernelsBlocks {
+    dc: i16[16];
+    q: QuantizedBlock[17];
+}
+
+// Runs rounds of the comparison of the version c with the version v. Returns the number of mismatches.
+fn kernels_compare(c: kernel_set*, v: kernel_set*, rounds: i32): i32 {
+    var t: KernelsTest = default;
+    t.state = 0x9E3779B97F4A7C15;
+    t.source = alloc(u8, SIZE);
+    t.other = alloc(u8, SIZE);
+    t.out_c = alloc(u8, SIZE);
+    t.out_v = alloc(u8, SIZE);
+    t.previous_c = alloc(u8, SIZE);
+    t.previous_v = alloc(u8, SIZE);
+    defer free(t.source);
+    defer free(t.other);
+    defer free(t.out_c);
+    defer free(t.out_v);
+    defer free(t.previous_c);
+    defer free(t.previous_v);
+    var enc = alloc(Encoder, 1);
+    defer free(enc);
+    var blocks_c = alloc(KernelsBlocks, 1);
+    var blocks_v = alloc(KernelsBlocks, 1);
+    defer free(blocks_c);
+    defer free(blocks_v);
+    var dc_c = alloc(i16, 16);
+    var dc_v = alloc(i16, 16);
+    defer free(dc_c);
+    defer free(dc_v);
+    var coefficients = alloc(i16, 2 * 16);
+    defer free(coefficients);
+    var sad_c = alloc(i32, 4);
+    var sad_v = alloc(i32, 4);
+    defer free(sad_c);
+    defer free(sad_v);
+    var inter_enc = kernels_inter_encoder();
+    defer free(inter_enc.persist_raw);
+    defer free(inter_enc.scratch_raw);
+
+    var at: u8* = t.source + STRIDE * 16 + 16;
+    var oc: u8* = t.out_c + STRIDE * 16 + 16;
+    var ov: u8* = t.out_v + STRIDE * 16 + 16;
+    var sides: i32[2] = {8, 16};
+
+    for (var round: i32 = 0; round < rounds; round++) {
+        kernels_fill(&t, t.source, SIZE);
+        kernels_fill(&t, t.other, SIZE);
+        if (round & 1) != 0 {
+            for (var i: i32 = 0; i < SIZE; i++) {
+                t.other[i] = wrap_u8((convert(i32, t.source[i]) * 7 + convert(i32, t.other[i])) / 8);
+            }
+        }
+        var wh_x = sides[kernels_range(&t, 0, 1)];
+        var wh_y = sides[kernels_range(&t, 0, 1)];
+        var wh = motion.point(wh_x, wh_y);
+
+        for (var d: i32 = 0; d < 16; d++) {
+            // Quarter positions average two predictions, which is only defined for whole macroblocks.
+            var unaligned = kernels_range(&t, 0, 15);
+            var block = (d & 5) != 0 ? motion.point(16, 16) : wh;
+            kernels_reset(&t);
+            c.qpel_interpolate_luma(at + unaligned, STRIDE, t.out_c, block, motion.point(d & 3, d >> 2));
+            v.qpel_interpolate_luma(at + unaligned, STRIDE, t.out_v, block, motion.point(d & 3, d >> 2));
+            kernels_same_output(&t, "qpel_interpolate_luma", d);
+        }
+        var eighth_x = kernels_range(&t, 0, 7);
+        var eighth_y = kernels_range(&t, 0, 7);
+        var eighth = motion.point(eighth_x, eighth_y);
+        var half = motion.point(wh_x / 2, wh_y / 2);
+        kernels_reset(&t);
+        c.qpel_interpolate_chroma(at + 3, STRIDE, t.out_c, half, eighth);
+        v.qpel_interpolate_chroma(at + 3, STRIDE, t.out_v, half, eighth);
+        kernels_same_output(&t, "qpel_interpolate_chroma", eighth_x + eighth_y * 8);
+
+        kernels_reset(&t);
+        c.qpel_average_wh_align(t.source, t.other, t.out_c, wh);
+        v.qpel_average_wh_align(t.source, t.other, t.out_v, wh);
+        kernels_same_output(&t, "qpel_average", wh_x);
+
+        var total_c = c.sad_mb_8x8(at + 5, STRIDE, t.other, sad_c);
+        var total_v = v.sad_mb_8x8(at + 5, STRIDE, t.other, sad_v);
+        kernels_check(&t, "sad_8x8", total_c == total_v && sad_c[0] == sad_v[0] && sad_c[1] == sad_v[1] &&
+            sad_c[2] == sad_v[2] && sad_c[3] == sad_v[3], 0);
+        kernels_check(&t, "sad_wh", c.sad_mb_wh(at + 5, STRIDE, t.other, wh) ==
+            v.sad_mb_wh(at + 5, STRIDE, t.other, wh), wh_x * 100 + wh_y);
+
+        kernels_reset(&t);
+        c.copy_8x8(oc, STRIDE, t.source);
+        v.copy_8x8(ov, STRIDE, t.source);
+        kernels_same_output(&t, "copy_8x8", 0);
+        kernels_reset(&t);
+        c.copy_16x16(oc, STRIDE, t.source, STRIDE);
+        v.copy_16x16(ov, STRIDE, t.source, STRIDE);
+        kernels_same_output(&t, "copy_16x16", 0);
+        for (var guard: i32 = 8; guard <= 16; guard += 8) {
+            // The SIMD form rounds an 8 mod 16 width up, which only touches padding, so use multiples of 16.
+            kernels_reset(&t);
+            c.copy_borders(t.out_c + guard * STRIDE + guard, STRIDE - 2 * guard, 32, guard);
+            v.copy_borders(t.out_v + guard * STRIDE + guard, STRIDE - 2 * guard, 32, guard);
+            kernels_same_output(&t, "copy_borders", guard);
+        }
+
+        // Deblocking, with parameters in the ranges the encoder derives from its tables.
+        var par: DeblockParams = default;
+        for (var i: i32 = 0; i < 8; i++) {
+            var intra = (i & 3) == 0 && kernels_range(&t, 0, 1) != 0;
+            var strength: u32 = 0;
+            for (var b: i32 = 0; b < 4; b++) {
+                strength |= bits(u32, intra ? 4 : kernels_range(&t, 0, 3)) << (8 * b);
+            }
+            par.strength32[i] = strength;
+        }
+        for (var i: i32 = 0; i < 32; i++) {
+            par.tc0[i] = wrap_u8(kernels_range(&t, 0, 25));
+        }
+        for (var i: i32 = 0; i < 4; i++) {
+            par.alpha[i] = wrap_u8(kernels_range(&t, 0, 9) != 0 ? kernels_range(&t, 4, 255) : 0);
+            par.beta[i] = wrap_u8(kernels_range(&t, 2, 18));
+        }
+        kernels_reset(&t);
+        c.deblock_luma(oc, STRIDE, &par);
+        v.deblock_luma(ov, STRIDE, &par);
+        kernels_same_output(&t, "deblock_luma", 0);
+        kernels_reset(&t);
+        c.deblock_chroma(oc, STRIDE, &par);
+        v.deblock_chroma(ov, STRIDE, &par);
+        kernels_same_output(&t, "deblock_chroma", 0);
+
+        // Strengths of macroblocks with one vector, or intra. Neighbors are close to it, equal, or far away.
+        {
+            var types: i32[5] = {-1, 0, 0, 5, 6};
+            var type = types[kernels_range(&t, 0, 4)];
+            var near = kernels_range(&t, 0, 3);
+            var mv_x = kernels_range(&t, -8160, 8160);
+            var mv_y = kernels_range(&t, -32700, 32700);
+            var mv = motion.point(mv_x, mv_y);
+            var df: DeblockFilter = default;
+            var nonzero: u8[2] = {0, 0};
+            var row: i8[2];
+            var strength_c: u32[8];
+            var strength_v: u32[8];
+            for (var i: i32 = 0; i < 24; i++) {
+                var edge = i < 4 || i % 5 == 4;
+                if !edge || kernels_range(&t, 0, 3) == 0 {
+                    df.df_mv[i] = mv;
+                } else if near != 0 {
+                    var x = mv_x + kernels_range(&t, -near - 1, near + 1);
+                    var y = mv_y + kernels_range(&t, -near - 1, near + 1);
+                    df.df_mv[i] = motion.point(x, y);
+                } else {
+                    var x = kernels_range(&t, -8160, 8160);
+                    var y = kernels_range(&t, -32768, 32767);
+                    df.df_mv[i] = motion.point(x, y);
+                }
+            }
+            row[0] = wrap_i8(types[kernels_range(&t, 0, 9) != 0 ? 1 : 3]);
+            row[1] = wrap_i8(types[kernels_range(&t, 0, 9) != 0 ? 1 : 3]);
+            df.nzflag = kernels_range(&t, 0, 2) != 0 ? 0 : kernels_rnd(&t) & kernels_rnd(&t) & 0xFFFFFF;
+            df.mb_type = &row[0];
+            df.df_nzflag = &nonzero[0];
+            var above = row[1];
+            deblock.df_strength(&df, type, 1, bits(u8*, &strength_c[0]), 0);
+            var nonzero_c = nonzero[1];
+            // The encoder sets only one vector of a macroblock that has only one.
+            for (var i: i32 = 6; i < 24; i++) {
+                if i % 5 != 4 {
+                    df.df_mv[i] = motion.point(kernels_range(&t, -8160, 8160), 0);
+                }
+            }
+            row[1] = above;
+            nonzero[1] = 0;
+            if deblock.simple_strength(&df, type, 1, &strength_v[0]) == 0 {
+                fill(bits(u8*, &strength_v[0]), 0, 32);
+            }
+            kernels_check(&t, "strength", kernels_same(bits(u8*, &strength_c[0]), bits(u8*, &strength_v[0]), 32) &&
+                nonzero_c == nonzero[1] && convert(i32, row[1]) == type, type);
+        }
+
+        // Intra prediction.
+        var left: Pixel* = kernels_range(&t, 0, 3) != 0 ? t.source + 16 : null;
+        var top: Pixel* = kernels_range(&t, 0, 3) != 0 ? t.source + STRIDE * 2 : null;
+        for (var mode: i32 = 0; mode < 3; mode++) {
+            if (mode == 0 && top == null) || (mode == 1 && left == null) {
+                continue;
+            }
+            kernels_reset(&t);
+            c.intra_predict_16x16(t.out_c, left, top, mode);
+            v.intra_predict_16x16(t.out_v, left, top, mode);
+            kernels_same_output(&t, "intra_16x16", mode);
+            kernels_reset(&t);
+            c.intra_predict_chroma(t.out_c, left, top, mode);
+            v.intra_predict_chroma(t.out_v, left, top, mode);
+            kernels_same_output(&t, "intra_chroma", mode);
+        }
+        var avail = kernels_range(&t, 0, 15);
+        var mpred = kernels_range(&t, -1, 8);
+        var penalty = kernels_range(&t, 0, 200);
+        kernels_reset(&t);
+        var best_c = c.intra_choose_4x4(t.source, t.out_c, avail, t.other + 32, mpred, penalty);
+        var best_v = v.intra_choose_4x4(t.source, t.out_v, avail, t.other + 32, mpred, penalty);
+        kernels_check(&t, "intra_4x4 mode", best_c == best_v, avail);
+        kernels_same_output(&t, "intra_4x4", avail);
+
+        // Transform and quantization, using the encoder's own tables for a random QP.
+        *enc = default;
+        enc.run_param.qp_min = 10;
+        enc.run_param.qp_max = 51;
+        enc.slice.type = kernels_range(&t, 0, 1) != 0 ? SLICE_TYPE_P : SLICE_TYPE_I;
+        rate_control.rc_set_qp(enc, kernels_range(&t, 10, 51));
+        var modes: i32[4] = {QDQ_MODE_INTER, QDQ_MODE_INTRA_16, QDQ_MODE_CHROMA, QDQ_MODE_INTRA_4};
+        var mode = modes[kernels_range(&t, 0, 3)];
+        var side = mode >> 1;
+        *blocks_c = default;
+        *blocks_v = default;
+        var qdat: u16* = &enc.rc.qdat[mode == QDQ_MODE_CHROMA ? 1 : 0][0];
+        var mask_c = c.transform_sub_quant_dequant(t.source, t.other, 16, mode, &blocks_c.q[0], qdat);
+        var mask_v = v.transform_sub_quant_dequant(t.source, t.other, 16, mode, &blocks_v.q[0], qdat);
+        kernels_check(&t, "transform mask", mask_c == mask_v, mode);
+        // dq of an all-zero block is never read, so only compare blocks that are coded.
+        var first = mode & 1;
+        for (var i: i32 = 0; i < side * side; i++) {
+            var coded = ((mask_c >> (side * side - 1 - i)) & 1) != 0;
+            kernels_check(&t, "transform qv", !coded ||
+                kernels_same_i16(&blocks_c.q[i].qv[first], &blocks_v.q[i].qv[first], 16 - first), mode);
+            kernels_check(&t, "transform dq", !coded ||
+                kernels_same_i16(&blocks_c.q[i].dq[first], &blocks_v.q[i].dq[first], 16 - first), mode);
+        }
+        kernels_check(&t, "transform dc", (mode & 1) == 0 || kernels_same_i16(&blocks_c.dc[0], &blocks_v.dc[0], 16), mode);
+
+        for (var i: i32 = 0; i < 16; i++) {
+            dc_c[i] = 0;
+            dc_v[i] = 0;
+        }
+        if mode == QDQ_MODE_INTRA_16 {
+            c.quant_luma_dc(&blocks_c.q[0], dc_c, qdat);
+            v.quant_luma_dc(&blocks_v.q[0], dc_v, qdat);
+            kernels_check(&t, "luma_dc", kernels_same_i16(dc_c, dc_v, 16), 0);
+        }
+        if mode == QDQ_MODE_CHROMA {
+            var flag_c = c.quant_chroma_dc(&blocks_c.q[0], dc_c, qdat);
+            var flag_v = v.quant_chroma_dc(&blocks_v.q[0], dc_v, qdat);
+            kernels_check(&t, "chroma_dc flag", flag_c == flag_v, 0);
+            kernels_check(&t, "chroma_dc", kernels_same_i16(dc_c, dc_v, 16), 0);
+        }
+        *blocks_v = *blocks_c;
+        kernels_reset(&t);
+        var add_mask = bits(i32, bits(u32, mask_c) << (32 - side * side));
+        c.transform_add(oc, STRIDE, t.other, &blocks_c.q[0], side, add_mask);
+        v.transform_add(ov, STRIDE, t.other, &blocks_v.q[0], side, add_mask);
+        kernels_same_output(&t, "transform_add", mode);
+
+        // Chroma planes that the encoder does not transform must quantize to zero.
+        {
+            var chroma_qdat: u16* = &enc.rc.qdat[1][0];
+            var planes: Pixel*[2] = {t.source, t.source + 8};
+            var busy = simd_transform.chroma_busy(&planes[0], 16, 16, t.other, chroma_qdat);
+            for (var k: i32 = 0; k < 2; k++) {
+                var coded = c.transform_sub_quant_dequant(planes[k], t.other + 8 * k, 16, QDQ_MODE_CHROMA, &blocks_c.q[0], chroma_qdat);
+                var flag = c.quant_chroma_dc(&blocks_c.q[0], dc_c, chroma_qdat);
+                kernels_check(&t, "chroma busy", (flag | coded) != 0 ? ((busy >> k) & 1) != 0 : true, k);
+            }
+        }
+
+        // Entropy coding of sparse and dense blocks.
+        var counts: i32[3] = {4, 15, 16};
+        var sizes: i32[4] = {1, 1, 3, 2000};
+        var count = counts[kernels_range(&t, 0, 2)];
+        var density = kernels_range(&t, 0, 10);
+        var size = sizes[kernels_range(&t, 0, 3)];
+        for (var i: i32 = 0; i < 16; i++) {
+            coefficients[i] = wrap_i16(kernels_range(&t, 0, 10) < density ? kernels_range(&t, -size, size) : 0);
+        }
+        if count == 15 {
+            coefficients[0] = 0;
+        }
+        copy(coefficients + 16, coefficients, 32);
+        var nz_c: u8[3];
+        nz_c[0] = wrap_u8(kernels_range(&t, 0, 16));
+        nz_c[1] = 0;
+        nz_c[2] = wrap_u8(kernels_range(&t, 0, 3) != 0 ? kernels_range(&t, 0, 16) : NNZ_NA);
+        var nz_v: u8[3] = {nz_c[0], nz_c[1], nz_c[2]};
+        var bs_c: BitStream = default;
+        var bs_v: BitStream = default;
+        fill(t.out_c, 0, 512);
+        fill(t.out_v, 0, 256);
+        c.bs_init_bits(&bs_c, t.out_c);
+        v.bs_init_bits(&bs_v, t.out_v);
+        c.vlc_encode(&bs_c, coefficients, count, &nz_c[1]);
+        v.vlc_encode(&bs_v, coefficients + 16, count, &nz_v[1]);
+        kernels_check(&t, "vlc", bits(usize, bs_c.buf) - bits(usize, bs_c.origin) == bits(usize, bs_v.buf) - bits(usize, bs_v.origin) &&
+            bs_c.shift == bs_v.shift && bs_c.cache == bs_v.cache && kernels_same(t.out_c, t.out_v, 256) && nz_c[1] == nz_v[1], count);
+        // The same block four times, with its shortcuts. A DC coefficient that is not part of the block is ignored.
+        fill(t.out_v, 0, 512);
+        v.bs_init_bits(&bs_v, t.out_v);
+        var writer = simd_cavlc.open_writer(&bs_v);
+        if count == 15 {
+            coefficients[16] = wrap_i16(kernels_range(&t, -2, 2));
+        }
+        for (var i: i32 = 0; i < 4; i++) {
+            if i != 0 {
+                c.vlc_encode(&bs_c, coefficients, count, &nz_c[1]);
+            }
+            simd_cavlc.encode_block(&writer, coefficients + 16, count, &nz_v[1]);
+        }
+        simd_cavlc.close_writer(&writer, &bs_v);
+        kernels_check(&t, "vlc block", bits(usize, bs_c.buf) - bits(usize, bs_c.origin) == bits(usize, bs_v.buf) - bits(usize, bs_v.origin) &&
+            bs_c.shift == bs_v.shift && bs_c.cache == bs_v.cache && kernels_same(t.out_c, t.out_v, 512) && nz_c[1] == nz_v[1], count);
+
+        if (round & 15) == 0 {
+            kernels_check_inter(&t, c, inter_enc.enc);
+            kernels_fill(&t, t.previous_c, SIZE);
+            copy(t.previous_v, t.previous_c, SIZE);
+            c.denoise_run(t.source, t.previous_c, 48, 40, STRIDE, STRIDE);
+            v.denoise_run(t.source, t.previous_v, 48, 40, STRIDE, STRIDE);
+            kernels_check(&t, "denoise", kernels_same(t.previous_c, t.previous_v, SIZE), 0);
+        }
+    }
+    return t.failures;
+}
+
+// The transform and quantization checks of kernels_compare for one mode and the tables in qdat: the coded blocks,
+// the DC coefficients and the reconstruction.
+fn kernels_check_transform(t: KernelsTest*, c: kernel_set*, v: kernel_set*, blocks_c: KernelsBlocks*,
+                           blocks_v: KernelsBlocks*, mode: i32, qdat: u16*, detail: i32): void {
+    var side = mode >> 1;
+    *blocks_c = default;
+    *blocks_v = default;
+    var mask_c = c.transform_sub_quant_dequant(t.source, t.other, 16, mode, &blocks_c.q[0], qdat);
+    var mask_v = v.transform_sub_quant_dequant(t.source, t.other, 16, mode, &blocks_v.q[0], qdat);
+    kernels_check(t, "transform mask", mask_c == mask_v, detail);
+    var first = mode & 1;
+    for (var i: i32 = 0; i < side * side; i++) {
+        var coded = ((mask_c >> (side * side - 1 - i)) & 1) != 0;
+        kernels_check(t, "transform qv", !coded ||
+            kernels_same_i16(&blocks_c.q[i].qv[first], &blocks_v.q[i].qv[first], 16 - first), detail);
+        kernels_check(t, "transform dq", !coded ||
+            kernels_same_i16(&blocks_c.q[i].dq[first], &blocks_v.q[i].dq[first], 16 - first), detail);
+    }
+    kernels_check(t, "transform dc", (mode & 1) == 0 || kernels_same_i16(&blocks_c.dc[0], &blocks_v.dc[0], 16), detail);
+    var dc_c: i16[16];
+    var dc_v: i16[16];
+    for (var i: i32 = 0; i < 16; i++) {
+        dc_c[i] = 0;
+        dc_v[i] = 0;
+    }
+    if mode == QDQ_MODE_INTRA_16 {
+        c.quant_luma_dc(&blocks_c.q[0], &dc_c[0], qdat);
+        v.quant_luma_dc(&blocks_v.q[0], &dc_v[0], qdat);
+        kernels_check(t, "luma_dc", kernels_same_i16(&dc_c[0], &dc_v[0], 16), detail);
+    }
+    if mode == QDQ_MODE_CHROMA {
+        var flag_c = c.quant_chroma_dc(&blocks_c.q[0], &dc_c[0], qdat);
+        var flag_v = v.quant_chroma_dc(&blocks_v.q[0], &dc_v[0], qdat);
+        kernels_check(t, "chroma_dc flag", flag_c == flag_v, detail);
+        kernels_check(t, "chroma_dc", kernels_same_i16(&dc_c[0], &dc_v[0], 16), detail);
+    }
+    *blocks_v = *blocks_c;
+    kernels_reset(t);
+    var add_mask = bits(i32, bits(u32, mask_c) << (32 - side * side));
+    var oc: u8* = t.out_c + STRIDE * 16 + 16;
+    var ov: u8* = t.out_v + STRIDE * 16 + 16;
+    c.transform_add(oc, STRIDE, t.other, &blocks_c.q[0], side, add_mask);
+    v.transform_add(ov, STRIDE, t.other, &blocks_v.q[0], side, add_mask);
+    kernels_same_output(t, "transform_add", detail);
+}
+
+// Inputs that kernels_compare does not make: every QP from 0 (the encoder uses 10 to 51), flat blocks far from their
+// prediction, CAVLC levels up to 2063 behind any number of bits with missing neighbors, the denoise filter on frames
+// of every small size, deblocking with any alpha and beta, and borders of more shapes. Returns the number of
+// mismatches.
+fn kernels_compare_more(c: kernel_set*, v: kernel_set*, rounds: i32): i32 {
+    var t: KernelsTest = default;
+    t.state = 0x2545F4914F6CDD1D;
+    t.source = alloc(u8, SIZE);
+    t.other = alloc(u8, SIZE);
+    t.out_c = alloc(u8, SIZE);
+    t.out_v = alloc(u8, SIZE);
+    t.previous_c = alloc(u8, SIZE);
+    t.previous_v = alloc(u8, SIZE);
+    defer free(t.source);
+    defer free(t.other);
+    defer free(t.out_c);
+    defer free(t.out_v);
+    defer free(t.previous_c);
+    defer free(t.previous_v);
+    var enc = alloc(Encoder, 1);
+    defer free(enc);
+    var blocks_c = alloc(KernelsBlocks, 1);
+    var blocks_v = alloc(KernelsBlocks, 1);
+    defer free(blocks_c);
+    defer free(blocks_v);
+    var coefficients = alloc(i16, 2 * 16);
+    defer free(coefficients);
+    var oc: u8* = t.out_c + STRIDE * 16 + 16;
+    var ov: u8* = t.out_v + STRIDE * 16 + 16;
+    var modes: i32[4] = {QDQ_MODE_INTER, QDQ_MODE_INTRA_16, QDQ_MODE_CHROMA, QDQ_MODE_INTRA_4};
+
+    for (var round: i32 = 0; round < rounds; round++) {
+        // Transform and quantization at any QP; a quarter of the time each pixel is far from its prediction
+        // (255 - x), which in flat blocks overflows the 16-bit DC transform. The encoder does not transform such
+        // blocks (see src/h264/README.md), but both versions must still give the same.
+        kernels_fill(&t, t.source, SIZE);
+        kernels_fill(&t, t.other, SIZE);
+        if kernels_range(&t, 0, 3) == 0 {
+            for (var i: i32 = 0; i < SIZE; i++) {
+                t.other[i] = 255 - t.source[i];
+            }
+        }
+        *enc = default;
+        enc.run_param.qp_min = 0;
+        enc.run_param.qp_max = 51;
+        enc.rc.qp = -1;     // rc_set_qp only fills the tables when the QP changes
+        enc.slice.type = kernels_range(&t, 0, 1) != 0 ? SLICE_TYPE_P : SLICE_TYPE_I;
+        var qp = kernels_range(&t, 0, 51);
+        rate_control.rc_set_qp(enc, qp);
+        var mode = modes[kernels_range(&t, 0, 3)];
+        kernels_check_transform(&t, c, v, blocks_c, blocks_v, mode, &enc.rc.qdat[mode == QDQ_MODE_CHROMA ? 1 : 0][0], qp);
+
+        // CAVLC: any count, density and magnitude, after any number of bits, with or without neighbors
+        var counts: i32[3] = {4, 15, 16};
+        var count = counts[kernels_range(&t, 0, 2)];
+        var density = kernels_range(&t, 0, 16);
+        var magnitude = kernels_range(&t, 0, 9);
+        for (var i: i32 = 0; i < 16; i++) {
+            var level = 0;
+            if kernels_range(&t, 0, 15) < density {
+                level = magnitude < 4 ? kernels_range(&t, -1, 1) : magnitude < 7 ? kernels_range(&t, -16, 16) :
+                    magnitude < 9 ? kernels_range(&t, -300, 300) : kernels_range(&t, -2063, 2063);
+            }
+            coefficients[i] = wrap_i16(level);
+        }
+        if count == 15 {
+            coefficients[0] = 0;
+        }
+        copy(coefficients + 16, coefficients, 32);
+        var nz_c: u8[3];
+        nz_c[0] = wrap_u8(kernels_range(&t, 0, 3) != 0 ? kernels_range(&t, 0, 16) : NNZ_NA);
+        nz_c[1] = 0;
+        nz_c[2] = wrap_u8(kernels_range(&t, 0, 3) != 0 ? kernels_range(&t, 0, 16) : NNZ_NA);
+        var nz_v: u8[3] = {nz_c[0], nz_c[1], nz_c[2]};
+        var bs_c: BitStream = default;
+        var bs_v: BitStream = default;
+        fill(t.out_c, 0, 512);
+        fill(t.out_v, 0, 512);
+        c.bs_init_bits(&bs_c, t.out_c);
+        v.bs_init_bits(&bs_v, t.out_v);
+        var before = bits(u32, kernels_range(&t, 0, 31));
+        c.bs_put_bits(&bs_c, before, 0);
+        v.bs_put_bits(&bs_v, before, 0);
+        c.vlc_encode(&bs_c, coefficients, count, &nz_c[1]);
+        v.vlc_encode(&bs_v, coefficients + 16, count, &nz_v[1]);
+        c.bs_flush(&bs_c);
+        v.bs_flush(&bs_v);
+        kernels_check(&t, "vlc levels", bits(usize, bs_c.buf) - bits(usize, bs_c.origin) == bits(usize, bs_v.buf) - bits(usize, bs_v.origin) &&
+            bs_c.shift == bs_v.shift && bs_c.cache == bs_v.cache && kernels_same(t.out_c, t.out_v, 512) && nz_c[1] == nz_v[1], count);
+
+        // The denoise filter on frames of 0 to 2 pixels (left alone) and of 5 to 40 (filtered), with any strides.
+        // Frames of 3 and 4 pixels are left out: the plain version filters them and the SIMD version does not, but the
+        // encoder's frames are at least 8 pixels.
+        {
+            var w = kernels_range(&t, 0, 3) == 0 ? kernels_range(&t, 0, 2) : kernels_range(&t, 5, 40);
+            var h = kernels_range(&t, 0, 3) == 0 ? kernels_range(&t, 0, 2) : kernels_range(&t, 5, 40);
+            var stride_frm = w + kernels_range(&t, 0, 16);
+            var stride_previous = w + kernels_range(&t, 0, 16);
+            kernels_fill(&t, t.previous_c, SIZE);
+            copy(t.previous_v, t.previous_c, SIZE);
+            c.denoise_run(t.source + 100, t.previous_c + 100, w, h, stride_frm, stride_previous);
+            v.denoise_run(t.source + 100, t.previous_v + 100, w, h, stride_frm, stride_previous);
+            kernels_check(&t, "denoise sizes", kernels_same(t.previous_c, t.previous_v, SIZE), w * 100 + h);
+        }
+
+        // Deblocking with alpha 0 to 255 (also 1 to 3, which the encoder's tables do not give) and beta 0 to 30. Beta
+        // is 0 only with alpha 0, as in the encoder, which takes both from one row of g_a_tc0_b: the SIMD filters test
+        // |p1 - p0| <= beta - 1 on unsigned bytes, which beta 0 turns into "always".
+        {
+            var par: DeblockParams = default;
+            for (var i: i32 = 0; i < 8; i++) {
+                var intra = (i & 3) == 0 && kernels_range(&t, 0, 1) != 0;
+                var strength: u32 = 0;
+                for (var b: i32 = 0; b < 4; b++) {
+                    strength |= bits(u32, intra ? 4 : kernels_range(&t, 0, 3)) << (8 * b);
+                }
+                par.strength32[i] = kernels_range(&t, 0, 5) == 0 ? 0 : strength;
+            }
+            for (var i: i32 = 0; i < 32; i++) {
+                par.tc0[i] = wrap_u8(kernels_range(&t, 0, 25));
+            }
+            for (var i: i32 = 0; i < 4; i++) {
+                var alpha = kernels_range(&t, 0, 3) != 0 ? kernels_range(&t, 0, 255) : kernels_range(&t, 0, 3);
+                par.alpha[i] = wrap_u8(alpha);
+                par.beta[i] = wrap_u8(kernels_range(&t, alpha == 0 ? 0 : 1, 30));
+            }
+            kernels_reset(&t);
+            c.deblock_luma(oc, STRIDE, &par);
+            v.deblock_luma(ov, STRIDE, &par);
+            kernels_same_output(&t, "deblock_luma any alpha", 0);
+            kernels_reset(&t);
+            c.deblock_chroma(oc, STRIDE, &par);
+            v.deblock_chroma(ov, STRIDE, &par);
+            kernels_same_output(&t, "deblock_chroma any alpha", 0);
+        }
+
+        // Borders of 8 or 16 pixels around pictures of any width in multiples of 8 and any height.
+        {
+            var guard = kernels_range(&t, 0, 1) != 0 ? 16 : 8;
+            var w = 8 * kernels_range(&t, 1, (STRIDE - 2 * guard) / 8);
+            var rowbytes = w + 2 * guard;
+            var h = kernels_range(&t, 1, SIZE / rowbytes - 2 * guard);
+            kernels_reset(&t);
+            c.copy_borders(t.out_c + guard * rowbytes + guard, w, h, guard);
+            v.copy_borders(t.out_v + guard * rowbytes + guard, w, h, guard);
+            kernels_same_output(&t, "copy_borders shapes", w * 1000 + h * 10 + guard / 8);
+        }
+    }
+    return t.failures;
+}
+
+// Prints the summary line and returns the number of mismatches.
+fn kernels_report(failures: i32): i32 {
+    if failures != 0 {
+        kernels_write_number(failures);
+        kernels_write(" mismatches\n");
+    } else {
+        kernels_write("all kernels match\n");
+    }
+    return failures;
+}
+
+test() {
+    // One round of each (with the motion search checks) in the interpreter; kernels.tower runs 3000 of each.
+    var plain = plain_kernel_set();
+    var simd = simd_kernel_set();
+    assert(kernels_report(kernels_compare(&plain, &simd, 1) + kernels_compare_more(&plain, &simd, 1)) == 0, "the kernels differ");
+}

@@ -1,0 +1,3 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+// Standalone decoder for the packed JavaScript entry points.
+import library.wasm_unpack;

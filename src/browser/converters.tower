@@ -1,0 +1,1052 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Runs in a worker of its own, which converts canvases to I420 on the GPU for all encoders of a page,
+// so that 1.5 instead of 4 bytes per pixel come back and no encoding worker waits for them. WebGL2
+// is ready at once. WebGPU takes about half as long per frame, but its first device holds up the GPU
+// for some 200 ms, so it only takes over once a video has kept WebGL2 busy for a while.
+//
+// converter_worker.tower passes it every request. The asynchronous steps are callbacks of promises, each with a record
+// of its state as the context word.
+import tower;
+import library.js;
+import library.vector;
+import library.queue;
+import library.graphics.shader_module_info;
+import .api.js_helpers;
+import .api.native;
+import library.js.webgl2;
+import .generated.converter_shader as converter_shaders;
+import capture_support;
+import layout;
+import webgl;
+
+// Frames that a converter works on at the same time. More of them take memory without being faster.
+var ConverterSlots: f64 = 3.0;
+// Fewer for enormous frames.
+var MaxSlotBytes: f64 = 67108864.0; // 64 * 1024 * 1024
+
+// GPUTextureUsage, GPUBufferUsage and GPUMapMode flags of the WebGPU specification.
+var TextureBindingCopyDstRenderAttachment: i32 = 22; // TEXTURE_BINDING 4 | COPY_DST 2 | RENDER_ATTACHMENT 16
+var StorageCopySource: i32 = 132; // STORAGE 128 | COPY_SRC 4
+var MapReadCopyDestination: i32 = 9; // MAP_READ 1 | COPY_DST 8
+var MapModeRead: i32 = 1;
+
+// ---------------------------------------------------------------------------------------
+// The worker's state
+// ---------------------------------------------------------------------------------------
+
+struct OpenQueue {
+    id: f64;
+    // The promise of queue_open, kept.
+    opening: JsValue;
+    queue: ConverterQueue*;
+}
+
+struct ConvertersState {
+    // Pixels of the frames that follow while others are converted, before a device is opened: 60 frames at 1080p.
+    // dist/worker.js passes the number to converters_configure, so that a test can change it there
+    // (Tower library/js/worker.mjs).
+    patience: f64;
+    // Where the replies go (globalThis or parentPort), kept.
+    port: JsValue;
+    // The WebGL2 context of all WebGL converters, kept; undefined or null before one could be made.
+    context: JsValue;
+    // A promise of the GPUDevice or undefined, kept; undefined before the first is asked for.
+    device: JsValue;
+    // The queues of the encoders, by id.
+    queues: vector(OpenQueue);
+}
+
+fn new_converters_state(): ConvertersState* {
+    var state = alloc(ConvertersState, 1);
+    *state = default;
+    state.patience = 124416000.0; // 60 * 1920 * 1080
+    state.port = js_undefined();
+    state.context = js_undefined();
+    state.device = js_undefined();
+    vector_init(OpenQueue, &state.queues);
+    return state;
+}
+
+fn converters_state(): ConvertersState* { return comptime(new_converters_state()); }
+
+// Called once by the worker script with 60*1920*1080 (in pixels), before the first request.
+export fn converters_configure(patience: u32): u32 {
+    converters_state().patience = js_value(patience).number();
+    return js_undefined().handle;
+}
+
+// port.postMessage(message, transfer). Failed if it throws.
+fn post(message: JsValue, transfer: JsValue): JsValue {
+    return converters_state().port.call2("postMessage", message, transfer);
+}
+
+// ---------------------------------------------------------------------------------------
+// Converters
+// ---------------------------------------------------------------------------------------
+
+enum ConverterKind: u32 { WebGl, WebGpu }
+
+// A converter writes a frame as I420, and destroy() makes the frames on their way fail.
+struct Converter {
+    kind: ConverterKind;
+    gl: GlConverter*;
+    gpu: GpuConverter*;
+}
+
+fn converter_free(converter: Converter*): void { free(converter); }
+
+// Lets go of a converter that was not destroyed: its WebGL or WebGPU objects are no longer kept, and nothing is called
+// on them.
+fn converter_abandon(converter: Converter*): void {
+    if converter.kind == ConverterKind.WebGl {
+        converter.gl.drop();
+    } else {
+        gpu_converter_release(converter.gpu);
+    }
+    converter_free(converter);
+}
+
+// The frame may be closed at once. A promise, undefined if there is no room, or failed if it throws.
+fn Converter_start(converter: Converter*, frame: JsValue, output: JsValue): JsValue {
+    if converter.kind == ConverterKind.WebGl { return gl_start(converter.gl, frame, output); }
+    return gpu_start(converter.gpu, frame, output);
+}
+
+// Frees the converter, too. Failed if it throws.
+fn Converter_destroy(converter: Converter*): JsValue {
+    var result = js_undefined();
+    if converter.kind == ConverterKind.WebGl {
+        result = converter.gl.destroy();
+    } else {
+        result = gpu_destroy(converter.gpu);
+    }
+    converter_free(converter);
+    return result;
+}
+
+// ----- WebGL2
+
+// A converter in the worker's own WebGL2 context, or null if there is none. Failed if that throws.
+fn create_webgl(picture: GlPicture*, slots: u32, result: Converter**): JsValue {
+    *result = null;
+    var state = converters_state();
+    var is_usable = state.context.truthy();
+    if is_usable {
+        var lost = state.context.call0("isContextLost");
+        if lost.failed() { return lost; }
+        is_usable = !lost.truthy();
+    }
+    if !is_usable {
+        // It fails without a real GPU, where nothing is gained.
+        var size: JsValue[2] = {js_int(1), js_int(1)};
+        var canvas = construct_global("OffscreenCanvas", &size[0], 2);
+        if canvas.failed() { return canvas; }
+        var options = js_object();
+        options.set_bool("alpha", false);
+        options.set_bool("antialias", false);
+        options.set_bool("depth", false);
+        options.set_bool("failIfMajorPerformanceCaveat", true);
+        var context = canvas.call2("getContext", js_literal("webgl2"), options);
+        if context.failed() { return context; }
+        state.context.release();
+        state.context = context.keep();
+        if !context.is_nullish() && !js_webgl2(context).pixel_store(Gl.UnpackPremultiplyAlphaWebgl, js_bool(true)) {
+            return js_failed();
+        }
+    }
+    if !state.context.truthy() { return js_undefined(); }
+    var converter: GlConverter* = null;
+    var created = gl_converter_create(js_webgl2(state.context), picture, slots, &converter);
+    if created.failed() || converter == null { return created; }
+    var made = alloc(Converter, 1);
+    if made == null {
+        converter.destroy();
+        return out_of_memory();
+    }
+    made.kind = ConverterKind.WebGl;
+    made.gl = converter;
+    made.gpu = null;
+    *result = made;
+    return js_undefined();
+}
+
+struct GlRead {
+    conversion: GlConversion*;
+    output: JsValue;
+}
+
+fn gl_read_ready(context: usize, value: JsValue): JsValue {
+    var read = bits(GlRead*, context);
+    var result = read.conversion.read(read.output);
+    gl_read_end(read);
+    return result;
+}
+
+fn gl_read_failed(context: usize, error: JsValue): JsValue {
+    gl_read_end(bits(GlRead*, context));
+    return js_throw(error);
+}
+
+fn gl_read_end(read: GlRead*): void {
+    read.conversion.finish();
+    read.output.release();
+    free(read);
+}
+
+fn gl_start(converter: GlConverter*, frame: JsValue, output: JsValue): JsValue {
+    var conversion: GlConversion* = null;
+    var started = converter.start(GlLoad.Image, frame, &conversion);
+    if started.failed() || conversion == null { return started; }
+    var read = alloc(GlRead, 1);
+    if read == null {
+        conversion.finish();
+        return out_of_memory();
+    }
+    read.conversion = conversion;
+    read.output = output.dup().keep();
+    return until_ready(conversion).then(gl_read_ready, gl_read_failed, bits(usize, read));
+}
+
+// ----- WebGPU
+
+struct GpuConverter {
+    device: JsValue;
+    pipeline: JsValue;
+    texture: JsValue;
+    yuv: JsValue;
+    bindings: JsValue;
+    buffers: JsValue[3];
+    // How many buffers there are, and the indices of the free ones, taken from and returned to the end.
+    slots: u32;
+    free: u32[3];
+    free_count: u32;
+    width: u32;
+    height: u32;
+    stride: u32;
+    size: usize;
+    // One for whoever created it until destroy(), and one for each frame on its way.
+    references: u32;
+    // What comes back, where the rows have padding; made on first use.
+    padded: u8*;
+}
+
+fn gpu_converter_release(converter: GpuConverter*): void {
+    converter.references--;
+    if converter.references > 0 { return; }
+    converter.device.release();
+    converter.pipeline.release();
+    converter.texture.release();
+    converter.yuv.release();
+    converter.bindings.release();
+    for (var i: u32 = 0; i < converter.slots; i++) { converter.buffers[i].release(); }
+    if converter.padded != null { free(converter.padded); }
+    free(converter);
+}
+
+// Destroys the texture and the buffers, which rejects every mapAsync.
+fn gpu_destroy(converter: GpuConverter*): JsValue {
+    var ok = converter.texture.call0("destroy").ok() && converter.yuv.call0("destroy").ok();
+    for (var i: u32 = 0; i < converter.slots && ok; i++) { ok = converter.buffers[i].call0("destroy").ok(); }
+    gpu_converter_release(converter);
+    return ok ? js_undefined() : js_failed();
+}
+
+// A promise of the GPUDevice, or of undefined.
+fn open_device(): JsValue {
+    var gpu = get_optional(js_global("navigator"), "gpu");
+    var adapter = gpu.is_nullish() ? gpu : gpu.call0("requestAdapter");
+    if adapter.failed() { return js_rejected(js_exception()); }
+    var step = alloc(DeviceStep, 1);
+    if step == null { return js_rejected(out_of_memory()); }
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var promise = js_promise(&resolve, &reject);
+    step.resolve = resolve.keep();
+    step.reject = reject.keep();
+    js_resolved(adapter).then(device_adapter, device_failed, bits(usize, step));
+    return promise;
+}
+
+struct DeviceStep {
+    resolve: JsValue;
+    reject: JsValue;
+}
+
+fn device_step_end(step: DeviceStep*): void {
+    step.resolve.release();
+    step.reject.release();
+    free(step);
+}
+
+fn device_failed(context: usize, error: JsValue): JsValue {
+    var step = bits(DeviceStep*, context);
+    step.reject.invoke1(error);
+    device_step_end(step);
+    return js_undefined();
+}
+
+fn device_adapter(context: usize, adapter: JsValue): JsValue {
+    var step = bits(DeviceStep*, context);
+    if !adapter.truthy() {
+        step.resolve.invoke0();
+        device_step_end(step);
+        return js_undefined();
+    }
+    var fallback = adapter.get("info").get("isFallbackAdapter");
+    if fallback.failed() { return device_failed(context, js_exception()); }
+    if fallback.truthy() {
+        step.resolve.invoke0();
+        device_step_end(step);
+        return js_undefined();
+    }
+    var opened = adapter.call0("requestDevice");
+    if opened.failed() { return device_failed(context, js_exception()); }
+    opened.then(device_opened, device_failed, context);
+    return js_undefined();
+}
+
+fn device_lost(context: usize, value: JsValue): JsValue {
+    var state = converters_state();
+    state.device.release();
+    state.device = js_undefined();
+    return js_undefined();
+}
+
+fn device_opened(context: usize, device: JsValue): JsValue {
+    var step = bits(DeviceStep*, context);
+    var lost = device.get("lost").then(device_lost, null, 0);
+    if lost.failed() { return device_failed(context, js_exception()); }
+    step.resolve.invoke1(device);
+    device_step_end(step);
+    return js_undefined();
+}
+
+// The state of create_webgpu while it waits for the device and the pipeline.
+struct GpuCreation {
+    resolve: JsValue;
+    reject: JsValue;
+    width: u32;
+    height: u32;
+    matrix: u32;
+    slots: u32;
+    device: JsValue;
+}
+
+fn gpu_creation_end(creation: GpuCreation*): void {
+    creation.resolve.release();
+    creation.reject.release();
+    creation.device.release();
+    free(creation);
+}
+
+fn gpu_creation_failed(context: usize, error: JsValue): JsValue {
+    var creation = bits(GpuCreation*, context);
+    creation.reject.invoke1(error);
+    gpu_creation_end(creation);
+    return js_undefined();
+}
+
+// A promise of a Converter (as a number) or of undefined.
+fn create_webgpu(width: u32, height: u32, matrix: u32, slots: u32): JsValue {
+    var creation = alloc(GpuCreation, 1);
+    if creation == null { return js_rejected(out_of_memory()); }
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var promise = js_promise(&resolve, &reject);
+    var state = converters_state();
+    if state.device.is_undefined() {
+        var opening = open_device();
+        state.device = opening.keep();
+    }
+    creation.resolve = resolve.keep();
+    creation.reject = reject.keep();
+    creation.width = width;
+    creation.height = height;
+    creation.matrix = matrix;
+    creation.slots = slots;
+    creation.device = js_undefined();
+    js_resolved(state.device).then(gpu_device_ready, gpu_creation_failed, bits(usize, creation));
+    return promise;
+}
+
+fn gpu_device_ready(context: usize, gpu: JsValue): JsValue {
+    var creation = bits(GpuCreation*, context);
+    if !gpu.truthy() {
+        creation.resolve.invoke0();
+        gpu_creation_end(creation);
+        return js_undefined();
+    }
+    creation.device = gpu.dup().keep();
+    var info = converter_shaders.shader_convert_frame();
+    var shader = js_object();
+    shader.put("code", js_string(info.code, info.code_length));
+    var module = gpu.call1("createShaderModule", shader);
+    if module.failed() { return gpu_creation_failed(context, js_exception()); }
+    // The size and the matrix are constants of the pipeline.
+    var constants = js_object();
+    for (var index: usize = 0; index < info.override_count; index++) {
+        var setting = converter_shaders.shader_convert_frame_override(index);
+        var value = setting.name == "WIDTH" ? creation.width : setting.name == "HEIGHT" ? creation.height : creation.matrix;
+        constants.set_key(js_text(setting.id), js_usize(value));
+    }
+    var compute = js_object();
+    compute.set("module", module);
+    compute.set("entryPoint", js_text(info.entry));
+    compute.set("constants", constants);
+    var descriptor = js_object();
+    descriptor.set_literal("layout", "auto");
+    descriptor.set("compute", compute);
+    var pipeline = gpu.call1("createComputePipelineAsync", descriptor);
+    if pipeline.failed() { return gpu_creation_failed(context, js_exception()); }
+    pipeline.then(gpu_pipeline_ready, gpu_creation_failed, context);
+    return js_undefined();
+}
+
+// Creating the converter failed, with the exception pending: destroys what it has.
+fn gpu_converter_failed(context: usize, converter: GpuConverter*): JsValue {
+    var error = js_exception();
+    gpu_destroy(converter);
+    js_exception();
+    return gpu_creation_failed(context, error);
+}
+
+fn gpu_pipeline_ready(context: usize, pipeline: JsValue): JsValue {
+    var creation = bits(GpuCreation*, context);
+    var gpu = creation.device;
+    var width = creation.width;
+    var height = creation.height;
+    var size = padded_bytes(width, height);
+    var converter = alloc(GpuConverter, 1);
+    if converter == null { return gpu_creation_failed(context, js_error(JsErrorKind.Error, "Out of memory")); }
+    // What it does not have yet are failed values, which gpu_destroy leaves alone.
+    *converter = default;
+    converter.device = gpu.dup().keep();
+    converter.pipeline = pipeline.dup().keep();
+    converter.width = width;
+    converter.height = height;
+    converter.stride = stride_of(width);
+    converter.size = size;
+    converter.references = 1;
+    // One of each is enough, as the GPU works through the frames in order.
+    var texture_size = js_array();
+    texture_size.push(js_usize(width));
+    texture_size.push(js_usize(height));
+    var texture_descriptor = js_object();
+    texture_descriptor.set("size", texture_size);
+    texture_descriptor.set_literal("format", "rgba8unorm");
+    texture_descriptor.set_number("usage", convert(f64, TextureBindingCopyDstRenderAttachment));
+    converter.texture = gpu.call1("createTexture", texture_descriptor).keep();
+    if converter.texture.failed() { return gpu_converter_failed(context, converter); }
+    var yuv_descriptor = js_object();
+    yuv_descriptor.set_number("size", convert(f64, size));
+    yuv_descriptor.set_number("usage", convert(f64, StorageCopySource));
+    converter.yuv = gpu.call1("createBuffer", yuv_descriptor).keep();
+    if converter.yuv.failed() { return gpu_converter_failed(context, converter); }
+    var layout = pipeline.call1("getBindGroupLayout", js_int(0));
+    var view = converter.texture.call0("createView");
+    if layout.failed() || view.failed() { return gpu_converter_failed(context, converter); }
+    var image_entry = js_object();
+    image_entry.set_number("binding", 0.0);
+    image_entry.set("resource", view);
+    var buffer_resource = js_object();
+    buffer_resource.set("buffer", converter.yuv);
+    var yuv_entry = js_object();
+    yuv_entry.set_number("binding", 1.0);
+    yuv_entry.set("resource", buffer_resource);
+    var entries = js_array();
+    entries.push(image_entry);
+    entries.push(yuv_entry);
+    var bindings_descriptor = js_object();
+    bindings_descriptor.set("layout", layout);
+    bindings_descriptor.set("entries", entries);
+    converter.bindings = gpu.call1("createBindGroup", bindings_descriptor).keep();
+    if converter.bindings.failed() { return gpu_converter_failed(context, converter); }
+
+    for (var i: u32 = 0; i < creation.slots; i++) {
+        var buffer_descriptor = js_object();
+        buffer_descriptor.set_number("size", convert(f64, size));
+        buffer_descriptor.set_number("usage", convert(f64, MapReadCopyDestination));
+        var buffer = gpu.call1("createBuffer", buffer_descriptor);
+        if buffer.failed() { return gpu_converter_failed(context, converter); }
+        converter.buffers[i] = buffer.keep();
+        converter.free[i] = i;
+        converter.slots++;
+    }
+    converter.free_count = converter.slots;
+    var made = alloc(Converter, 1);
+    if made == null {
+        out_of_memory();
+        return gpu_converter_failed(context, converter);
+    }
+    made.kind = ConverterKind.WebGpu;
+    made.gl = null;
+    made.gpu = converter;
+    creation.resolve.invoke1(js_usize(bits(usize, made)));
+    gpu_creation_end(creation);
+    return js_undefined();
+}
+
+// A frame on its way through the GPU.
+struct GpuFrame {
+    converter: GpuConverter*;
+    buffer: u32;
+    output: JsValue;
+    resolve: JsValue;
+    reject: JsValue;
+}
+
+fn gpu_frame_end(frame: GpuFrame*): void {
+    frame.output.release();
+    frame.resolve.release();
+    frame.reject.release();
+    gpu_converter_release(frame.converter);
+    free(frame);
+}
+
+fn gpu_frame_failed(context: usize, error: JsValue): JsValue {
+    var frame = bits(GpuFrame*, context);
+    var converter = frame.converter;
+    // The buffer may be mapped, and is free again.
+    converter.buffers[frame.buffer].call0("unmap");
+    js_exception();
+    converter.free[converter.free_count] = frame.buffer;
+    converter.free_count++;
+    frame.reject.invoke1(error);
+    gpu_frame_end(frame);
+    return js_undefined();
+}
+
+// Starts a frame: undefined if there is no free buffer, or a promise that settles once `output` has the frame.
+fn gpu_start(converter: GpuConverter*, source: JsValue, output: JsValue): JsValue {
+    if converter.free_count == 0 { return js_undefined(); }
+    var frame = alloc(GpuFrame, 1);
+    if frame == null { return out_of_memory(); }
+    var context = bits(usize, frame);
+    converter.free_count--;
+    var index = converter.free[converter.free_count];
+    var buffer = converter.buffers[index];
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var promise = js_promise(&resolve, &reject);
+    frame.converter = converter;
+    frame.buffer = index;
+    frame.output = output.dup().keep();
+    frame.resolve = resolve.keep();
+    frame.reject = reject.keep();
+    converter.references++;
+    var gpu = converter.device;
+    // Without this, a command that is refused would leave the previous frame in the buffer.
+    var scoped = gpu.call1("pushErrorScope", js_literal("validation"));
+    var copied = js_undefined();
+    if scoped.ok() {
+        var from = js_object();
+        from.set("source", source);
+        var to = js_object();
+        to.set("texture", converter.texture);
+        to.set_bool("premultipliedAlpha", true);
+        var extent = js_array();
+        extent.push(js_usize(converter.width));
+        extent.push(js_usize(converter.height));
+        copied = gpu.get("queue").call3("copyExternalImageToTexture", from, to, extent);
+    }
+    var commands = js_undefined();
+    var pass = js_undefined();
+    var ok = scoped.ok() && copied.ok();
+    if ok {
+        commands = gpu.call0("createCommandEncoder");
+        pass = commands.call0("beginComputePass");
+        ok = pass.call1("setPipeline", converter.pipeline).ok()
+            && pass.call2("setBindGroup", js_int(0), converter.bindings).ok()
+            && pass.call2("dispatchWorkgroups", js_usize((converter.stride + 63) / 64), js_usize((converter.height + 15) / 16)).ok()
+            && pass.call0("end").ok();
+    }
+    if ok {
+        var arguments: JsValue[5] = {converter.yuv, js_int(0), buffer, js_int(0), js_usize(converter.size)};
+        ok = commands.call("copyBufferToBuffer", &arguments[0], 5).ok();
+    }
+    if ok {
+        var finished = js_array();
+        finished.push(commands.call0("finish"));
+        ok = finished.at(0).ok() && gpu.get("queue").call1("submit", finished).ok();
+    }
+    if !ok {
+        // Even an error at once comes through the promise.
+        var error = js_exception();
+        if scoped.ok() { ignore_rejection(gpu.call0("popErrorScope")); }
+        gpu_frame_failed(context, error);
+        return promise;
+    }
+    var both = js_array();
+    both.push(gpu.call0("popErrorScope"));
+    both.push(buffer.call1("mapAsync", js_int(MapModeRead)));
+    var all = js_global("Promise").call1("all", both);
+    if all.failed() {
+        gpu_frame_failed(context, js_exception());
+        return promise;
+    }
+    all.then(gpu_frame_mapped, gpu_frame_failed, context);
+    return promise;
+}
+
+fn gpu_frame_mapped(context: usize, results: JsValue): JsValue {
+    var frame = bits(GpuFrame*, context);
+    var converter = frame.converter;
+    var refused = results.at(0);
+    if refused.truthy() { return gpu_frame_failed(context, refused); }
+    var buffer = converter.buffers[frame.buffer];
+    var mapped = buffer.call0("getMappedRange");
+    if mapped.failed() { return gpu_frame_failed(context, js_exception()); }
+    var target = js_new1("Uint8Array", frame.output);
+    if target.failed() { return gpu_frame_failed(context, js_exception()); }
+    var written = js_undefined();
+    if converter.stride == converter.width {
+        written = target.call1("set", js_new1("Uint8Array", mapped));
+    } else {
+        // Rows with padding: read into linear memory, removed there, and written at once.
+        if converter.padded == null {
+            converter.padded = alloc(u8, converter.size);
+            if converter.padded == null { return gpu_frame_failed(context, js_error(JsErrorKind.Error, "Out of memory")); }
+        }
+        mapped.read_bytes(0, converter.padded, converter.size);
+        compact_rows(converter.padded, converter.width, converter.height);
+        written = target.call1("set", js_bytes_view(converter.padded, frame_bytes(converter.width, converter.height)));
+    }
+    if written.failed() || buffer.call0("unmap").failed() { return gpu_frame_failed(context, js_exception()); }
+    converter.free[converter.free_count] = frame.buffer;
+    converter.free_count++;
+    frame.resolve.invoke0();
+    gpu_frame_end(frame);
+    return js_undefined();
+}
+
+// ---------------------------------------------------------------------------------------
+// The queue of one encoder
+// ---------------------------------------------------------------------------------------
+
+struct QueuedFrame {
+    frame: JsValue;
+    output: JsValue;
+}
+
+// The frames of one encoder, converted in order.
+struct ConverterQueue {
+    id: f64;
+    width: u32;
+    height: u32;
+    matrix: u32;
+    pixels: f64;
+    slots: u32;
+    is_patient: bool;
+    // Null if there is no converter.
+    converter: Converter*;
+    queue: queue(QueuedFrame);
+    // The end of the chain of frames that are converted and posted in order, kept.
+    last: JsValue;
+    // Frames that were added and not returned yet.
+    pending: i32;
+    followed: f64;
+    is_closed: bool;
+    // The entry in ConvertersState.queues, each callback that will still use it, and the opening in progress.
+    references: u32;
+}
+
+fn queue_unref(queue: ConverterQueue*): void {
+    queue.references--;
+    if queue.references > 0 { return; }
+    var item: QueuedFrame = default;
+    while queue_pop(QueuedFrame, &queue.queue, &item) {
+        item.frame.release();
+        item.output.release();
+    }
+    queue_dispose(QueuedFrame, &queue.queue);
+    queue.last.release();
+    if queue.converter != null { converter_abandon(queue.converter); }
+    free(queue);
+}
+
+// The state of queue_open while it waits for the converter.
+struct QueueOpening {
+    queue: ConverterQueue*;
+    resolve: JsValue;
+    reject: JsValue;
+}
+
+fn queue_opening_end(opening: QueueOpening*): void {
+    opening.resolve.release();
+    opening.reject.release();
+    queue_unref(opening.queue);
+    free(opening);
+}
+
+// create_webgpu for the queue: undefined where it fails.
+fn try_webgpu(queue: ConverterQueue*): JsValue {
+    return create_webgpu(queue.width, queue.height, queue.matrix, queue.slots).then(null, ignore_callback, 0);
+}
+
+// The Converter of a promise's value (a number), or null.
+fn converter_of(value: JsValue): Converter* {
+    if !value.truthy() { return null; }
+    return bits(Converter*, convert(usize, value.number()));
+}
+
+// Null if memory ran out.
+fn open_queue(id: f64, width: u32, height: u32, matrix: u32): ConverterQueue* {
+    var state = converters_state();
+    var queue = alloc(ConverterQueue, 1);
+    if queue == null { return null; }
+    *queue = default;
+    queue.id = id;
+    queue.width = width;
+    queue.height = height;
+    queue.matrix = matrix;
+    queue.pixels = convert(f64, width) * convert(f64, height);
+    var slots = js_max(1.0, js_min(ConverterSlots, js_floor(MaxSlotBytes / (queue.pixels * 1.5))));
+    queue.slots = convert(u32, slots);
+    queue.is_patient = state.device.is_undefined();
+    queue_init(QueuedFrame, &queue.queue);
+    queue.last = js_resolved(js_undefined()).keep();
+    queue.references = 1;
+    return queue;
+}
+
+// The rest of queue_open once the converter is known: resolves its promise with undefined (the queue itself is in the
+// callback contexts), or rejects it if WebGL throws.
+fn queue_opened(opening: QueueOpening*, better: Converter*): void {
+    var queue = opening.queue;
+    queue.converter = better;
+    if better == null {
+        var picture: GlPicture = {width: queue.width, height: queue.height, matrix: queue.matrix, is_upside_down: false,
+            is_transparent: false, is_rgb: false};
+        var made: Converter* = null;
+        var created = create_webgl(&picture, queue.slots, &made);
+        if created.failed() {
+            opening.reject.invoke1(js_exception());
+            queue_opening_end(opening);
+            return;
+        }
+        queue.converter = made;
+    }
+    opening.resolve.invoke0();
+    queue_opening_end(opening);
+}
+
+fn queue_tried_webgpu(context: usize, value: JsValue): JsValue {
+    queue_opened(bits(QueueOpening*, context), converter_of(value));
+    return js_undefined();
+}
+
+// A promise that resolves once the queue has its converter, or none.
+fn queue_open(queue: ConverterQueue*): JsValue {
+    var state = converters_state();
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var promise = js_promise(&resolve, &reject);
+    var opening = alloc(QueueOpening, 1);
+    if opening == null { return js_rejected(out_of_memory()); }
+    opening.queue = queue;
+    opening.resolve = resolve.keep();
+    opening.reject = reject.keep();
+    queue.references++;
+    if state.device.truthy() {
+        try_webgpu(queue).then(queue_tried_webgpu, null, bits(usize, opening));
+    } else {
+        queue_opened(opening, null);
+    }
+    return promise;
+}
+
+// One frame on the chain `last`: once it is converted and the earlier ones are posted, it is posted, too, and the next
+// frames start.
+struct FrameStep {
+    queue: ConverterQueue*;
+    done: JsValue;
+    output: JsValue;
+}
+
+fn frame_step_done(context: usize, value: JsValue): JsValue {
+    var step = bits(FrameStep*, context);
+    return step.done.dup();
+}
+
+fn frame_step_pass(context: usize, error: JsValue): JsValue { return js_throw(error); }
+
+fn frame_step_converted(context: usize, value: JsValue): JsValue {
+    var step = bits(FrameStep*, context);
+    var message = js_message("converted");
+    message.set_number("id", step.queue.id);
+    message.set("data", step.output);
+    var transfer = js_array();
+    transfer.push(step.output);
+    return post(message, transfer);
+}
+
+fn frame_step_lost(context: usize, error: JsValue): JsValue {
+    var step = bits(FrameStep*, context);
+    // The page still has the frame.
+    var message = js_message("converted");
+    message.set_number("id", step.queue.id);
+    return post(message, js_array());
+}
+
+fn frame_step_end(step: FrameStep*): void {
+    var queue = step.queue;
+    step.done.release();
+    step.output.release();
+    free(step);
+    queue_unref(queue);
+}
+
+fn frame_step_next(context: usize, value: JsValue): JsValue {
+    var step = bits(FrameStep*, context);
+    var queue = step.queue;
+    queue.references++;
+    frame_step_end(step);
+    queue.pending--;
+    var started = queue_start_next(queue);
+    queue_unref(queue);
+    return started;
+}
+
+fn frame_step_rejected(context: usize, error: JsValue): JsValue {
+    frame_step_end(bits(FrameStep*, context));
+    return js_throw(error);
+}
+
+// Starts as many frames as the converter has room for. Failed only if closing a frame throws.
+fn queue_start_next(queue: ConverterQueue*): JsValue {
+    while queue.queue.length > 0 && !queue.is_closed {
+        var first = queue.queue.data[queue.queue.head];
+        var done = js_undefined();
+        if queue.converter == null {
+            done = js_rejected(js_error(JsErrorKind.TypeError, "Cannot read properties of undefined (reading 'start')"));
+        } else {
+            done = queue.converter.start(first.frame, first.output);
+            if done.failed() { done = js_rejected(js_exception()); }
+        }
+        if !done.truthy() { return js_undefined(); }
+        var item: QueuedFrame = default;
+        queue_pop(QueuedFrame, &queue.queue, &item);
+        var closed = item.frame.call0("close");
+        item.frame.release();
+        if closed.failed() {
+            item.output.release();
+            return closed;
+        }
+        ignore_rejection(done); // Handled below, but maybe not at once.
+        var step = alloc(FrameStep, 1);
+        if step == null {
+            item.output.release();
+            return out_of_memory();
+        }
+        step.queue = queue;
+        step.done = done.dup().keep();
+        step.output = item.output;
+        queue.references++;
+        var context = bits(usize, step);
+        var chained = queue.last.then(frame_step_done, frame_step_pass, context)
+            .then(frame_step_converted, frame_step_lost, context)
+            .then(frame_step_next, frame_step_rejected, context);
+        queue.last.release();
+        queue.last = chained.keep();
+    }
+    return js_undefined();
+}
+
+// The state of a change from WebGL2 to WebGPU.
+struct QueueUpgrade {
+    queue: ConverterQueue*;
+    before: Converter*;
+}
+
+fn upgrade_tried(context: usize, value: JsValue): JsValue {
+    var upgrade = bits(QueueUpgrade*, context);
+    var queue = upgrade.queue;
+    var better = converter_of(value);
+    if better == null || queue.is_closed {
+        free(upgrade);
+        var destroyed = better == null ? js_undefined() : better.destroy();
+        queue_unref(queue);
+        return destroyed;
+    }
+    upgrade.before = queue.converter;
+    queue.converter = better;
+    var finished = queue.last.dup();
+    var started = queue_start_next(queue);
+    if started.failed() {
+        if upgrade.before != null { converter_abandon(upgrade.before); }
+        free(upgrade);
+        queue_unref(queue);
+        return started;
+    }
+    return finished.then(upgrade_finished, upgrade_failed, context);
+}
+
+fn upgrade_finished(context: usize, value: JsValue): JsValue {
+    var upgrade = bits(QueueUpgrade*, context);
+    var before = upgrade.before;
+    queue_unref(upgrade.queue);
+    free(upgrade);
+    // There was no converter before: nothing to destroy, which is an error of this queue.
+    if before == null { return js_throw_error(JsErrorKind.TypeError, "Cannot read properties of undefined (reading 'destroy')"); }
+    return before.destroy();
+}
+
+fn upgrade_failed(context: usize, error: JsValue): JsValue {
+    var upgrade = bits(QueueUpgrade*, context);
+    // The frames before the change did not all come through: the old converter is let go without destroying it.
+    if upgrade.before != null { converter_abandon(upgrade.before); }
+    queue_unref(upgrade.queue);
+    free(upgrade);
+    return js_throw(error);
+}
+
+fn queue_upgrade(queue: ConverterQueue*): void {
+    var upgrade = alloc(QueueUpgrade, 1);
+    if upgrade == null { return; } // It goes on with what it has.
+    upgrade.queue = queue;
+    upgrade.before = null;
+    queue.references++;
+    try_webgpu(queue).then(upgrade_tried, null, bits(usize, upgrade));
+}
+
+// Adds a frame: it is converted into `output`, in its turn.
+fn queue_add(queue: ConverterQueue*, frame: JsValue, output: JsValue): JsValue {
+    if !queue_push(QueuedFrame, &queue.queue, {frame: frame.dup().keep(), output: output.dup().keep()}) {
+        return js_throw_error(JsErrorKind.Error, "Out of memory");
+    }
+    var started = queue_start_next(queue);
+    if started.failed() { return started; }
+    // A page that records at the pace of the screen would gain nothing from being faster.
+    queue.pending++;
+    if queue.pending > 1 && queue.is_patient {
+        queue.followed += queue.pixels;
+        if queue.followed > converters_state().patience {
+            queue.is_patient = false;
+            queue_upgrade(queue);
+        }
+    }
+    return js_undefined();
+}
+
+// Closes the queue: its encoder is gone.
+fn queue_close(queue: ConverterQueue*): JsValue {
+    queue.is_closed = true;
+    var item: QueuedFrame = default;
+    while queue_pop(QueuedFrame, &queue.queue, &item) {
+        var closed = item.frame.call0("close");
+        item.frame.release();
+        item.output.release();
+        if closed.failed() { return closed; }
+    }
+    if queue.converter == null { return js_undefined(); }
+    var converter = queue.converter;
+    queue.converter = null;
+    return converter.destroy();
+}
+
+// ---------------------------------------------------------------------------------------
+// The requests of all encoders
+// ---------------------------------------------------------------------------------------
+
+fn find_queue(state: ConvertersState*, id: JsValue): i32 {
+    if !id.is_number() { return -1; }
+    var number = id.number();
+    for (var i: usize = 0; i < state.queues.length; i++) {
+        if state.queues.data[i].id == number { return convert(i32, i); }
+    }
+    return -1;
+}
+
+struct QueueRequest {
+    queue: ConverterQueue*;
+    request: JsValue;
+}
+
+fn opened_message(id: f64, is_usable: bool): JsValue {
+    var message = js_message("opened");
+    message.set_number("id", id);
+    message.set_bool("isUsable", is_usable);
+    return message;
+}
+
+fn queue_announced(context: usize, value: JsValue): JsValue {
+    var queue = bits(ConverterQueue*, context);
+    var posted = post(opened_message(queue.id, queue.converter != null), js_undefined());
+    queue_unref(queue);
+    return posted.failed() ? posted : js_undefined();
+}
+
+fn queue_not_opened(context: usize, error: JsValue): JsValue {
+    var queue = bits(ConverterQueue*, context);
+    var posted = post(opened_message(queue.id, false), js_undefined());
+    queue_unref(queue);
+    return posted.failed() ? posted : js_undefined();
+}
+
+fn queue_requested(context: usize, value: JsValue): JsValue {
+    var request = bits(QueueRequest*, context);
+    var queue = request.queue;
+    var result = request.request.get("type").equals("convert")
+        ? queue_add(queue, request.request.get("frame"), request.request.get("output"))
+        : queue_close(queue);
+    request.request.release();
+    free(request);
+    queue_unref(queue);
+    return result;
+}
+
+fn queue_request_dropped(context: usize, error: JsValue): JsValue {
+    var request = bits(QueueRequest*, context);
+    request.request.release();
+    queue_unref(request.queue);
+    free(request);
+    return js_undefined();
+}
+
+// One request to the worker that converts for all encoders (ConvertRequest of protocol.tower): "open", "convert" or
+// "close". `port` is where the replies go. Failed if something throws.
+fn converters_receive(request: JsValue, port: JsValue): JsValue {
+    var state = converters_state();
+    if !state.port.same(port) {
+        state.port.release();
+        state.port = port.dup().keep();
+    }
+    var id = request.get("id");
+    var type = request.get("type");
+    if type.equals("open") {
+        var queue = open_queue(id.number(), request.get_u32("width"), request.get_u32("height"),
+            request.get("colorSpace").equals("bt601") ? 0 : 1);
+        if queue == null { return out_of_memory(); }
+        var opening = queue_open(queue);
+        var index = find_queue(state, id);
+        if index >= 0 {
+            var entry = state.queues.data[index];
+            entry.opening.release();
+            queue_unref(entry.queue);
+            state.queues.data[index] = {id: queue.id, opening: opening.dup().keep(), queue: queue};
+        } else if !vector_push(OpenQueue, &state.queues, {id: queue.id, opening: opening.dup().keep(), queue: queue}) {
+            return js_throw_error(JsErrorKind.Error, "Out of memory");
+        }
+        queue.references++;
+        opening.then(queue_announced, queue_not_opened, bits(usize, queue));
+        return js_undefined();
+    }
+    var index = find_queue(state, id);
+    if index >= 0 {
+        var entry = state.queues.data[index];
+        var context = alloc(QueueRequest, 1);
+        if context == null { return out_of_memory(); }
+        context.queue = entry.queue;
+        context.request = request.dup().keep();
+        entry.queue.references++;
+        entry.opening.then(queue_requested, queue_request_dropped, bits(usize, context));
+        if type.equals("close") {
+            entry.opening.release();
+            queue_unref(entry.queue);
+            for (var i = convert(usize, index); i + 1 < state.queues.length; i++) { state.queues.data[i] = state.queues.data[i + 1]; }
+            state.queues.length--;
+        }
+    }
+    return js_undefined();
+}

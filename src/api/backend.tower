@@ -1,0 +1,305 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Decides on the calling thread whether the workers use our encoder or the browser's. The realm instance keeps what was
+// found for all encoders of the page. An encoder asks its workers through the `ask` function that it passes in.
+import tower;
+import library.js;
+import library.vector;
+import js_helpers;
+import native;
+import .webgpu.registry;
+
+/** How often to look again if that was not enough time. */
+var Attempts: i32 = 2;
+
+/** Milliseconds that "auto" may look for an encoder of the browser. */
+fn budget(): f64 { return 600.0; }
+/** Milliseconds per frame at which looking for something faster takes as long as encoding 10 seconds of video. */
+fn fast(): f64 { return 3.0; }
+/** How much faster the browser must be to give up output that is the same everywhere. */
+fn advantage(): f64 { return 0.8; }
+
+/** What was found for one combination of settings. An undefined choice means our encoder. */
+struct Known {
+    key: JsValue;
+    choice: JsValue;
+    attempts: i32;
+}
+
+/** Whether the browser knows its hardware, which takes a second or more the first time in Chrome. */
+enum Hardware: u32 { Unasked, Asking, Known }
+
+struct BackendState {
+    /** What was found on this page. Entries are replaced, never changed, except by distrust. */
+    known: vector(Known*);
+    hardware: Hardware;
+}
+
+fn new_backend_state(): BackendState* {
+    var state = alloc(BackendState, 1);
+    *state = default;
+    return state;
+}
+
+fn backend_state(): BackendState* { return comptime(new_backend_state()); }
+
+fn known_find(key: JsValue): Known* {
+    foreach (var entry in &backend_state().known) {
+        if entry.key.same(key) { return entry; }
+    }
+    return null;
+}
+
+fn known_set(key: JsValue, choice: JsValue, attempts: i32): void {
+    var entry = alloc(Known, 1);
+    if entry == null { return; } // Not remembered: the next encoder looks again.
+    entry.key = key.dup().keep();
+    entry.choice = choice.keep();
+    entry.attempts = attempts;
+    var state = backend_state();
+    for (var i: usize = 0; i < state.known.length; i++) {
+        var old = state.known.data[i];
+        if old.key.same(key) {
+            // A chooser that began before may still read the attempts of the old entry; its choice
+            // is no longer needed.
+            old.choice.release();
+            old.choice = js_undefined();
+            state.known.data[i] = entry;
+            return;
+        }
+    }
+    vector_push(&state.known, entry);
+}
+
+/** After a failure, "auto" does not use this encoder again on this page. */
+fn backend_distrust(choice: JsValue): void {
+    foreach (var entry in &backend_state().known) {
+        if entry.choice.same(choice) {
+            entry.choice.release();
+            entry.choice = js_undefined();
+            entry.attempts = Attempts;
+        }
+    }
+}
+
+fn hardware_answered(context: usize, value: JsValue): JsValue {
+    backend_state().hardware = Hardware.Known;
+    return js_undefined();
+}
+
+fn ask_for_hardware(): JsValue {
+    backend_state().hardware = Hardware.Asking;
+    var config = js_object();
+    config.set_literal("codec", "avc1.64001F");
+    config.set_number("width", 1280.0);
+    config.set_number("height", 720.0);
+    config.set_literal("hardwareAcceleration", "prefer-hardware");
+    var asked = js_global("VideoEncoder").call1("isConfigSupported", config);
+    if asked.failed() { return asked; }
+    asked.then(hardware_answered, hardware_answered, 0);
+    return js_undefined();
+}
+
+/** Throws (returns a failed value) for a backend that cannot work here. */
+fn backend_check(backend: JsValue): JsValue {
+    if !(backend.equals("wasm") || backend.equals("webcodecs") || backend.equals("webgpu") || backend.equals("auto")) {
+        return throw_with_value(JsErrorKind.RangeError, 'backend must be "wasm", "webcodecs", "webgpu" or "auto", not ', backend, "");
+    }
+    var has_encoder = !js_global("VideoEncoder").is_undefined();
+    if backend.equals("webcodecs") && !has_encoder {
+        return js_throw_error(JsErrorKind.Error, 'There is no WebCodecs VideoEncoder here. It needs a recent browser and a page from https or localhost. Use the backend "auto" or "wasm" instead.');
+    }
+    if backend.equals("webgpu") && !get_optional(js_global("navigator"), "gpu").truthy() {
+        return js_throw_error(JsErrorKind.Error, 'There is no WebGPU here. It needs a recent browser and a page from https or localhost. Use the backend "wasm" instead.');
+    }
+    if backend.equals("webgpu") {
+        var factory = webgpu_factory();
+        if factory.failed() { return factory; }
+    }
+    if backend.equals("auto") && backend_state().hardware == Hardware.Unasked && has_encoder {
+        return ask_for_hardware();
+    }
+    return js_undefined();
+}
+
+/** One call of backend_choose while it waits for the workers. */
+struct Choosing {
+    key: JsValue;
+    /** The entry for the key when this began, if any. */
+    before: Known*;
+    ask: JsValue;
+    width: JsValue;
+    height: JsValue;
+    group_of_pictures: f64;
+    /** Milliseconds per frame of all our workers together. */
+    ours: f64;
+}
+
+fn choosing_free(choosing: Choosing*): void {
+    choosing.key.release();
+    choosing.ask.release();
+    choosing.width.release();
+    choosing.height.release();
+    free(choosing);
+}
+
+/** Asks the first worker for an encoder of the browser: ask([worker], { type: "probe", ... }). */
+fn probe(choosing: Choosing*, budget_value: JsValue): JsValue {
+    var request = js_message("probe");
+    request.set_number("groupOfPictures", choosing.group_of_pictures);
+    request.set("budget", budget_value);
+    return choosing.ask.invoke2(request, js_bool(false));
+}
+
+/** The result of the one answer to a probe. */
+fn probe_result(answers: JsValue): JsValue {
+    return answers.at(0).get("result");
+}
+
+fn webcodecs_probed(context: usize, answers: JsValue): JsValue {
+    var choosing = bits(Choosing*, context);
+    defer choosing_free(choosing);
+    var choice = probe_result(answers).get("choice");
+    if choice.failed() { return choice; }
+    if !choice.truthy() {
+        var text: Text = default;
+        defer text.dispose();
+        text.add("This browser has no usable WebCodecs encoder for H.264 at ");
+        text.add_value(choosing.width);
+        text.add("x");
+        text.add_value(choosing.height);
+        text.add('. Use the backend "auto" or "wasm" instead.');
+        return js_throw(text.error(JsErrorKind.Error));
+    }
+    known_set(choosing.key, choice, 1);
+    return choice;
+}
+
+fn choosing_failed(context: usize, error: JsValue): JsValue {
+    choosing_free(bits(Choosing*, context));
+    return js_throw(error);
+}
+
+fn auto_measured(context: usize, measured: JsValue): JsValue {
+    var choosing = bits(Choosing*, context);
+    var per_millisecond = 0.0;
+    var count = measured.length();
+    for (var i: u32 = 0; i < count; i++) {
+        per_millisecond = per_millisecond + 1.0 / measured.at(i).get_number("milliseconds");
+    }
+    var ours = 1.0 / per_millisecond;
+    choosing.ours = ours;
+    var is_worth_it = ours > fast();
+    // Better start now with ours than wait. The next encoder of this page will know.
+    if is_worth_it && backend_state().hardware != Hardware.Known {
+        choosing_free(choosing);
+        return js_undefined();
+    }
+    if !is_worth_it {
+        known_set(choosing.key, js_undefined(), Attempts);
+        choosing_free(choosing);
+        return js_undefined();
+    }
+    var found = probe(choosing, js_number(budget()));
+    if found.failed() {
+        choosing_free(choosing);
+        return found;
+    }
+    return found.then(auto_probed, choosing_failed, context);
+}
+
+fn auto_probed(context: usize, answers: JsValue): JsValue {
+    var choosing = bits(Choosing*, context);
+    defer choosing_free(choosing);
+    var found = probe_result(answers);
+    if found.failed() { return found; }
+    var choice = js_undefined();
+    if found.truthy() && found.get_number("milliseconds") < choosing.ours * advantage() {
+        choice = found.get("choice");
+    }
+    var attempts = Attempts;
+    if found.truthy() && found.get("isLate").truthy() {
+        attempts = (choosing.before == null ? 0 : choosing.before.attempts) + 1;
+    }
+    known_set(choosing.key, choice, attempts);
+    return choice;
+}
+
+fn choose_service(context: usize, arguments: JsValue): JsValue {
+    return backend_choose(arguments.at(0), arguments.at(1), arguments.at(2).number(), arguments.at(3).number(), arguments.at(4));
+}
+
+fn distrust_service(context: usize, choice: JsValue): JsValue {
+    backend_distrust(choice);
+    return js_undefined();
+}
+
+/**
+ * Puts the services of this file on the realm object, which every encoder gets: realm.chooseBackend(backend, settings,
+ * groupOfPictures, workers, ask) and realm.distrust(choice).
+ */
+fn backend_install(realm: JsValue): void {
+    realm.put("chooseBackend", js_function_arguments(choose_service, 0));
+    realm.put("distrust", js_function(distrust_service, 0));
+}
+
+/**
+ * The encoder of the browser to use, or undefined for ours: a promise, as of an async function. It would
+ * get groups of `groupOfPictures`. `ask(request, all)` sends a request to all of the encoder's
+ * `workers` workers, or only to the first, and resolves with an array of one answer from each.
+ */
+fn backend_choose(backend: JsValue, settings: JsValue, group_of_pictures: f64, workers: f64, ask: JsValue): JsValue {
+    if backend.equals("wasm") || backend.equals("webgpu") || js_global("VideoEncoder").is_undefined() {
+        return async_return(js_undefined());
+    }
+    var width = settings.get("width");
+    var height = settings.get("height");
+    var frame_rate = settings.get("frameRate");
+    var kbps = settings.get("kbps");
+    var speed = settings.get("speed");
+    var is_auto = backend.equals("auto");
+    var parts = js_array();
+    parts.push(backend);
+    parts.push(width);
+    parts.push(height);
+    parts.push(frame_rate);
+    parts.push(js_bool(!kbps.truthy()));
+    parts.push(js_number(group_of_pictures));
+    if is_auto {
+        parts.push(speed);
+        parts.push(js_number(workers));
+    }
+    var key = parts.call0("join");
+    if key.failed() { return async_return(key); }
+    var before = known_find(key);
+    if before != null && (before.choice.truthy() || before.attempts >= Attempts) {
+        return async_return(before.choice);
+    }
+
+    var choosing = alloc(Choosing, 1);
+    if choosing == null { return async_return(out_of_memory()); }
+    choosing.key = key.keep();
+    choosing.before = before;
+    choosing.ask = ask.keep();
+    choosing.width = width.keep();
+    choosing.height = height.keep();
+    choosing.group_of_pictures = group_of_pictures;
+    choosing.ours = 0.0;
+    var context = bits(usize, choosing);
+    if !is_auto {
+        var probed = probe(choosing, js_undefined());
+        if probed.failed() {
+            choosing_free(choosing);
+            return async_return(probed);
+        }
+        return async_return(probed.then(webcodecs_probed, choosing_failed, context));
+    }
+    // All at once, because they share the memory and the processor when they encode, too.
+    var request = js_message("measure");
+    var measured = ask.invoke2(request, js_bool(true));
+    if measured.failed() {
+        choosing_free(choosing);
+        return async_return(measured);
+    }
+    return async_return(measured.then(auto_measured, choosing_failed, context));
+}

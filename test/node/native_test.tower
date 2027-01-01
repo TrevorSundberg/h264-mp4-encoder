@@ -1,0 +1,93 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The glue against a core instance, the package's own simd.wasm: writes into the core's memory stay inside their block,
+// as those into a typed array do (src/api/native.tower), and the glue describes a sound track as the core's encoder does
+// (header_of in src/api/audio.tower).
+import tower;
+import library.js;
+import library.js.node;
+import library.js_async;
+import library.bytes;
+import library.bytes_types;
+import ..src.api.native;
+import ..src.api.audio;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.package;
+
+fn open_core(native: Native*): void {
+    var path = js_path_join3(package_root(), js_literal("dist"), js_literal("simd.wasm"));
+    var bytes = js_node_builtin("node:fs").call1("readFileSync", path).must();
+    var module = wait(js_global("WebAssembly").call1("compile", bytes));
+    native_open(native, wait(native_instantiate(module)));
+}
+
+fn bytes_of(count: u32, value: u32): JsValue {
+    return js_new1("Uint8Array", js_int(convert(i32, count))).call1("fill", js_int(convert(i32, value)));
+}
+
+fn write_stays_inside(t: Test*): void {
+    var native: Native = default;
+    open_core(&native);
+    defer native_close(&native);
+    var block = native.alloc(16);
+    assert_ok(block != 0, "a block");
+    assert_ok(native.write(block, bytes_of(16, 7), 16), "16 bytes fit a block of 16");
+    var shorter = native.write(block, bytes_of(15, 9), 16);
+    assert_throws(shorter ? js_undefined() : js_failed(), error_class("RangeError"), js_literal("incomplete input"));
+    assert_deep_equal(native.copy(block, 16), bytes_of(16, 7), js_literal("no partial write"));
+    // 17 bytes do not fit: like the set() of a typed array, this throws a RangeError and writes nothing.
+    var longer = native.write(block, bytes_of(17, 9), 16);
+    assert_throws(longer ? js_undefined() : js_failed(), error_class("RangeError"), js_literal("view.set's RangeError"));
+    var after = native.view(block, 16);
+    assert_equal(after.at(0), js_int(7), js_literal("the block keeps what it had"));
+    assert_equal(after.at(15), js_int(7), js_undefined());
+    native.free(block);
+}
+
+// Every codec and number of channels, at rates around each one that the codecs know, and at both ends.
+fn sound_headers(t: Test*): void {
+    var native: Native = default;
+    open_core(&native);
+    defer native_close(&native);
+    var codecs: u8*[2] = {"aac", "opus"};
+    var rates: u32[24] = {1000, 7999, 8000, 8001, 11025, 11026, 12000, 16000, 16001, 22050, 24000, 24001, 32000, 44099, 44100,
+        44101, 48000, 48001, 55125, 64000, 88200, 96000, 176400, 1000000};
+    for (var c = 0; c < 2; c++) {
+        for (var r = 0; r < 24; r++) {
+            for (var channels: i32 = 1; channels <= 8; channels++) {
+                var scope = js_scope_open();
+                var track = js_object().with("codec", js_text(codecs[c])).with("sampleRate", js_int(convert(i32, rates[r])))
+                    .with("numberOfChannels", js_int(channels)).with("bitrate", js_int(64000));
+                var what = fmt("{}, {} Hz, {} channels").s(codecs[c]).u(convert(u64, rates[r])).i(channels).js();
+                var header: SoundHeader = default;
+                header_of(track, &header).must();
+                var audio = create_audio(&native, track);
+                var numbers = js_array();
+                numbers.push(js_number(convert(f64, header.sample_rate)));
+                numbers.push(js_number(convert(f64, header.channels)));
+                numbers.push(js_number(convert(f64, header.delay)));
+                var wanted = js_array();
+                wanted.push(js_number(convert(f64, audio_u32(&native, audio, "hme_audio_rate"))));
+                wanted.push(js_number(convert(f64, audio_u32(&native, audio, "hme_audio_channels"))));
+                wanted.push(js_number(convert(f64, audio_u32(&native, audio, "hme_audio_delay"))));
+                assert_deep_equal(numbers, wanted, what);
+                var size = convert(usize, audio_u32(&native, audio, "hme_audio_config_size"));
+                var config = native.copy(audio_u32(&native, audio, "hme_audio_config"), size);
+                assert_deep_equal(js_bytes_view(header.config.data, header.config.length).call0("slice"), config, what);
+                audio_call(&native, audio, "hme_audio_destroy", null, 0).must();
+                bytes_dispose(&header.config);
+                scope.close();
+            }
+        }
+    }
+}
+
+fn register(): void {
+    package_open();
+    test("a write longer than its block throws and writes nothing", write_stays_inside, 0);
+    test("the header of a sound track is what the core's encoder gives", sound_headers, 0);
+}
+
+export fn test_main(host: u32): u32 { return run_test_file(host, register); }

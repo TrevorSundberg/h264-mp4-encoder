@@ -1,0 +1,252 @@
+// Deblocking filter driver: boundary strengths, filter thresholds, and the filtering of one macroblock.
+//
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md). Based on minih264, see THIRD_PARTY_LICENSES.md.
+import tower;
+import types;
+import .module.hme;
+import standard;
+import kernels;
+import motion;
+import simd.deblock as simd_deblock;
+import library.c_integers;
+import library.simd128;
+import library.optimization;
+
+// Finds the strength of every edge of the macroblock: 16 bytes for the vertical edges, then 16 for the horizontal ones
+fn df_strength(df: DeblockFilter*, mb_type: i32, mbx: i32, strength: u8*, unused: i32): void {
+    var sv = strength;
+    var sh = strength + 16;
+    var flag = bits(i32, df.nzflag);
+    df.df_nzflag[mbx] = wrap_u8(flag >> 20);
+    // Bits of nzflag: which blocks of the macroblock, and of its neighbors above and to the left, have coefficients
+    //      0  1  2  3
+    //   4  5  6  7  8
+    //   9 10 11 12 13
+    //  14 15 16 17 18
+    //  19 20 21 22 23
+    if mb_type < 5 {
+        var mv: Point* = &df.df_mv[0];
+        for (var ccloop = 4; ccloop != 0; ccloop--) {
+            for (var cloop = 4; cloop != 0; cloop--) {
+                var v = 0;
+                if (flag & (3 << 4)) != 0 {
+                    v = 2;
+                } else if mv_differs3(mv[4], mv[5]) {
+                    v = 1;
+                }
+                *sv = wrap_u8(v);
+                sv += 4;
+
+                v = 0;
+                if (flag & 33) != 0 {
+                    v = 2;
+                } else if mv_differs3(mv[0], mv[5]) {
+                    v = 1;
+                }
+                *sh = wrap_u8(v);
+                sh++;
+
+                flag >>= 1;
+                mv++;
+            }
+            flag >>= 1;
+            sv -= 15;
+            mv++;
+        }
+    } else {
+        // Inner edges of intra macroblocks: strength 3
+        var columns = bits(u32*, sv);   // for inner columns
+        var rows = bits(u32*, sh);      // for inner rows
+        columns[1] = 50529027;          // 0x03030303
+        columns[2] = 50529027;
+        columns[3] = 50529027;
+        rows[1] = 50529027;
+        rows[2] = 50529027;
+        rows[3] = 50529027;
+    }
+    var words = bits(u32*, strength);
+    if mb_type >= 5 || (mbx != 0 && df.mb_type[mbx - 1] >= 5) { // nothing is left of the picture
+        words[0] = 67372036;    // 0x04040404: strength 4 for the left edge
+    }
+    if mb_type >= 5 || df.mb_type[mbx] >= 5 {
+        words[4] = 67372036;    // 0x04040404: strength 4 for the top edge
+    }
+    df.mb_type[mbx] = wrap_i8(mb_type);
+}
+
+// Vectors of which a component differs by more than 3, as mv_differs3
+[optimize(OptimizeAlwaysInline)]
+fn mv_differs3_x4(a: v128, b: v128): v128 {
+    var d = i16x8_max(i16x8_sub_sat(a, b), i16x8_sub_sat(b, a));
+    return i32x4_ne(i16x8_gt(d, i16x8_const_splat(3)), i64x2_const_splat(0));
+}
+
+// Strengths of the usual macroblocks, which have a single motion vector, or are intra. One bit per block
+// and a few multiplications replace the loops of df_strength. Returns 0 if all of them are 0.
+// (Only the SIMD build deblocks with it; the scalar comparisons let the tests run it in both builds.)
+fn simple_strength(df: DeblockFilter*, mb_type: i32, mbx: i32, s: u32*): u32 {
+    var any: u32 = 0;
+    if mb_type >= 5 {
+        s[0] = 67372036;    // 0x04040404
+        s[4] = 67372036;
+        s[1] = 50529027;    // 0x03030303
+        s[2] = 50529027;
+        s[3] = 50529027;
+        s[5] = 50529027;
+        s[6] = 50529027;
+        s[7] = 50529027;
+        any = 1;
+        df.df_nzflag[mbx] = convert(u8, (df.nzflag >> 20) & 255);
+    } else if mb_type > 0 {
+        df_strength(df, mb_type, mbx, bits(u8*, s), 0);
+        return 1;
+    } else {
+        var flag = df.nzflag;
+        var columns = flag >> 4 | flag >> 5;
+        var rows = flag | flag >> 5;
+        var mv: Point* = &df.df_mv[0];
+        // vectors more than 3 apart: bits 0-3 to the left, 4-7 above
+        var differ: u32 = 0;
+        comptime if HME_SIMD {
+            var cur = v128_load32_splat(&mv[5]);
+            var top = v128_load(mv);
+            var left = v128_load32_zero(&mv[4]);
+            left = v128_load32_lane(&mv[9], left, 1);
+            left = v128_load32_lane(&mv[14], left, 2);
+            left = v128_load32_lane(&mv[19], left, 3);
+            differ = i16x8_bitmask(i16x8_narrow_i32x4(mv_differs3_x4(left, cur), mv_differs3_x4(top, cur)));
+        } else {
+            var cur = mv[5];
+            if mv_differs3(mv[4], cur) { differ |= 1; }
+            if mv_differs3(mv[9], cur) { differ |= 2; }
+            if mv_differs3(mv[14], cur) { differ |= 4; }
+            if mv_differs3(mv[19], cur) { differ |= 8; }
+            if mv_differs3(mv[0], cur) { differ |= 16; }
+            if mv_differs3(mv[1], cur) { differ |= 32; }
+            if mv_differs3(mv[2], cur) { differ |= 64; }
+            if mv_differs3(mv[3], cur) { differ |= 128; }
+        }
+        df.df_nzflag[mbx] = convert(u8, (flag >> 20) & 255);
+        any = flag | differ;
+        if any != 0 {
+            for (var i: u32 = 0; i < 4; i++) {
+                // Bits 5*r + c of a column c to the lowest bits of four bytes, and the same for the bits of a row
+                s[i] = ((columns >> i & 33825) * 585 & 16843009) << 1;          // 0x8421, 0x249, 0x01010101
+                s[4 + i] = ((rows >> 5*i & 15) * 2113665 & 16843009) << 1;      // 0x204081
+            }
+            s[0] |= ((differ & 15) * 2113665 & 16843009) & ~(s[0] >> 1);
+            s[4] |= ((differ >> 4) * 2113665 & 16843009) & ~(s[4] >> 1);
+        } else if (mbx != 0 && df.mb_type[mbx - 1] >= 5) || df.mb_type[mbx] >= 5 {
+            fill(s, 0, 8*sizeof(u32));
+        }
+        if mbx != 0 && df.mb_type[mbx - 1] >= 5 {
+            s[0] = 67372036;
+            any |= s[0];
+        }
+        if df.mb_type[mbx] >= 5 {
+            s[4] = 67372036;
+            any |= s[4];
+        }
+    }
+    df.mb_type[mbx] = wrap_i8(mb_type);
+    return any;
+}
+
+// Deblocks the current macroblock
+fn mb_deblock(df: DeblockFilter*, mb_type: i32, qp_this: i32, mbx: i32, mby: i32, mbyuv: YuvPlanes*): void {
+    comptime if HME_SIMD {
+        var qp_top: i32 = df.df_qp[mbx];
+        var qp_left: i32 = df.df_qp[mbx - 1];
+        var qpc: i32 = qpy2qpc[qp_this + DQP_CHROMA];
+        var strength: u32[8];
+        df.df_qp[mbx] = wrap_u8(qp_this);
+        if simple_strength(df, mb_type, mbx, &strength[0]) != 0 {
+            var luma: u8*[3];
+            var chroma: u8*[3];
+            if mbx == 0 { strength[0] = 0; }
+            if mby == 0 { strength[4] = 0; }
+            luma[0] = &g_a_tc0_b[-10 + qp_this][0];
+            luma[1] = luma[0];
+            luma[2] = luma[0];
+            chroma[0] = &g_a_tc0_b[-10 + qpc][0];
+            chroma[1] = chroma[0];
+            chroma[2] = chroma[0];
+            // A missing neighbor has no QP: its placeholder is outside the table
+            if strength[0] != 0 {
+                luma[0] = &g_a_tc0_b[-10 + ((qp_left + qp_this + 1) >> 1)][0];
+                chroma[0] = &g_a_tc0_b[-10 + ((convert(i32, qpy2qpc[qp_left + DQP_CHROMA]) + qpc + 1) >> 1)][0];
+            }
+            if strength[4] != 0 {
+                luma[1] = &g_a_tc0_b[-10 + ((qp_top + qp_this + 1) >> 1)][0];
+                chroma[1] = &g_a_tc0_b[-10 + ((convert(i32, qpy2qpc[qp_top + DQP_CHROMA]) + qpc + 1) >> 1)][0];
+            }
+            simd_deblock.deblock_macroblock(mbyuv, &strength[0], &luma[0], &chroma[0]);
+        }
+    } else {
+        var par: DeblockParams;
+        var alpha = &par.alpha[0];
+        var beta = &par.beta[0];
+        var strength32 = &par.strength32[0]; // the same bytes as strength
+        var strength = bits(u8*, strength32);
+        var tc0 = &par.tc0[0];
+
+        df_strength(df, mb_type, mbx, strength, 0);
+        if mbx == 0 {
+            strength32[0] = 0;
+        }
+
+        if mby == 0 {
+            strength32[4] = 0;
+        }
+
+        var qp_top: i32 = df.df_qp[mbx];
+        var qp_left: i32 = df.df_qp[mbx - 1];
+        df.df_qp[mbx] = wrap_u8(qp_this);
+
+        var cr = 0;
+        for (;;) {
+            var lut: u8*;
+            if strength32[0] != 0 {
+                var qp = (qp_left + qp_this + 1) >> 1;
+                lut = &g_a_tc0_b[-10 + qp + ALPHA_OFS][0];
+                alpha[0] = lut[0];
+                beta[0] = lut[4 + (BETA_OFS - ALPHA_OFS)*5];
+                for (var i = 0; i < 4; i++) { tc0[i] = lut[strength[i]]; }
+            }
+            if strength32[4] != 0 {
+                var qp = (qp_top + qp_this + 1) >> 1;
+                lut = &g_a_tc0_b[-10 + qp + ALPHA_OFS][0];
+
+                alpha[2] = lut[0];
+                beta[2] = lut[4 + (BETA_OFS - ALPHA_OFS)*5];
+                for (var i = 0; i < 4; i++) { tc0[16 + i] = lut[strength[16 + i]]; }
+            }
+
+            lut = &g_a_tc0_b[-10 + qp_this + ALPHA_OFS][0];
+            alpha[1] = lut[0];
+            alpha[3] = alpha[1];
+            beta[1] = lut[4 + (BETA_OFS - ALPHA_OFS)*5];
+            beta[3] = beta[1];
+            for (var i = 4; i < 16; i++) {
+                tc0[i] = lut[strength[i]];
+                tc0[16 + i] = lut[strength[16 + i]];
+            }
+            if cr != 0 {
+                var t = bits(u32*, tc0);
+                t[1] = t[2];         // tc0 of chroma edge 1 is that of luma edge 2
+                t[5] = t[6];
+                for (var i = 2; i != 0; i--) {
+                    deblock_chroma(mbyuv.yuv[i], mbyuv.stride[i], &par);
+                }
+                break;
+            }
+            deblock_luma(mbyuv.yuv[0], mbyuv.stride[0], &par);
+
+            qp_this = qpy2qpc[qp_this + DQP_CHROMA];
+            // A missing neighbor has no QP: its placeholder is outside the table
+            if par.strength32[0] != 0 { qp_left = qpy2qpc[qp_left + DQP_CHROMA]; }
+            if par.strength32[4] != 0 { qp_top = qpy2qpc[qp_top + DQP_CHROMA]; }
+            cr++;
+        }
+    }
+}

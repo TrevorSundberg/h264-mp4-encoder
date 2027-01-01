@@ -1,0 +1,303 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import library.js_async;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.ffmpeg;
+import .support.mp4;
+import harness;
+
+// The backend "webgpu", for the suite that every browser runs. shaders_test.tower compares its pixels.
+// The bodies that run in the page are in page/webgpu_page.tower.
+
+var GpuCheck: type = function(void, Test*, JsValue);
+struct GpuTest { page_function: u8*; check: GpuCheck; argument: JsValue; }
+
+// Runs the page function, unless there is no graphics card for it.
+fn run_gpu_test(t: Test*, page: Page*, context: usize): void {
+    var spec = bits(GpuTest*, context);
+    var reason = Page_run(page, "webgpu_reason", js_undefined());
+    if reason.truthy() {
+        t.skip_with(js_copy_text(reason));
+        return;
+    }
+    spec.check(t, Page_run(page, spec.page_function, spec.argument));
+}
+fn gpu_test(title: u8*, page_function: u8*, check: GpuCheck, argument: JsValue): void {
+    var spec = alloc(GpuTest, 1);
+    *spec = {page_function: page_function, check: check, argument: argument.dup().keep()};
+    page_test(fmt("backend \"webgpu\": {}").s(title).text(), run_gpu_test, bits(usize, spec));
+}
+
+fn keys_of(object: JsValue): JsValue { return js_global("Object").call1("keys", object); }
+fn entries_of(object: JsValue): JsValue { return js_global("Object").call1("entries", object); }
+
+fn check_all_sources(t: Test*, result: JsValue): void {
+    var file = result.get("file");
+    var rest = result.without("file");
+    assert_all_true(rest);
+    assert_equal_int(convert(i64, keys_of(rest).length()), 12, js_undefined());
+    if has_ffmpeg() { assert_equal_int(convert(i64, decode(save(bytes_from_base64(file), "mp4"), 320, 180).length()), 8, js_undefined()); }
+}
+
+fn check_redrawn(t: Test*, is_same: JsValue): void { assert_equal(is_same, js_bool(true), js_undefined()); }
+
+fn check_blended(t: Test*, result: JsValue): void {
+    assert_deep_equal(result, js_parse('{ canvas: true, ImageBitmap: true, VideoFrame: true, ImageData: true, "raw pixels": true }'), js_undefined());
+}
+
+fn check_sizes(t: Test*, result: JsValue): void {
+    var count = result.length();
+    for (var k: u32 = 0; k < count; k++) {
+        var entry = result.at(k);
+        var width = entry.get_i32("width");
+        var height = entry.get_i32("height");
+        assert_ok_with(entry.get("isSame").truthy(), fmt("{}x{}: RGBA and I420 differ").i(width).i(height).js());
+        if !has_ffmpeg() { continue; }
+        var path = save(bytes_from_base64(entry.get("file")), "mp4");
+        var stream = probe(path).get("streams").at(0);
+        assert_deep_equal(js_array3(stream.get("width"), stream.get("height"), stream.get("nb_frames")),
+            js_array3(js_int(width), js_int(height), js_literal("7")), js_undefined());
+        var quality = psnr(decode(path, width, height).at(6), bytes_from_base64(entry.get("source")));
+        assert_ok_with(quality > 34.0, fmt("{}x{}: {} dB").i(width).i(height).fixed(quality, 1).js());
+    }
+}
+
+fn check_odd(t: Test*, result: JsValue): void {
+    var count = result.length();
+    for (var k: u32 = 0; k < count; k++) {
+        var entry = result.at(k);
+        var width = entry.get_i32("width");
+        var height = entry.get_i32("height");
+        var is_same = entry.get("isSame");
+        var failing = js_array();
+        var pairs = entries_of(is_same);
+        var pair_count = pairs.length();
+        for (var p: u32 = 0; p < pair_count; p++) {
+            if !pairs.at(p).at(1).truthy() { failing.push(pairs.at(p)); }
+        }
+        assert_deep_equal(failing, js_array(), fmt("{}x{}").i(width).i(height).js());
+        assert_equal_int(convert(i64, keys_of(is_same).length()), 13, js_undefined());
+        if !has_ffmpeg() { continue; }
+        var w = width + width % 2;
+        var h = height + height % 2;
+        var wanted = bytes_from_base64(entry.get("source"));
+        var files = entries_of(entry.get("files"));
+        var file_count = files.length();
+        for (var f: u32 = 0; f < file_count; f++) {
+            var name = files.at(f).at(0);
+            var path = save(bytes_from_base64(files.at(f).at(1)), "mp4");
+            var stream = probe(path).get("streams").at(0);
+            assert_deep_equal(js_array3(stream.get("width"), stream.get("height"), stream.get("nb_frames")),
+                js_array3(js_int(w), js_int(h), js_literal("4")), js_undefined());
+            var last = decode(path, w, h).at(3);
+            var limit = name.equals("raw") ? 4.0 : 12.0;
+            // The last column, then the last row.
+            for (var e = 0; e < h + w; e++) {
+                var x = e < h ? w - 1 : e - h;
+                var y = e < h ? e : h - 1;
+                var actual = pixel_at(last, w, h, x, y);
+                var wanted_pixel = pixel_at(wanted, w, h, x, y);
+                var close = true;
+                for (var c: u32 = 0; c < 3; c++) {
+                    var difference = actual.at(c).number() - wanted_pixel.at(c).number();
+                    if difference < -limit || difference > limit { close = false; }
+                }
+                assert_ok_with(close, fmt("{}, {}x{}: {} instead of {} at {}, {}").v(name).i(width).i(height).v(actual).v(wanted_pixel).i(x).i(y).js());
+            }
+        }
+    }
+}
+
+fn data_of(file: JsValue): JsValue {
+    var samples = video_track(file).get("samples");
+    var buffers = js_array();
+    var count = samples.length();
+    for (var i: u32 = 0; i < count; i++) { buffers.push(js_global("Buffer").call1("from", samples.at(i).get("data"))); }
+    return buffers;
+}
+
+fn check_keys(t: Test*, result: JsValue): void {
+    var keys = entries_of(result.get("keys"));
+    var key_count = keys.length();
+    for (var k: u32 = 0; k < key_count; k++) {
+        var group = keys.at(k).at(0);
+        var file = bytes_from_base64(keys.at(k).at(1));
+        var samples = video_track(file).get("samples");
+        assert_equal_int(convert(i64, samples.length()), 45, js_undefined());
+        var every = js_global("Number").invoke1(group).i32();
+        for (var i: u32 = 0; i < samples.length(); i++) {
+            var sample = samples.at(i);
+            var is_key = sample.get("isKey");
+            var wanted = every != 0 ? convert(i32, i) % every == 0 : i == 0;
+            assert_equal(is_key, js_bool(wanted), fmt("group {}, frame {}").v(group).i(convert(i64, i)).js());
+            var units = nal_units(sample.get("data"));
+            var types = js_array();
+            for (var u: u32 = 0; u < units.length(); u++) { types.push(units.at(u).get("type")); }
+            var single = js_array();
+            single.push(js_int(is_key.truthy() ? 5 : 1));
+            assert_deep_equal(types, single, js_undefined());
+        }
+        if has_ffmpeg() { assert_equal_int(convert(i64, decode(save(file, "mp4"), 320, 180).length()), 45, js_undefined()); }
+    }
+    var track = video_track(bytes_from_base64(result.get("timed")));
+    var seconds: f64[4] = {0.5, 0.1, 0.04, 0.25};
+    for (var i: u32 = 0; i < 4; i++) {
+        var duration = track.get("samples").at(i).get_number("duration") / track.get_number("timescale");
+        var difference = duration - seconds[i];
+        assert_ok(difference < 0.001 && difference > -0.001, null);
+    }
+    assert_equal(result.get("rest"), js_int(0), js_undefined());
+    var pieces = result.get("pieces");
+    assert_equal_int(convert(i64, pieces.length()), 4, js_undefined());
+    var buffers = js_array();
+    for (var p: u32 = 0; p < pieces.length(); p++) { buffers.push(js_global("Buffer").call2("from", pieces.at(p), js_literal("base64"))); }
+    var streamed = js_global("Buffer").call1("concat", buffers).must();
+    assert_deep_equal(data_of(streamed), data_of(bytes_from_base64(result.get("whole"))), js_undefined());
+    var audio = audio_track(streamed).get("samples");
+    var firsts = js_array();
+    var wanted = js_array();
+    for (var a: u32 = 0; a < audio.length(); a++) { firsts.push(audio.at(a).get("data").at(0)); }
+    for (var i = 0; i < 12; i++) { wanted.push(js_int(i)); }
+    assert_deep_equal(firsts, wanted, js_undefined());
+}
+
+// The kbps of the samples from `from` to `to` (whole groups, as key frames are much larger).
+fn rate(file: JsValue, from: u32, to: u32): f64 {
+    var samples = video_track(bytes_from_base64(file)).get("samples");
+    var sum: f64 = 0.0;
+    for (var i = from; i < to; i++) { sum += samples.at(i).get("data").get_number("length"); }
+    return sum * 8.0 * 30.0 / convert(f64, to - from) / 1000.0;
+}
+
+fn check_bitrate(t: Test*, result: JsValue): void {
+    assert_ok(result.get("isSame").truthy(), "The same settings gave different files");
+    var files: JsValue[3] = {result.get("once"), result.get("changing"), result.get("changing")};
+    var ranges: u32[6] = {0, 100, 0, 100, 120, 200};
+    var rates: f64[3] = {800.0, 500.0, 1500.0};
+    for (var k = 0; k < 3; k++) {
+        var measured = rate(files[k], ranges[k * 2], ranges[k * 2 + 1]);
+        var off = measured / rates[k] - 1.0;
+        assert_ok_with(off < 0.1 && off > -0.1, fmt("{} instead of {} kbps").fixed(measured, 0).n(rates[k]).js());
+    }
+}
+
+fn check_share(t: Test*, result: JsValue): void {
+    var wanted = js_object()
+        .with("same", js_bool(true))
+        .with("abandoned", result.get("abandoned"))
+        .with("devices", js_int(0))
+        .with("pipelines", js_int(0))
+        .with("leaked", js_int(0));
+    assert_deep_equal(result, wanted, js_undefined());
+}
+
+fn is_lost(text: JsValue): bool { return regex_test(text, "^The graphics card was lost", ""); }
+
+fn check_lost(t: Test*, result: JsValue): void {
+    var entries = entries_of(result);
+    var count = entries.length();
+    for (var k: u32 = 0; k < count; k++) {
+        var name = entries.at(k).at(0);
+        var value = entries.at(k).at(1);
+        if name.call1("endsWith", js_literal("afterwards")).truthy() {
+            assert_equal(value, js_bool(true), name);
+            continue;
+        }
+        var frames = value.get("frames");
+        var file = value.get("files").at(0);
+        var other = value.get("files").at(1);
+        var all_fine = true;
+        for (var f: u32 = 0; f < frames.length(); f++) {
+            var text = frames.at(f);
+            if !is_lost(text) && !text.equals("no error") { all_fine = false; }
+        }
+        assert_ok_with(all_fine, fmt("{}: {}").v(name).v(frames.call1("join", js_literal(" | "))).js());
+        // Never a file without the frames that were lost. The other encoder only had one, which may have been done.
+        if frames.length() != 0 {
+            assert_ok_with(is_lost(file), fmt("{}: {}").v(name).v(file.call2("slice", js_int(0), js_int(100))).js());
+        }
+        var texts: JsValue[2] = {file, other};
+        for (var i = 0; i < 2; i++) {
+            var text = texts[i];
+            var fine = is_lost(text) || video_track(bytes_from_base64(text)).get("samples").length() == 1;
+            assert_ok_with(fine, fmt("{}: {}").v(name).v(text.call2("slice", js_int(0), js_int(100))).js());
+        }
+    }
+}
+
+fn check_refuses(t: Test*, result: JsValue): void {
+    assert_equal(result.get("no device"), js_literal("The backend \"webgpu\" cannot start: no. Use \"wasm\" instead."), js_undefined());
+    assert_match(result.get("a refused command"), "^The graphics card refused a command: ", "", js_undefined());
+    assert_match(result.get("out of memory"),
+        "^The backend \"webgpu\" cannot start: The graphics card (refused a command: .*|is out of memory)\\. Use \"wasm\" instead\\.$", "s", js_undefined());
+    assert_equal(result.get("afterwards"), js_literal("fine"), js_undefined());
+}
+
+fn check_wrong(t: Test*, result: JsValue): void {
+    var messages = result.get("messages");
+    assert_equal(result.get("isSame"), js_bool(true), js_undefined());
+    assert_equal_int(convert(i64, messages.length()), 5, js_undefined());
+    assert_ok_with(!messages.call1("includes", js_literal("no error")).truthy(), messages.call1("join", js_literal(" | ")));
+    assert_match(result.get("tooLarge"),
+        "^The backend \"webgpu\" cannot start: 8176x8176 is too large for (this graphics card|WebGPU)\\. Use \"wasm\" instead\\.$", "", js_undefined());
+}
+
+// Every way to load the library and this backend. /latest/ redirects, as unpkg does with a version like @2.
+struct Loading { modules: JsValue; is_missing: bool; }
+
+fn run_loading(t: Test*, page: Page*, context: usize): void {
+    var spec = bits(Loading*, context);
+    var result = Page_run(page, "webgpu_loading", spec.modules);
+    assert_ok(result.get("usual").number() > 500.0, null);
+    var text = result.get("result");
+    if !result.get("hasApi").truthy() {
+        assert_match(text, "^There is no WebGPU here\\.", "", js_undefined());
+    } else if spec.is_missing {
+        assert_match(text, "^The backend \"webgpu\" is a separate file\\. Add import \"h264-mp4-encoder\\/webgpu\", or a <script> with dist\\/h264-mp4-encoder\\.webgpu\\.min\\.js of version \\d+\\.\\d+\\.\\d+\\.$", "", js_undefined());
+    } else if result.get("hasGpu").truthy() {
+        assert_ok_with(text.number() > 500.0, text);
+    } else {
+        assert_match(text, "cannot start: the browser found no graphics card", "", js_undefined());
+    }
+}
+
+fn loading_test(name: u8*, modules: JsValue, scripts: JsValue, is_missing: bool): void {
+    var spec = alloc(Loading, 1);
+    *spec = {modules: modules.keep(), is_missing: is_missing};
+    var path = js_literal("/page/empty.html");
+    if scripts.length() != 0 { path = script_page(scripts); }
+    page_test_at(fmt("backend \"webgpu\" with {}").s(name).text(), run_loading, bits(usize, spec), path);
+}
+
+fn webgpu_tests(): void {
+    gpu_test("all sources give the same file, also mixed", "webgpu_all_sources", check_all_sources, js_undefined());
+    gpu_test("a canvas can be redrawn right after addFrame, without waiting", "webgpu_redrawn", check_redrawn, js_undefined());
+    gpu_test("drawn sources are blended with black, and raw pixels ignore alpha", "webgpu_blended", check_blended, js_undefined());
+    gpu_test("sizes that are not whole macroblocks, in all raw formats", "webgpu_sizes", check_sizes, js_undefined());
+    gpu_test("an odd frame gives the file of the even one that repeats its last column and row", "webgpu_odd", check_odd, js_undefined());
+    gpu_test("key frames, durations, audio and pieces for onData", "webgpu_keys", check_keys, js_undefined());
+    gpu_test("a bitrate is met, may change, and gives the same file again", "webgpu_bitrate", check_bitrate, js_undefined());
+    gpu_test("encoders share one device and their shaders, and free their memory", "webgpu_share", check_share, js_undefined());
+    gpu_test("losing the graphics card rejects everything, and the next encoder works", "webgpu_lost", check_lost, js_undefined());
+    gpu_test("a graphics card that refuses commands or is out of memory", "webgpu_refuses", check_refuses, js_undefined());
+    gpu_test("wrong frames are refused and do not count", "webgpu_wrong", check_wrong, js_undefined());
+
+    var webgpu = "/package/dist/h264-mp4-encoder.webgpu.min.js";
+    var latest = "/latest/dist/h264-mp4-encoder.min.js";
+    loading_test("ES modules", js_array2(js_literal("/package/dist/index.mjs"), js_text(webgpu)), js_array(), false);
+    loading_test("ES modules, redirected", js_array2(js_literal("/latest/dist/index.mjs"), js_literal("/latest/dist/h264-mp4-encoder.webgpu.min.js")), js_array(), false);
+    loading_test("the slim module", js_array2(js_literal("/package/dist/slim.mjs"), js_text(webgpu)), js_array(), false);
+    loading_test("two scripts", js_array(), js_array2(js_literal("/package/dist/h264-mp4-encoder.min.js"), js_text(webgpu)), false);
+    loading_test("two scripts, redirected and the other way around", js_array(), js_array2(js_literal("/latest/dist/h264-mp4-encoder.webgpu.min.js"), js_text(latest)), false);
+    loading_test("the path of version 1 and the second script", js_array(), js_array2(js_literal("/package/embuild/dist/h264-mp4-encoder.web.js"), js_text(webgpu)), false);
+    var only_module = js_array();
+    only_module.push(js_literal("/latest/dist/index.mjs"));
+    loading_test("only the ES module", only_module, js_array(), true);
+    var only_script = js_array();
+    only_script.push(js_text(latest));
+    loading_test("only the first script", js_array(), only_script, true);
+}

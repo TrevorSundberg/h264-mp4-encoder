@@ -1,0 +1,145 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Every way to load the package in Node, each running the README examples.
+import tower;
+import library.js;
+import library.js.node;
+import library.js_async;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.frames;
+import .support.mp4;
+import .support.ffmpeg;
+import .support.package;
+
+var EntryCount: usize = 10;
+var EntryNames: u8*[10] = {
+    "import", "require", "import, default", "import slim", "import slim, default", "version 1 path, require",
+    "version 1 path without an extension", "version 1 path of the types", "version 1 path, import", "script file as CommonJS",
+};
+
+// The module that each way of loading gives.
+fn open(entry: usize): JsValue {
+    if entry == 0 { return wait(package_load(js_literal("h264-mp4-encoder"))); }
+    if entry == 1 { return package_require(js_literal("h264-mp4-encoder")).must(); }
+    if entry == 2 { return wait(package_load(js_literal("h264-mp4-encoder"))).get("default"); }
+    if entry == 3 { return wait(package_load(js_literal("h264-mp4-encoder/slim"))); }
+    if entry == 4 { return wait(package_load(js_literal("h264-mp4-encoder/slim"))).get("default"); }
+    if entry == 5 { return package_require(js_literal("h264-mp4-encoder/embuild/dist/h264-mp4-encoder.node.js")).must(); }
+    if entry == 6 { return package_require(js_literal("h264-mp4-encoder/embuild/dist/h264-mp4-encoder.node")).must(); }
+    if entry == 7 { return package_require(js_literal("h264-mp4-encoder/embuild/dist/h264-mp4-encoder")).must(); }
+    if entry == 8 { return wait(package_load(js_literal("h264-mp4-encoder/embuild/dist/h264-mp4-encoder.node.js"))).get("default"); }
+    // new Function(`${readFileSync(join(packageRoot, "dist", "h264-mp4-encoder.min.js"), "utf8")}; return HME;`)()
+    var path = js_node_builtin("node:path").call3("join", package_root(), js_literal("dist"), js_literal("h264-mp4-encoder.min.js"));
+    var script = js_node_builtin("node:fs").call2("readFileSync", path, js_literal("utf8")).must();
+    var body = fmt("{}; return HME;").v(script).js();
+    return js_global("Function").construct(&body, 1).must().invoke0().must();
+}
+
+// The README example of version 1, unchanged, as the callback of createH264MP4Encoder().then(...).
+fn readme_example(context: usize, encoder: JsValue): JsValue {
+    // Must be a multiple of 2.
+    encoder.set_number("width", 100.0);
+    encoder.set_number("height", 100.0);
+    encoder.call0("initialize").must();
+    // Add a single gray frame, the alpha is ignored.
+    var size = encoder.get_number("width") * encoder.get_number("height") * 4.0;
+    encoder.call1("addFrameRgba", js_new1("Uint8Array", js_number(size)).call1("fill", js_int(128))).must();
+    // For canvas:
+    // encoder.addFrameRgba(ctx.getImageData(0, 0, encoder.width * encoder.height).data);
+    encoder.call0("finalize").must();
+    var uint8_array = encoder.get("FS").call1("readFile", encoder.get("outputFilename")).must();
+    js_global("console").call1("log", uint8_array).must();
+    encoder.call0("delete").must();
+    return js_undefined();
+}
+
+fn readme(t: Test*): void {
+    var module = open(t.context);
+    var log = t.mock_method(js_global("console"), js_literal("log"), js_undefined());
+    wait(module.call0("createH264MP4Encoder").call1("then", js_function(readme_example, 0)));
+    assert_equal_int(convert(i64, log.call_count()), 1, js_undefined());
+    var file = log.arguments(0).at(0);
+    assert_ok(file.instanceof("Uint8Array"), "file instanceof Uint8Array");
+    var track = video_track(file);
+    assert_equal(track.get("codec"), js_literal("avc1"), js_undefined());
+    assert_equal(track.get("samples").get("length"), js_int(1), js_undefined());
+    if has_ffmpeg() {
+        var frame = decode(save_mp4(file), 100, 100).at(0);
+        // Gray 128 is luma 126 in limited range.
+        var luma: u8[10000] = default;
+        frame.read_bytes(0, &luma[0], 10000);
+        for (var i: usize = 0; i < 10000; i++) {
+            var value = convert(i32, luma[i]);
+            assert_ok_with(value - 126 <= 1 && 126 - value <= 1, fmt("luma {}").i(value).js());
+        }
+    }
+}
+
+fn worker_encoder(t: Test*): void {
+    var module = open(t.context);
+    var frames = patterns(64, 48, 25);
+    var encoder = wait(module.call1("createH264MP4WorkerEncoder", js_parse('{ width: 64, height: 48, workers: 2, groupOfPictures: 10 }')));
+    assert_equal(encoder.get("workers"), js_int(2), js_undefined());
+    for (var i: u32 = 0; i < 25; i++) {
+        wait(encoder.call1("addFrame", js_object().with("data", frames.at(i)).with("format", js_literal("rgba"))));
+    }
+    var file = wait(encoder.call0("finalize"));
+    encoder.call0("delete").must();
+    assert_equal(video_track(file).get("samples").get("length"), js_int(25), js_undefined());
+    if has_ffmpeg() { assert_equal(decode(save_mp4(file), 64, 48).get("length"), js_int(25), js_undefined()); }
+}
+
+fn entry_suite(context: usize): void {
+    test("the version 1 README example, unchanged", readme, context);
+    test("the worker encoder", worker_encoder, context);
+}
+
+fn two_functions(t: Test*): void {
+    var entries: usize[3] = {0, 1, 3};
+    for (var e = 0; e < 3; e++) {
+        var keys = js_global("Object").call1("keys", open(entries[e]));
+        var names = js_array();
+        var count = keys.length();
+        for (var i: u32 = 0; i < count; i++) {
+            var name = keys.at(i);
+            if !name.equals("default") && !name.equals("module.exports") { names.push(name); }
+        }
+        assert_deep_equal(names.call0("sort"), js_parse('["createH264MP4Encoder", "createH264MP4WorkerEncoder"]'), js_undefined());
+    }
+}
+
+fn hosted_worker(t: Test*): void {
+    var module = open(0);
+    var path = package_require_resolve("h264-mp4-encoder/worker").must();
+    var data = patterns(64, 48, 1).at(0);
+    var workers = js_array2(path, js_node_builtin("node:url").call1("pathToFileURL", path));
+    for (var i: u32 = 0; i < 2; i++) {
+        var options = js_parse('{ width: 64, height: 48, workers: 1 }').with("worker", workers.at(i));
+        var encoder = wait(module.call1("createH264MP4WorkerEncoder", options));
+        wait(encoder.call1("addFrame", js_object().with("data", data).with("format", js_literal("rgba"))));
+        assert_equal(video_track(wait(encoder.call0("finalize"))).get("samples").get("length"), js_int(1), js_undefined());
+        encoder.call0("delete").must();
+    }
+}
+
+fn found_by_name(t: Test*): void {
+    var names = js_parse('["worker", "simd.wasm", "scalar.wasm", "package.json", "embuild/dist/h264-mp4-encoder.web", "embuild/dist/h264-mp4-encoder.web.js"]');
+    var count = names.length();
+    var require = package_state.consumer.get("require");
+    for (var i: u32 = 0; i < count; i++) {
+        var resolved = require.call1("resolve", fmt("h264-mp4-encoder/{}").v(names.at(i)).js()).must();
+        assert_ok(resolved.truthy(), "require.resolve found it");
+    }
+}
+
+fn register(): void {
+    package_open();
+    for (var e: usize = 0; e < EntryCount; e++) { describe(EntryNames[e], entry_suite, e); }
+    test("the package exports exactly the two documented functions", two_functions, 0);
+    test("a hosted worker script, by path and by URL", hosted_worker, 0);
+    test("the separate files can be found by name", found_by_name, 0);
+}
+
+export fn test_main(host: u32): u32 { return run_test_file(host, register); }

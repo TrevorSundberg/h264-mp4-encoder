@@ -1,0 +1,524 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import library.js_async;
+import library.bytes;
+import library.bytes_types;
+import library.js.values;
+import helpers;
+import gpu_helpers;
+
+// The parts of test/browser/suite_sources.tower that run in the page and are about VideoFrames,
+// images of another origin and transparency.
+
+// ---------------------------------------------------------------- VideoFrame, which stays open
+
+// How many bytes a sample of a plane has, and how many pixels are between samples.
+struct Plane { bytes: i32; step: i32; }
+
+fn ceil_divide(value: i32, step: i32): i32 { return (value + step - 1) / step; }
+
+// The same frame with other pixels around it, which are not visible. `layout` says for each plane
+// how many bytes a sample has, and how many pixels are between samples. The result may be a failed
+// value: the browser cannot create every format.
+fn surround(data: JsValue, format: JsValue, layout: Plane*, planes: i32, options: JsValue): JsValue {
+    var width = scene.width;
+    var height = scene.height;
+    var w = 2 * ceil_divide(width, 2) + 4;
+    var h = 2 * ceil_divide(height, 2) + 4;
+    var size = 0;
+    for (var p = 0; p < planes; p++) { size += (w * h * layout[p].bytes) / (layout[p].step * layout[p].step); }
+    var larger = alloc(u8, convert(usize, size));
+    defer free(larger);
+    fill(larger, 99, convert(usize, size));
+    var source: ByteBuffer = default;
+    defer bytes_dispose(&source);
+    data.bytes_into(&source);
+    var from = 0;
+    var start = 0;
+    for (var p = 0; p < planes; p++) {
+        var bytes = layout[p].bytes;
+        var step = layout[p].step;
+        var length = ceil_divide(width, step) * bytes;
+        var stride = (w / step) * bytes;
+        for (var row = 0; row < ceil_divide(height, step); row++) {
+            var to = start + (row + 2 / step) * stride + (2 / step) * bytes;
+            var available = convert(i32, source.length) - from;
+            var count = length < available ? length : available;
+            if count > 0 { copy(larger + convert(usize, to), source.data + convert(usize, from), convert(usize, count)); }
+            from += length;
+        }
+        start += (h / step) * stride;
+    }
+    var visible = js_object().with_number("x", 2.0).with_number("y", 2.0)
+        .with_number("width", convert(f64, width)).with_number("height", convert(f64, height));
+    var described = js_object().with("format", format).with_number("codedWidth", convert(f64, w)).with_number("codedHeight", convert(f64, h))
+        .with("visibleRect", visible).with_number("timestamp", 0.0);
+    if !options.is_undefined() { described.assign(options); }
+    return js_new2("VideoFrame", js_typed_copy(JsArray.Uint8, larger, convert(usize, size)), described);
+}
+
+fn rgbx_layout(): Plane { return {bytes: 4, step: 1}; }
+
+fn canvas_frame_add(context: usize, encoder: JsValue, i: i32): JsValue {
+    var frames = js_value(convert(u32, context));
+    return encoder.call1("addFrame", frames.at(convert(u32, i))).must();
+}
+fn rgba_frame_add(context: usize, encoder: JsValue, i: i32): JsValue {
+    var described = js_object().with("format", js_literal("RGBA")).with_number("codedWidth", convert(f64, scene.width))
+        .with_number("codedHeight", convert(f64, scene.height)).with_number("timestamp", convert(f64, i));
+    var frame = js_new2("VideoFrame", expected_rgba(i), described).must();
+    js_await(encoder.call1("addFrame", frame)).must();
+    frame.call0("close");
+    return js_undefined();
+}
+fn rgbx_cropped_add(context: usize, encoder: JsValue, i: i32): JsValue {
+    var layout = rgbx_layout();
+    var frame = surround(expected_rgba(i), js_literal("RGBX"), &layout, 1, js_undefined()).must();
+    js_await(encoder.call1("addFrame", frame)).must();
+    frame.call0("close");
+    return js_undefined();
+}
+
+// The YUV kinds: frames of `yuv` (an array of planes per frame) in `name`'s format.
+struct YuvRun { yuv: JsValue; format: JsValue; name: JsValue; layout: Plane[3]; planes: i32; color_space: JsValue; cropped: bool; pending: JsValue; }
+
+fn yuv_create(run: YuvRun*, i: i32): JsValue {
+    var data = run.yuv.at(convert(u32, i));
+    if run.cropped { return surround(data, run.name, &run.layout[0], run.planes, js_object().with("colorSpace", run.color_space)); }
+    var described = js_object().with("format", run.name).with_number("codedWidth", convert(f64, scene.width))
+        .with_number("codedHeight", convert(f64, scene.height)).with_number("timestamp", convert(f64, i)).with("colorSpace", run.color_space);
+    return js_new2("VideoFrame", data, described);
+}
+fn yuv_raw_add(context: usize, encoder: JsValue, i: i32): JsValue {
+    var run = bits(YuvRun*, context);
+    return encoder.call2("addFrame", run.yuv.at(convert(u32, i)), run.format).must();
+}
+fn yuv_hasty_add(context: usize, encoder: JsValue, i: i32): JsValue {
+    var run = bits(YuvRun*, context);
+    var frame = yuv_create(run, i).must();
+    run.pending.push(encoder.call1("addFrame", frame).must());
+    frame.call0("close");
+    return js_undefined();
+}
+
+fn suite_video_frame(context: usize, argument: JsValue): JsValue {
+    if js_global("VideoFrame").is_undefined() { return js_object().with("skip", js_literal("no VideoFrame")); }
+    var width = scene.width;
+    var height = scene.height;
+    var wanted = reference();
+    var canvas = create_scene_canvas("dom");
+    var drawing = canvas.call1("getContext", js_literal("2d")).must();
+    var frames = js_array();
+    for (var i = 0; i < scene.frames; i++) {
+        paint_2d(drawing, i);
+        frames.push(js_new2("VideoFrame", canvas, js_object().with_number("timestamp", convert(f64, i))).must());
+    }
+    var result = js_object();
+    result.set_bool("from a canvas", same(encode_worker(canvas_frame_add, convert(usize, frames.handle), js_undefined()), wanted));
+    var open = true;
+    for (var k: u32 = 0; k < frames.length(); k++) {
+        var frame = frames.at(k);
+        if frame.get("format").is_null() && !(frame.get_number("codedWidth") > 0.0) { open = false; }
+    }
+    result.set_bool("still open", open);
+    result.set_bool("from RGBA data", same(encode_worker(rgba_frame_add, 0, js_undefined()), wanted));
+    result.set_bool("cropped, from RGBX data", same(encode_worker(rgbx_cropped_add, 0, js_undefined()), wanted));
+    for (var k: u32 = 0; k < frames.length(); k++) { frames.at(k).call0("close"); }
+
+    // YUV that is already as the file will be labeled must go through untouched.
+    var length = convert(usize, width * height + 2 * ceil_divide(width, 2) * ceil_divide(height, 2));
+    var yuv = js_array();
+    var planes = alloc(u8, length);
+    defer free(planes);
+    for (var i = 0; i < scene.frames; i++) {
+        for (var at: usize = 0; at < length; at++) {
+            var value = convert(i32, at) * 7 + i * 31 + (convert(i32, at) >> 6);
+            planes[at] = convert(u8, 40 + value % 160);
+        }
+        yuv.push(js_typed_copy(JsArray.Uint8, planes, length));
+    }
+    var color_space = js_parse('{ matrix: "bt709", primaries: "bt709", transfer: "bt709", fullRange: false }');
+    var formats: u8*[2] = {"i420", "nv12"};
+    var names: u8*[2] = {"I420", "NV12"};
+    for (var f = 0; f < 2; f++) {
+        var run: YuvRun = default;
+        run.yuv = yuv;
+        run.format = js_literal(formats[f]);
+        run.name = js_literal(names[f]);
+        run.color_space = color_space;
+        run.pending = js_array();
+        run.layout[0] = {bytes: 1, step: 1};
+        if f == 0 {
+            run.layout[1] = {bytes: 1, step: 2};
+            run.layout[2] = {bytes: 1, step: 2};
+            run.planes = 3;
+        } else {
+            run.layout[1] = {bytes: 2, step: 2};
+            run.planes = 2;
+        }
+        run.cropped = false;
+        var raw = encode_sync(yuv_raw_add, bits(usize, &run), js_undefined());
+        for (var cropped = 0; cropped < 2; cropped++) {
+            run.cropped = cropped == 1;
+            var kind = run.cropped ? fmt("cropped, from {} data").s(names[f]).js() : fmt("from {} data").s(names[f]).js();
+            var probe = yuv_create(&run, 0);
+            if probe.failed() {
+                // The browser cannot create this format, or as in Firefox, not with an odd size.
+                js_exception();
+                continue;
+            }
+            probe.call0("close");
+            result.set_key(fmt("{}, without waiting").v(kind).js(), js_bool(same(encode_worker(yuv_hasty_add, bits(usize, &run), js_undefined()), raw)));
+        }
+    }
+    return result;
+}
+
+// ---------------------------------------------------------------- YUV labeled differently
+
+struct LabeledRun { data: JsValue; color_space: JsValue; }
+fn labeled_add(context: usize, encoder: JsValue, i: i32): JsValue {
+    var run = bits(LabeledRun*, context);
+    var described = js_object().with("format", js_literal("I420")).with_number("codedWidth", convert(f64, scene.width))
+        .with_number("codedHeight", convert(f64, scene.height)).with_number("timestamp", 0.0).with("colorSpace", run.color_space);
+    var frame = js_new2("VideoFrame", run.data, described).must();
+    js_await(encoder.call1("addFrame", frame)).must();
+    frame.call0("close");
+    return js_undefined();
+}
+
+// A VideoFrame of YUV that is labeled differently is converted: files of one color in each kind
+// of YUV, each into BT.709 and BT.601, as base64.
+fn suite_yuv_labels(context: usize, cases: JsValue): JsValue {
+    if js_global("VideoFrame").is_undefined() { return js_literal("no VideoFrame"); }
+    var pixels = scene.width * scene.height;
+    var result = js_array();
+    var count = cases.length();
+    for (var k: u32 = 0; k < count; k++) {
+        var item = cases.at(k);
+        var yuv = item.get("yuv");
+        var data = js_new1("Uint8Array", js_int((pixels * 3) / 2)).must().call1("fill", yuv.at(0));
+        data.call3("fill", yuv.at(1), js_int(pixels), js_int((pixels * 5) / 4)).call2("fill", yuv.at(2), js_int((pixels * 5) / 4));
+        var spaces: u8*[2] = {"bt709", "bt601"};
+        for (var s = 0; s < 2; s++) {
+            var label = js_object().with("matrix", item.get("matrix")).with("fullRange", item.get("fullRange"))
+                .with("primaries", js_literal("bt709")).with("transfer", js_literal("bt709"));
+            var run: LabeledRun = {data: data, color_space: label};
+            var settings = js_object().with_number("frames", 1.0).with("colorSpace", js_literal(spaces[s]));
+            result.push(to_base64(encode_worker(labeled_add, bits(usize, &run), settings)));
+        }
+    }
+    return result;
+}
+
+// ---------------------------------------------------------------- images of another origin
+
+// "canvas, sync", "canvas, worker" and "ImageBitmap, worker": what is added, and how.
+struct OriginCase { kind: i32; canvas: JsValue; tainted: JsValue; context: JsValue; refused: u8*; }
+struct OriginUse { origin: OriginCase*; encoder: JsValue; }
+
+// good() or bad(): the canvas, or an ImageBitmap of it (a promise).
+fn origin_source(origin: OriginCase*, bad: bool): JsValue {
+    var canvas = bad ? origin.tainted : origin.canvas;
+    if origin.kind == 2 { return js_global_this().call1("createImageBitmap", canvas); }
+    return canvas;
+}
+fn origin_add(origin: OriginCase*, encoder: JsValue, source: JsValue): JsValue {
+    if origin.kind == 0 { return encoder.call1("addFrameCanvas", source); }
+    return encoder.call1("addFrame", source);
+}
+// async () => add(encoder, await bad())
+fn origin_use(context: usize, unused: JsValue): JsValue {
+    var use = bits(OriginUse*, context);
+    var source = js_await(origin_source(use.origin, true)).must();
+    return js_await(origin_add(use.origin, use.encoder, source)).must();
+}
+fn origin_frame(context: usize, encoder: JsValue, i: i32): JsValue {
+    var origin = bits(OriginCase*, context);
+    if i == 2 {
+        // nameOf: "accepted", or the name of what it throws.
+        var use: OriginUse = {origin: origin, encoder: encoder};
+        var result = js_await(js_async(origin_use, bits(usize, &use)));
+        origin.refused = result.ok() ? "accepted" : js_copy_text(js_exception().get("name"));
+    }
+    paint_2d(origin.context, i);
+    var source = js_await(origin_source(origin, false)).must();
+    return js_await(origin_add(origin, encoder, source)).must();
+}
+
+fn suite_other_origin(context: usize, argument: JsValue): JsValue {
+    var element = js_new0("Image").must();
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var loaded = js_promise(&resolve, &reject);
+    element.set("onload", resolve);
+    element.set("onerror", reject);
+    // The same server under another name.
+    element.set("src", fmt("http://127.0.0.1:{}/page/dot.svg").v(js_global("location").get("port")).js());
+    if js_await(loaded).failed() {
+        js_exception();
+        js_throw(js_new1("Error", js_literal("The image did not load"))).must();
+    }
+    var canvas = create_scene_canvas("dom");
+    var tainted = create_scene_canvas("dom");
+    var drawing = canvas.call1("getContext", js_literal("2d")).must();
+    tainted.call1("getContext", js_literal("2d")).call3("drawImage", element, js_int(0), js_int(0)).must();
+    var wanted = reference();
+    var result = js_object();
+    var titles: u8*[3] = {"canvas, sync", "canvas, worker", "ImageBitmap, worker"};
+    for (var k = 0; k < 3; k++) {
+        var origin: OriginCase = {kind: k, canvas: canvas, tainted: tainted, context: drawing, refused: null};
+        var file = k == 0 ? encode_sync(origin_frame, bits(usize, &origin), js_undefined()) : encode_worker(origin_frame, bits(usize, &origin), js_undefined());
+        var refused = origin.refused == null ? js_undefined() : js_text(origin.refused);
+        result.set_key(js_literal(titles[k]), js_array2(refused, js_bool(same(file, wanted))));
+    }
+    return result;
+}
+
+// ---------------------------------------------------------------- VideoFrames turned or mirrored
+
+// new VideoFrame(data, { format: "RGBX", codedWidth: w, codedHeight: h, timestamp: 0, ...options })
+fn make_rgbx(data: JsValue, w: i32, h: i32, options: JsValue): JsValue {
+    var described = js_object().with("format", js_literal("RGBX")).with_number("codedWidth", convert(f64, w))
+        .with_number("codedHeight", convert(f64, h)).with_number("timestamp", 0.0);
+    described.assign(options);
+    return js_new2("VideoFrame", data, described);
+}
+
+// Where `at(x, y)` of each case takes a pixel from: 0 rotation 90, 1 rotation 180, 2 rotation 270, 3 flip.
+fn turned_at(kind: i32, x: i32, y: i32): i32 {
+    var width = scene.width;
+    var height = scene.height;
+    if kind == 0 { return x * width + width - 1 - y; }
+    if kind == 1 { return (height - 1 - y) * width + width - 1 - x; }
+    if kind == 2 { return (height - 1 - x) * width + y; }
+    return y * width + width - 1 - x;
+}
+
+// Stores the scene so that it looks right again after `at` has moved each pixel.
+fn store_turned(i: i32, w: i32, h: i32, kind: i32): JsValue {
+    var from = bits(u32*, expected_pixels(i));
+    defer free(from);
+    var count = convert(usize, scene.width * scene.height);
+    var to = alloc(u32, count);
+    defer free(to);
+    fill(bits(u8*, to), 0, count * 4);
+    for (var y = 0; y < h; y++) {
+        for (var x = 0; x < w; x++) { to[convert(usize, y * w + x)] = from[convert(usize, turned_at(kind, x, y))]; }
+    }
+    return js_typed_copy(JsArray.Uint8, bits(u8*, to), count * 4);
+}
+
+struct TurnedRun { kind: i32; w: i32; h: i32; options: JsValue; }
+fn turned_add(context: usize, encoder: JsValue, i: i32): JsValue {
+    var run = bits(TurnedRun*, context);
+    var frame = make_rgbx(store_turned(i, run.w, run.h, run.kind), run.w, run.h, run.options).must();
+    js_await(encoder.call1("addFrame", frame)).must();
+    frame.call0("close");
+    return js_undefined();
+}
+
+fn suite_turned_frames(context: usize, argument: JsValue): JsValue {
+    var width = scene.width;
+    var height = scene.height;
+    if js_global("VideoFrame").is_undefined() { return js_undefined(); }
+    var probe = make_rgbx(expected_rgba(0), width, height, js_parse('{ rotation: 180 }')).must();
+    if !probe.get("rotation").same(js_int(180)) { return js_undefined(); }
+    var titles: u8*[4] = {"rotation 90", "rotation 180", "rotation 270", "flip"};
+    var options: u8*[4] = {"{ rotation: 90 }", "{ rotation: 180 }", "{ rotation: 270 }", "{ flip: true }"};
+    var wanted = reference();
+    var is_same = js_object();
+    for (var k = 0; k < 4; k++) {
+        var turned = k == 0 || k == 2;
+        var run: TurnedRun = {kind: k, w: turned ? height : width, h: turned ? width : height, options: js_parse(options[k])};
+        is_same.set_key(js_literal(titles[k]), js_bool(same(encode_worker(turned_add, bits(usize, &run), js_undefined()), wanted)));
+    }
+    return is_same;
+}
+
+// ---------------------------------------------------------------- transparency
+
+struct Transparent { alphas: JsValue; colors: JsValue; }
+var transparent: Transparent = default;
+
+// Every kind of source shows a white frame first, which must not shine through the second one.
+fn paint_2d_alpha(context: JsValue, is_white: bool): void {
+    var width = scene.width;
+    var height = scene.height;
+    var whole: JsValue[4] = {js_int(0), js_int(0), js_int(width), js_int(height)};
+    context.call("clearRect", &whole[0], 4).must();
+    if is_white {
+        context.set("fillStyle", js_literal("#fff"));
+        context.call("fillRect", &whole[0], 4).must();
+        return;
+    }
+    var alphas = transparent.alphas;
+    var colors = transparent.colors;
+    for (var i: u32 = 0; i < alphas.length(); i++) {
+        for (var row: u32 = 0; row < colors.length(); row++) {
+            context.set("fillStyle", fmt("rgba({}, {})").v(colors.at(row)).v(alphas.at(i)).js());
+            var box: JsValue[4] = {js_int(convert(i32, i) * 40), js_int(convert(i32, row) * 90), js_int(40), js_int(90)};
+            context.call("fillRect", &box[0], 4).must();
+        }
+    }
+}
+
+fn gl_fill(gl: JsValue, x: i32, y: i32, w: i32, h: i32, color: JsValue, alpha: f64): void {
+    var box: JsValue[4] = {js_int(x), js_int(y), js_int(w), js_int(h)};
+    gl.call("scissor", &box[0], 4).must();
+    var premultiplied = gl.call0("getContextAttributes").get("premultipliedAlpha").truthy();
+    var scale = premultiplied ? alpha : 1.0;
+    var clear: JsValue[4] = {
+        js_number((color.at(0).number() / 255.0) * scale), js_number((color.at(1).number() / 255.0) * scale),
+        js_number((color.at(2).number() / 255.0) * scale), js_number(alpha),
+    };
+    gl.call("clearColor", &clear[0], 4).must();
+    gl.call1("clear", gl.get("COLOR_BUFFER_BIT")).must();
+}
+
+fn paint_gl_alpha(gl: JsValue, is_white: bool): void {
+    var width = scene.width;
+    var height = scene.height;
+    gl.call1("enable", gl.get("SCISSOR_TEST")).must();
+    gl_fill(gl, 0, 0, width, height, is_white ? js_parse("[255, 255, 255]") : js_parse("[0, 0, 0]"), is_white ? 1.0 : 0.0);
+    if is_white { return; }
+    var alphas = transparent.alphas;
+    var colors = transparent.colors;
+    for (var i: u32 = 0; i < alphas.length(); i++) {
+        for (var row: u32 = 0; row < colors.length(); row++) {
+            gl_fill(gl, convert(i32, i) * 40, (1 - convert(i32, row)) * 90, 40, 90, colors.at(row), alphas.at(i).number());
+        }
+    }
+}
+
+// The raw RGBA of the second frame (or white), as a Uint8ClampedArray.
+fn raw_alpha(is_white: bool): JsValue {
+    var width = scene.width;
+    var height = scene.height;
+    var count = convert(usize, width * height);
+    var data = alloc(u8, count * 4);
+    defer free(data);
+    var alphas = transparent.alphas;
+    var colors = transparent.colors;
+    // Math.round((alphas[column] ?? 0) * 255) for each column of 40 pixels.
+    var columns = (width + 39) / 40;
+    var bytes = alloc(u8, convert(usize, columns));
+    defer free(bytes);
+    for (var column = 0; column < columns; column++) {
+        var alpha = convert(u32, column) < alphas.length() ? alphas.at(convert(u32, column)).number() : 0.0;
+        bytes[column] = convert(u8, js_global("Math").call1("round", js_number(alpha * 255.0)).i32());
+    }
+    var first: u8[3] = {convert(u8, colors.at(0).at(0).i32()), convert(u8, colors.at(0).at(1).i32()), convert(u8, colors.at(0).at(2).i32())};
+    var second: u8[3] = {convert(u8, colors.at(1).at(0).i32()), convert(u8, colors.at(1).at(1).i32()), convert(u8, colors.at(1).at(2).i32())};
+    for (var i: usize = 0; i < count; i++) {
+        var at = i * 4;
+        if is_white {
+            data[at] = 255;
+            data[at + 1] = 255;
+            data[at + 2] = 255;
+            data[at + 3] = 255;
+        } else {
+            var color = i < convert(usize, width * 90) ? &first[0] : &second[0];
+            data[at] = color[0];
+            data[at + 1] = color[1];
+            data[at + 2] = color[2];
+            data[at + 3] = bytes[convert(i32, i % convert(usize, width)) / 40];
+        }
+    }
+    return js_typed_copy(JsArray.Uint8Clamped, data, count * 4);
+}
+
+// A canvas source: draws the frame (white or not) and returns its canvas.
+struct CanvasSource { canvas: JsValue; context: JsValue; is_2d: bool; available: bool; }
+
+fn canvas_source(kind: u8*, type: u8*, attributes: JsValue): CanvasSource {
+    var source: CanvasSource = {canvas: js_undefined(), context: js_undefined(), is_2d: text_equal(type, "2d"), available: false};
+    if text_equal(kind, "offscreen") && js_global("OffscreenCanvas").is_undefined() { return source; }
+    source.canvas = create_scene_canvas(kind);
+    source.context = source.canvas.call2("getContext", js_literal(type), attributes).must();
+    source.available = source.context.truthy();
+    return source;
+}
+fn CanvasSource_draw(source: CanvasSource*, is_white: bool): JsValue {
+    if source.is_2d { paint_2d_alpha(source.context, is_white); } else { paint_gl_alpha(source.context, is_white); }
+    return source.canvas;
+}
+
+fn alpha_canvas_sync_add(context: usize, encoder: JsValue, i: i32): JsValue {
+    var source = bits(CanvasSource*, context);
+    return encoder.call1("addFrameCanvas", source.draw(i == 0)).must();
+}
+fn alpha_canvas_worker_add(context: usize, encoder: JsValue, i: i32): JsValue {
+    var source = bits(CanvasSource*, context);
+    return encoder.call1("addFrame", source.draw(i == 0)).must();
+}
+
+// The other sources: 0 ImageBitmap of a canvas, 1 ImageBitmap of ImageData, 2 ImageBitmap not
+// premultiplied, 3 VideoFrame of a canvas, 4 VideoFrame of RGBA.
+struct OtherSource { kind: i32; canvas: CanvasSource*; }
+fn other_image(other: OtherSource*, is_white: bool): JsValue {
+    var width = js_int(scene.width);
+    var height = js_int(scene.height);
+    if other.kind == 0 { return js_global_this().call1("createImageBitmap", other.canvas.draw(is_white)); }
+    if other.kind == 1 { return js_global_this().call1("createImageBitmap", js_new3("ImageData", raw_alpha(is_white), width, height).must()); }
+    if other.kind == 2 {
+        var image = js_new3("ImageData", raw_alpha(is_white), width, height).must();
+        return js_global_this().call2("createImageBitmap", image, js_parse('{ premultiplyAlpha: "none" }'));
+    }
+    if other.kind == 3 { return js_new2("VideoFrame", other.canvas.draw(is_white), js_parse('{ timestamp: 0 }')); }
+    var described = js_object().with("format", js_literal("RGBA")).with("codedWidth", width).with("codedHeight", height).with_number("timestamp", 0.0);
+    return js_new2("VideoFrame", raw_alpha(is_white), described);
+}
+fn other_add(context: usize, encoder: JsValue, i: i32): JsValue {
+    var other = bits(OtherSource*, context);
+    var image = js_await(other_image(other, i == 0)).must();
+    js_await(encoder.call1("addFrame", image)).must();
+    image.call0("close");
+    return js_undefined();
+}
+
+// Transparent parts of anything drawn are blended with black: { source: file as base64 }.
+fn suite_transparent(context: usize, argument: JsValue): JsValue {
+    transparent.alphas = argument.get("alphas");
+    transparent.colors = argument.get("colors");
+    var titles: u8*[5] = {"2d", "2d, willReadFrequently", "2d, offscreen", "webgl", "webgl, not premultiplied"};
+    var canvases: CanvasSource[5] = {
+        canvas_source("dom", "2d", js_undefined()),
+        canvas_source("dom", "2d", js_parse('{ willReadFrequently: true }')),
+        canvas_source("offscreen", "2d", js_undefined()),
+        canvas_source("dom", "webgl", js_undefined()),
+        canvas_source("dom", "webgl", js_parse('{ premultipliedAlpha: false }')),
+    };
+    var others: u8*[5] = {"ImageBitmap of a canvas", "ImageBitmap of ImageData", "ImageBitmap, not premultiplied", "VideoFrame of a canvas", "VideoFrame of RGBA"};
+    var other_count = js_global("VideoFrame").is_undefined() ? 3 : 5;
+    var settings = js_parse('{ frames: 2, groupOfPictures: 1, workers: 1 }');
+    var result = js_object();
+    for (var k = 0; k < 5; k++) {
+        if !canvases[k].available { continue; }
+        var sync = encode_sync(alpha_canvas_sync_add, bits(usize, &canvases[k]), js_parse('{ frames: 2, groupOfPictures: 1 }'));
+        result.set_key(fmt("{}, sync").s(titles[k]).js(), to_base64(sync));
+        var worker = encode_worker(alpha_canvas_worker_add, bits(usize, &canvases[k]), settings);
+        result.set_key(fmt("{}, worker").s(titles[k]).js(), to_base64(worker));
+    }
+    for (var k = 0; k < other_count; k++) {
+        var other: OtherSource = {kind: k, canvas: &canvases[0]};
+        result.set_key(js_literal(others[k]), to_base64(encode_worker(other_add, bits(usize, &other), settings)));
+    }
+    transparent.alphas = js_undefined();
+    transparent.colors = js_undefined();
+    return result;
+}
+
+fn suite_frames_add(functions: JsValue, name: u8*, body: function(JsValue, usize, JsValue)): void {
+    functions.set(name, js_async_function(body, 0));
+}
+
+fn suite_frames_page_functions(functions: JsValue): void {
+    suite_frames_add(functions, "suite_video_frame", suite_video_frame);
+    suite_frames_add(functions, "suite_yuv_labels", suite_yuv_labels);
+    suite_frames_add(functions, "suite_other_origin", suite_other_origin);
+    suite_frames_add(functions, "suite_turned_frames", suite_turned_frames);
+    suite_frames_add(functions, "suite_transparent", suite_transparent);
+}

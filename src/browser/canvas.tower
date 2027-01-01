@@ -1,0 +1,235 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Reading and flattening images and canvases. Everything here blends transparent parts with black, as a video cannot be
+// transparent.
+//
+// The scratch canvases belong to a JavaScript realm. The realm instance offers `readPixels` and `flatten` on the realm
+// object (capture_services.tower), which the encoders call through realm_read_pixels and realm_flatten; a worker has
+// scratch canvases of its own.
+import tower;
+import library.js;
+import .api.js_helpers;
+import capture_support;
+import blend;
+
+// ---------------------------------------------------------------------------------------
+// Realm side: the scratch canvases
+// ---------------------------------------------------------------------------------------
+
+// Which scratch canvas: one that is read back, and one that stays on the GPU.
+enum ScratchPlace: u32 { Cpu, Gpu }
+
+// Reused canvases, as their 2D contexts (or undefined before the first use). Kept.
+struct CanvasScratch {
+    cpu: JsValue;
+    gpu: JsValue;
+}
+
+fn new_canvas_scratch(): CanvasScratch* {
+    var scratch = alloc(CanvasScratch, 1);
+    scratch.cpu = js_undefined();
+    scratch.gpu = js_undefined();
+    return scratch;
+}
+
+fn canvas_scratch(): CanvasScratch* { return comptime(new_canvas_scratch()); }
+
+fn scratch_slot(place: ScratchPlace): JsValue* {
+    var scratch = canvas_scratch();
+    return place == ScratchPlace.Cpu ? &scratch.cpu : &scratch.gpu;
+}
+
+fn scratch_replace(place: ScratchPlace, context: JsValue): void {
+    var slot = scratch_slot(place);
+    (*slot).release();
+    *slot = context.keep();
+}
+
+// The scratch context of `place`, `width` x `height`, with `image` drawn on black. Failed, with the
+// exception pending, if anything throws.
+fn scratch_draw(place: ScratchPlace, image: JsValue, width: u32, height: u32): JsValue {
+    var w = js_usize(width);
+    var h = js_usize(height);
+    var context = *scratch_slot(place);
+    var is_fit = context.truthy();
+    if is_fit {
+        var canvas = context.get("canvas");
+        var canvas_width = canvas.get("width");
+        if canvas_width.failed() { return canvas_width; }
+        is_fit = canvas_width.same(w);
+        if is_fit {
+            var canvas_height = canvas.get("height");
+            if canvas_height.failed() { return canvas_height; }
+            is_fit = canvas_height.same(h);
+        }
+    }
+    if !is_fit {
+        var canvas = js_undefined();
+        if js_global("OffscreenCanvas").is_undefined() {
+            var document = global_or_reference_error("document");
+            if document.failed() { return document; }
+            canvas = document.call1("createElement", js_literal("canvas"));
+            if canvas.failed() || !canvas.set("width", w) || !canvas.set("height", h) { return js_failed(); }
+        } else {
+            canvas = js_new2("OffscreenCanvas", w, h);
+            if canvas.failed() { return canvas; }
+        }
+        var options = js_object();
+        options.set_bool("alpha", false);
+        options.set_bool("willReadFrequently", place == ScratchPlace.Cpu);
+        context = canvas.call2("getContext", js_literal("2d"), options);
+        if context.failed() { return context; }
+        scratch_replace(place, context);
+    }
+    // Black, over the previous image. The "copy" operator would do without, but keeps the
+    // transparency in WebKit.
+    var rectangle: JsValue[4] = {js_int(0), js_int(0), w, h};
+    if context.call("fillRect", &rectangle[0], 4).failed() { return js_failed(); }
+    if context.call3("drawImage", image, js_int(0), js_int(0)).failed() { return js_failed(); }
+    return context;
+}
+
+// After a read of the scratch canvas threw: tainted by an image of another origin, forever.
+fn scratch_forget(place: ScratchPlace): void { scratch_replace(place, js_undefined()); }
+
+// The RGBA pixels of any image: a Uint8ClampedArray.
+fn canvas_read_pixels(image: JsValue, width: u32, height: u32): JsValue {
+    var context = scratch_draw(ScratchPlace.Cpu, image, width, height);
+    if context.failed() { return context; }
+    var rectangle: JsValue[4] = {js_int(0), js_int(0), js_usize(width), js_usize(height)};
+    var data = context.call("getImageData", &rectangle[0], 4).get("data");
+    if data.failed() { scratch_forget(ScratchPlace.Cpu); }
+    return data;
+}
+
+// An opaque VideoFrame of any image, for a worker to read back.
+fn canvas_flatten(image: JsValue, width: u32, height: u32): JsValue {
+    var context = scratch_draw(ScratchPlace.Gpu, image, width, height);
+    if context.failed() { return context; }
+    var details = js_object();
+    details.set_number("timestamp", 0.0);
+    details.set_literal("alpha", "discard");
+    var arguments: JsValue[2] = {context.get("canvas"), details};
+    var frame = construct_global("VideoFrame", &arguments[0], 2);
+    if frame.failed() { scratch_forget(ScratchPlace.Gpu); }
+    return frame;
+}
+
+// ---------------------------------------------------------------------------------------
+// Encoder side
+// ---------------------------------------------------------------------------------------
+
+// readPixels and flatten of the realm object, for the encoders.
+fn realm_read_pixels(realm: JsValue, image: JsValue, width: u32, height: u32): JsValue {
+    return realm.call3("readPixels", image, js_usize(width), js_usize(height));
+}
+
+fn realm_flatten(realm: JsValue, image: JsValue, width: u32, height: u32): JsValue {
+    return realm.call3("flatten", image, js_usize(width), js_usize(height));
+}
+
+// Null if the canvas has a WebGL, WebGPU or bitmaprenderer context, or if a worker draws on it.
+fn canvas_get_2d(canvas: JsValue): JsValue {
+    var context = canvas.call1("getContext", js_literal("2d"));
+    if context.failed() {
+        js_exception().release(); // After transferControlToOffscreen.
+        return js_null();
+    }
+    return context;
+}
+
+// The current pixels of a canvas, whatever kind of context it has: a Uint8ClampedArray, and whether they still have to
+// be blended with black.
+fn grab_pixels(realm: JsValue, canvas: JsValue, width: u32, height: u32, needs_blending: bool*): JsValue {
+    *needs_blending = false;
+    var w = js_usize(width);
+    var h = js_usize(height);
+    var canvas_width = canvas.get("width");
+    if canvas_width.failed() { return canvas_width; }
+    var is_other_size = !canvas_width.same(w);
+    if !is_other_size {
+        var canvas_height = canvas.get("height");
+        if canvas_height.failed() { return canvas_height; }
+        is_other_size = !canvas_height.same(h);
+    }
+    if is_other_size {
+        var text: Text = default;
+        defer text.dispose();
+        text.add("The canvas is ");
+        text.add_value(canvas.get("width"));
+        text.add("x");
+        text.add_value(canvas.get("height"));
+        text.add(", but the video is ");
+        text.add_integer(convert(i64, width));
+        text.add("x");
+        text.add_integer(convert(i64, height));
+        return js_throw(text.error(JsErrorKind.RangeError));
+    }
+    var context = canvas_get_2d(canvas);
+    // context?.getContextAttributes?.()
+    var attributes = js_undefined();
+    if !context.is_nullish() {
+        var method = context.get("getContextAttributes");
+        if method.failed() { return method; }
+        if !method.is_nullish() {
+            attributes = method.invoke_with(context, null, 0);
+            if attributes.failed() { return attributes; }
+        }
+    }
+    // Calling getImageData on a canvas that lives on the GPU makes Chromium move it to the CPU for
+    // good after two frames, and all drawing on it is slower from then on. Copying it does not.
+    var navigator = global_or_reference_error("navigator");
+    if navigator.failed() { return navigator; }
+    var is_accelerated = navigator.has("userAgentData") && !get_optional(attributes, "willReadFrequently").truthy();
+    if !context.truthy() || is_accelerated { return realm_read_pixels(realm, canvas, width, height); }
+    var rectangle: JsValue[4] = {js_int(0), js_int(0), w, h};
+    var pixels = context.call("getImageData", &rectangle[0], 4).get("data");
+    if pixels.failed() { return pixels; }
+    *needs_blending = !get_optional(attributes, "alpha").same(js_bool(false));
+    return pixels;
+}
+
+// Bytes of a canvas's pixels that blend_pieces looks at at once: the realm instance's memory never shrinks, so it
+// does not hold a whole frame for this.
+var BlendPiece: usize = 65536;
+
+struct BlendScratch { data: u8*; }
+
+fn new_blend_scratch(): BlendScratch* {
+    var scratch = alloc(BlendScratch, 1);
+    scratch.data = null;
+    return scratch;
+}
+
+fn blend_scratch(): BlendScratch* { return comptime(new_blend_scratch()); }
+
+// Blends a Uint8ClampedArray with black, a piece at a time. A piece without transparent pixels stays as it is.
+fn blend_pieces(pixels: JsValue): JsValue {
+    var scratch = blend_scratch();
+    if scratch.data == null {
+        scratch.data = alloc(u8, BlendPiece);
+        if scratch.data == null { return capture_out_of_memory(); }
+    }
+    var length = pixels.byte_length();
+    for (var at: usize = 0; at < length; at += BlendPiece) {
+        var count = length - at < BlendPiece ? length - at : BlendPiece;
+        pixels.read_bytes(at, scratch.data, count);
+        if !is_opaque(scratch.data, count) {
+            blend_with_black(scratch.data, count);
+            if pixels.call2("set", js_bytes_view(scratch.data, count), js_usize(at)).failed() { return js_failed(); }
+        }
+    }
+    return pixels;
+}
+
+// The current pixels of a canvas, whatever kind of context it has: a Uint8ClampedArray of RGBA, for the sync encoder's
+// addFrameCanvas.
+fn canvas_grab(realm: JsValue, canvas: JsValue, width: u32, height: u32): JsValue {
+    var needs_blending = false;
+    var pixels = grab_pixels(realm, canvas, width, height, &needs_blending);
+    if pixels.failed() || !needs_blending { return pixels; }
+    return blend_pieces(pixels);
+}
+
+// Error("Out of memory"), pending.
+fn capture_out_of_memory(): JsValue { return js_throw_error(JsErrorKind.Error, "Out of memory"); }

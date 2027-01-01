@@ -1,0 +1,407 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Builds the native tests of test/native with the sanitizers of clang and runs them, which find
+//   address    memory that is outside of every allocation, freed, or never freed
+//   memory     decisions that depend on memory without a value
+//   thread     data that two threads use at the same time
+// in the plain and SIMD code. Tower checks fixed array bounds in these builds.
+// Division and narrowing are checked by the language. Arithmetic wraps.
+//
+// `npm run test:sanitizers` runs it, on Linux x64 with clang 19 or in the container of scripts/build/Dockerfile.
+// By hand:
+//   node scripts/build.mjs --tool scripts/sanitize.tower [--jobs N] [NAME...]
+// A NAME selects the cases whose name starts with it (stress, audio-simd, encoder_hashes-scalar-memory, ...).
+// The bootstrap supplies the Tower command and SDK. CLANG defaults to clang-19.
+// Programs, logs and intermediate files go to build/sanitize. In Docker the thread sanitizer needs
+// `--security-opt seccomp=unconfined`. The test programs that use the guard heap fill new memory with two
+// patterns in turn and compare what they compute, which finds reads of memory without a value on the way too.
+//
+// tower --sanitize marks LLVM IR so clang 19 can optimize and instrument it. The memory sanitizer
+// also needs to observe the runtime's writes, so that build instruments the runtime as well.
+import tower;
+import library.bytes;
+import library.bytes_types;
+import library.vector;
+import library.libc;
+import build.system;
+import build.system_linux;
+import library.build_text;
+import build.release;
+
+enum Sanitizer: u32 {
+    Address,
+    Memory,
+    Thread
+}
+
+fn sanitizer_name(s: Sanitizer): u8* {
+    return s == Sanitizer.Address ? "address" : s == Sanitizer.Memory ? "memory" : "thread";
+}
+
+enum CaseState: u32 {
+    Waiting, // for its next command to start
+    Running,
+    Done
+}
+
+// One program built and run with one sanitizer in one flavor.
+struct Case {
+    test: u8*;          // test/native/<test>.tower
+    flavor: u8*;        // "scalar" (HME_SIMD false) or "simd"
+    sanitizer: Sanitizer;
+    guard: bool;        // linked with the guard heap of test/native/guard.tower
+    units: bool;        // links the module's units as separate objects, as the package build does
+    passed: u8*;        // its last line when it passes
+    name: ByteBuffer;   // <test>-<flavor>-<sanitizer>
+    directory: ByteBuffer;
+    commands: vector(u8**);  // what is left to run, in order
+    next: usize;
+    state: CaseState;
+    log: u8*;
+    failed: bool;
+    started: i64;
+}
+
+// The units that a program which uses the whole C ABI links (test/native/hme_abi.tower).
+var Units: u8*[3] = {"src/module/encoder.tower", "src/audio/audio.tower", "src/mp4/muxer.tower"};
+
+struct Tools {
+    release: TowerRelease;
+    clang: u8*;
+    runtime: ByteBuffer; // Tower's runtime for Linux x64, as IR
+}
+
+// A new text "a/b".
+fn case_path(a: u8*, b: u8*): u8* {
+    var out: ByteBuffer = default;
+    text_add(&out, a);
+    text_add_byte(&out, b'/');
+    text_add(&out, b);
+    return out.data;
+}
+
+fn arguments_of(list: vector(u8*)*): u8** {
+    vector_push(list, null);
+    return list.data;
+}
+
+// The packaged native runtime is distributed as IR. Only its memory-sanitized
+// variant needs this pass. Tower emits attributes directly on program functions.
+fn instrument(path: u8*, attribute: u8*): void {
+    var data: ByteBuffer = default;
+    defer bytes_dispose(&data);
+    file_read_or_fail(path, &data);
+    var out: ByteBuffer = default;
+    defer bytes_dispose(&out);
+    var start: usize = 0;
+    while start < data.length {
+        var end = start;
+        while end < data.length && data.data[end] != b'\n' {
+            end++;
+        }
+        var line = data.data + start;
+        var length = end - start;
+        if length > 9 && bytes_equal(line, 7, "define ") && line[length - 1] == b'{' {
+            var cut = length - 1;
+            while cut > 0 && line[cut - 1] == b' ' {
+                cut--;
+            }
+            text_add_bytes(&out, line, cut);
+            text_add_byte(&out, b' ');
+            text_add(&out, attribute);
+            text_add(&out, " {");
+        } else {
+            text_add_bytes(&out, line, length);
+        }
+        text_add_byte(&out, b'\n');
+        start = end + 1;
+    }
+    file_write_or_fail(path, out.data, out.length);
+}
+
+fn sanitizer_flag(s: Sanitizer): u8* {
+    return s == Sanitizer.Address ? "-fsanitize=address" : s == Sanitizer.Memory ? "-fsanitize=memory" : "-fsanitize=thread";
+}
+
+// Build each variant from the same source, including guard checks.
+fn add_compile(c: Case*, tools: Tools*, source: u8*, library: bool, ir: u8*): void {
+    var list: vector(u8*) = default;
+    vector_push(&list, tools.release.executable);
+    if tools.release.driver != null { vector_push(&list, tools.release.driver); }
+    vector_push(&list, source);
+    vector_push(&list, "--project-root");
+    vector_push(&list, ".");
+    if library { vector_push(&list, "--library"); }
+    vector_push(&list, "--emit");
+    // Let clang 19 optimize. It cannot parse LLVM 20 optimization hints such as icmp samesign.
+    vector_push(&list, "llvm");
+    vector_push(&list, "--sanitize");
+    vector_push(&list, sanitizer_name(c.sanitizer));
+    vector_push(&list, "--array-bounds");
+    vector_push(&list, "checked");
+    // Opus by itself does not import the video module or its build switches.
+    if strcmp(c.flavor, "scalar") == 0 && strcmp(c.test, "opus") != 0 {
+        vector_push(&list, "--define");
+        vector_push(&list, "HME_SIMD=false");
+        // Native x64 supports SIMD even when exercising the scalar encoder.
+        if strcmp(c.test, "audio") == 0 || strcmp(source, Units[1]) == 0 {
+            vector_push(&list, "--define");
+            vector_push(&list, "ResampleSimd=false");
+        }
+    }
+    if !library && c.guard && c.sanitizer != Sanitizer.Thread {
+        vector_push(&list, "--define");
+        vector_push(&list, c.sanitizer == Sanitizer.Address ? "GuardAddressSanitizer=true" : "GuardMemorySanitizer=true");
+    }
+    // The video encoder owns the 64-byte aligned guard regions.
+    if strcmp(c.test, "stress") == 0 || strcmp(c.test, "encoder_hashes") == 0 || strcmp(source, Units[0]) == 0 {
+        vector_push(&list, "--define");
+        vector_push(&list, "MemoryCheckSlack=true");
+        if c.sanitizer == Sanitizer.Address {
+            vector_push(&list, "--define");
+            vector_push(&list, "MemoryPoisonSlack=true");
+        }
+    }
+    vector_push(&list, "-o");
+    vector_push(&list, ir);
+    vector_push(&c.commands, arguments_of(&list));
+}
+
+fn add_clang(c: Case*, tools: Tools*, ir: u8*, object: u8*, instrumented: bool): void {
+    var list: vector(u8*) = default;
+    vector_push(&list, tools.clang);
+    vector_push(&list, "-O2");
+    vector_push(&list, "-g");
+    vector_push(&list, "-Wno-override-module");
+    if instrumented {
+        vector_push(&list, sanitizer_flag(c.sanitizer));
+        if c.sanitizer == Sanitizer.Memory { vector_push(&list, "-fsanitize-memory-track-origins"); }
+        if c.sanitizer == Sanitizer.Address { vector_push(&list, "-fno-omit-frame-pointer"); }
+    }
+    vector_push(&list, "-c");
+    vector_push(&list, ir);
+    vector_push(&list, "-o");
+    vector_push(&list, object);
+    vector_push(&c.commands, arguments_of(&list));
+}
+
+fn name_case(c: Case*): void {
+    text_add(&c.name, c.test);
+    text_add_byte(&c.name, b'-');
+    text_add(&c.name, c.flavor);
+    text_add_byte(&c.name, b'-');
+    text_add(&c.name, sanitizer_name(c.sanitizer));
+}
+
+// The commands that build and run one case.
+fn plan(c: Case*, tools: Tools*): void {
+    text_add(&c.directory, "build/sanitize/");
+    text_add_buffer(&c.directory, &c.name);
+    directory_make_or_fail(c.directory.data);
+    var objects: vector(u8*) = default;
+    if c.units {
+        for (var i = 0 .. countof(Units)) {
+            var ir: ByteBuffer = default;
+            text_add_buffer(&ir, &c.directory);
+            text_add(&ir, "/unit");
+            text_add_unsigned(&ir, convert(u64, i));
+            var object = text_copy(ir.data);
+            text_add(&ir, ".ll");
+            var object_path: ByteBuffer = default;
+            text_add(&object_path, object);
+            text_add(&object_path, ".o");
+            add_compile(c, tools, Units[i], true, ir.data);
+            add_clang(c, tools, ir.data, object_path.data, true);
+            vector_push(&objects, object_path.data);
+        }
+    }
+    var source: ByteBuffer = default;
+    text_add(&source, "test/native/");
+    text_add(&source, c.test);
+    text_add(&source, ".tower");
+    add_compile(c, tools, source.data, false, case_path(c.directory.data, "program.ll"));
+    add_clang(c, tools, case_path(c.directory.data, "program.ll"), case_path(c.directory.data, "program.o"), true);
+    vector_push(&objects, case_path(c.directory.data, "program.o"));
+    // Tower's runtime: instrumented only under the memory sanitizer.
+    var runtime = case_path(c.directory.data, "runtime.ll");
+    file_write_or_fail(runtime, tools.runtime.data, tools.runtime.length);
+    if c.sanitizer == Sanitizer.Memory { instrument(runtime, "sanitize_memory"); }
+    add_clang(c, tools, runtime, case_path(c.directory.data, "runtime.o"), c.sanitizer == Sanitizer.Memory);
+    vector_push(&objects, case_path(c.directory.data, "runtime.o"));
+    // Link.
+    var program = case_path(c.directory.data, "program");
+    var link: vector(u8*) = default;
+    vector_push(&link, tools.clang);
+    vector_push(&link, sanitizer_flag(c.sanitizer));
+    foreach (var object in &objects) { vector_push(&link, object); }
+    vector_push(&link, "-lm");
+    vector_push(&link, "-lpthread");
+    if c.guard {
+        vector_push(&link, "-Wl,--wrap=tower_allocate");
+        vector_push(&link, "-Wl,--wrap=tower_reallocate");
+        vector_push(&link, "-Wl,--wrap=tower_deallocate");
+    }
+    vector_push(&link, "-o");
+    vector_push(&link, program);
+    vector_push(&c.commands, arguments_of(&link));
+    // Run.
+    var run: vector(u8*) = default;
+    vector_push(&run, program);
+    vector_push(&c.commands, arguments_of(&run));
+    vector_dispose(&objects);
+}
+
+fn last_line_is(path: u8*, text: u8*): bool {
+    var data: ByteBuffer = default;
+    defer bytes_dispose(&data);
+    if !file_read(path, &data) { return false; }
+    var end = data.length;
+    while end > 0 && data.data[end - 1] == b'\n' { end--; }
+    var start = end;
+    while start > 0 && data.data[start - 1] != b'\n' { start--; }
+    return bytes_equal(data.data + start, end - start, text);
+}
+
+fn log_path(c: Case*): u8* {
+    var path: ByteBuffer = default;
+    text_add_buffer(&path, &c.directory);
+    text_add(&path, ".log");
+    return path.data;
+}
+
+fn add_case(cases: vector(Case*)*, test: u8*, flavor: u8*, sanitizer: Sanitizer, guard: bool, units: bool, passed: u8*): void {
+    var c = alloc(Case, 1);
+    *c = default;
+    c.test = test;
+    c.flavor = flavor;
+    c.sanitizer = sanitizer;
+    c.guard = guard;
+    c.units = units;
+    c.passed = passed;
+    vector_push(cases, c);
+}
+
+fn selected(names: vector(u8*)*, c: Case*): bool {
+    if names.length == 0 { return true; }
+    foreach (var name in names) {
+        if text_starts(c.name.data, name) { return true; }
+    }
+    return false;
+}
+
+var arguments: vector(u8*) = default;
+process_arguments(&arguments);
+var jobs = processor_count() / 2;
+jobs = jobs > 6 ? 6 : jobs < 1 ? 1 : jobs;
+var names: vector(u8*) = default;
+for (var i: usize = 0; i < arguments.length; i++) {
+    if strcmp(arguments.data[i], "--jobs") == 0 && i + 1 < arguments.length {
+        var number = text_unsigned(arguments.data[i + 1]);
+        if number < 1 || number > 64 { fail("--jobs takes a number from 1 to 64", null); }
+        jobs = convert(i32, number);
+        i++;
+    } else {
+        vector_push(&names, arguments.data[i]);
+    }
+}
+
+var tools: Tools = default;
+release_open(&tools.release);
+tools.clang = environment("CLANG", "clang-19");
+var runtime_path: ByteBuffer = default;
+path_join(&runtime_path, tools.release.sdk, "runtime-host-linux-x64.ll");
+file_read_or_fail(runtime_path.data, &tools.runtime);
+bytes_dispose(&runtime_path);
+
+// Every test with the address and the memory sanitizer, those of whole programs in both flavors, and the one with
+// threads with the thread sanitizer.
+var cases: vector(Case*) = default;
+var flavors: u8*[2] = {"scalar", "simd"};
+var memory_sanitizers: Sanitizer[2] = {Sanitizer.Address, Sanitizer.Memory};
+for (var s = 0 .. 2) {
+    for (var f = 0 .. 2) {
+        add_case(&cases, "stress", flavors[f], memory_sanitizers[s], true, false, "stress passed");
+        add_case(&cases, "audio", flavors[f], memory_sanitizers[s], true, false, "audio passed");
+        add_case(&cases, "opus", flavors[f], memory_sanitizers[s], true, false, "opus passed");
+        add_case(&cases, "encoder_hashes", flavors[f], memory_sanitizers[s], false, false, "encoder hashes passed");
+    }
+    add_case(&cases, "kernels", "simd", memory_sanitizers[s], false, false, "all kernels match");
+    add_case(&cases, "muxer_hashes", "simd", memory_sanitizers[s], true, false, "muxer hashes passed");
+    add_case(&cases, "numbers", "simd", memory_sanitizers[s], false, false, "numbers passed");
+}
+for (var f = 0 .. 2) {
+    add_case(&cases, "threads", flavors[f], Sanitizer.Thread, false, true, "threads passed");
+}
+
+directory_make_or_fail("build/sanitize");
+var chosen: vector(Case*) = default;
+foreach (var c in &cases) { name_case(c); }
+foreach (var name in &names) {
+    var found = false;
+    foreach (var c in &cases) { found = found || text_starts(c.name.data, name); }
+    if !found { fail("no case has a name that starts with ", name); }
+}
+foreach (var c in &cases) {
+    if selected(&names, c) {
+        plan(c, &tools);
+        vector_push(&chosen, c);
+    }
+}
+
+// Runs the commands of every case in order, up to `jobs` processes at a time. The log of a case gets the output of
+// all its commands; the last line is that of the test program.
+var active: BuildJobs = default;
+var left = chosen.length;
+var failures: usize = 0;
+while left != 0 {
+    for (var i: usize = 0; i < chosen.length && active.count < convert(usize, jobs); i++) {
+        var c = chosen.data[i];
+        if c.state != CaseState.Waiting { continue; }
+        if c.next == 0 {
+            c.started = milliseconds();
+            c.log = log_path(c);
+        }
+        job_start(&active, i, c.commands.data[c.next], c.log, c.next != 0);
+        c.state = CaseState.Running;
+    }
+    var done: usize = 0;
+    var status = job_wait(&active, &done);
+    {
+        var c = chosen.data[done];
+        c.next++;
+        var finished = c.next == c.commands.length;
+        if status != 0 || (finished && !last_line_is(c.log, c.passed)) {
+            c.failed = true;
+            finished = true;
+        }
+        if !finished {
+            c.state = CaseState.Waiting;
+            continue;
+        }
+        c.state = CaseState.Done;
+        left--;
+        var line: ByteBuffer = default;
+        defer bytes_dispose(&line);
+        text_add(&line, c.failed ? "FAILED  " : "ok      ");
+        text_add_buffer(&line, &c.name);
+        text_add(&line, " (");
+        text_add_unsigned(&line, convert(u64, (milliseconds() - c.started) / 1000));
+        text_add(&line, " s)");
+        if c.failed {
+            text_add(&line, ", see ");
+            text_add(&line, c.log);
+            failures++;
+        }
+        text_add_byte(&line, b'\n');
+        say(line.data);
+        free(c.log);
+    }
+}
+if failures != 0 {
+    var line: ByteBuffer = default;
+    text_add_unsigned(&line, convert(u64, failures));
+    text_add(&line, " sanitizer failures\n");
+    say(line.data);
+    exit(1);
+}
+say("sanitizers passed\n");

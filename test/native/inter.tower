@@ -1,0 +1,532 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The motion functions of the SIMD flavor against their plain counterparts on a whole encoder (hme_predict,
+// hme_sads_at, hme_masked_sad, hme_sad_at, hme_sad_neighbors, hme_search_whole, chroma interpolation). Then the
+// decisions of a macroblock (inter search, intra 16x16 and 4x4, chroma prediction) of the SIMD path against the
+// plain path, on random states of an encoder. test/native/kernels.tower compares the kernels themselves.
+// Prints "all motion functions match", or the first failure of each check and "N mismatches" with exit status 1.
+import tower;
+import library.platform;
+import ..src.h264.types;
+import ..src.h264.tables;
+import ..src.h264.motion;
+import ..src.h264.inter;
+import ..src.h264.search;
+import ..src.h264.intra;
+import ..src.h264.encoder;
+import ..src.h264.rate_control;
+import ..src.h264.kernels;
+import ..src.h264.plain.qpel as plain_qpel;
+import ..src.h264.plain.sad as plain_sad;
+import library.c_integers;
+
+extern fn guest_exit(status: i32): void;
+
+struct InterTest {
+    state: u64;         // of the random numbers
+    failures: i32;
+    last: u8*;          // the name of the last failure printed
+}
+
+fn inter_rnd(t: InterTest*): u32 {
+    t.state ^= t.state << 13;
+    t.state ^= t.state >> 7;
+    t.state ^= t.state << 17;
+    return convert(u32, t.state >> 32);
+}
+
+fn inter_range(t: InterTest*, low: i32, high: i32): i32 {
+    return low + bits(i32, inter_rnd(t) % bits(u32, high - low + 1));
+}
+
+// Noise, smooth gradients and flat areas reach different branches (rows of a stride)
+fn inter_fill(t: InterTest*, p: u8*, stride: i32, w: i32, h: i32): void {
+    var kind = inter_range(t, 0, 3);
+    var base = inter_range(t, 0, 255);
+    var spread = kind == 0 ? 255 : kind == 1 ? 12 : kind == 2 ? 3 : 0;
+    for (var y = 0; y < h; y++) {
+        for (var x = 0; x < w; x++) {
+            var v = base + inter_range(t, -spread, spread) + (kind == 1 ? x : 0);
+            p[y * stride + x] = wrap_u8(v < 0 ? 0 : v > 255 ? 255 : v);
+        }
+    }
+}
+
+fn inter_text_length(text: u8*): usize {
+    var n: usize = 0;
+    while text[n] != 0 {
+        n++;
+    }
+    return n;
+}
+
+fn inter_write(text: u8*): void {
+    platform_write(1, text, inter_text_length(text));
+}
+
+fn inter_write_number(value: i32): void {
+    var digits: u8[12];
+    var at = 11;
+    digits[at] = 0;
+    var magnitude: u32 = value < 0 ? 0 - bits(u32, value) : bits(u32, value);
+    loop {
+        at--;
+        digits[at] = wrap_u8(bits(i32, magnitude % 10) + 48);
+        magnitude /= 10;
+        if magnitude == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        at--;
+        digits[at] = 45;
+    }
+    inter_write(&digits[at]);
+}
+
+fn inter_check(t: InterTest*, name: u8*, ok: bool, detail: i32): void {
+    if !ok {
+        t.failures++;
+        if t.last != name {
+            inter_write("FAIL ");
+            inter_write(name);
+            inter_write(" (");
+            inter_write_number(detail);
+            inter_write(")\n");
+            t.last = name;
+        }
+    }
+}
+
+fn inter_same_block(a: Pixel*, b: Pixel*, w: i32, h: i32): bool {
+    for (var y = 0; y < h; y++) {
+        for (var x = 0; x < w; x++) {
+            if a[16 * y + x] != b[16 * y + x] {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// 64-byte aligned, zeroed memory; *raw gets what to free
+fn inter_zeros(bytes: i32, raw: u8**): u8* {
+    var p = alloc(u8, convert(usize, bytes + 64));
+    fill(p, 0, convert(usize, bytes + 64));
+    *raw = p;
+    return bits(u8*, (bits(usize, p) + 63) & ~convert(usize, 63));
+}
+
+// An encoder and its two memory blocks
+struct InterEncoder {
+    enc: Encoder*;
+    persist_size: i32;
+    scratch: u8*;
+    scratch_size: i32;
+    persist_raw: u8*;   // the allocations, for free
+    scratch_raw: u8*;
+}
+
+// The motion search works on a whole encoder: 5x4 macroblocks with a random reference picture
+fn inter_encoder(): InterEncoder {
+    var param: CreateParams = default;
+    param.width = 80;
+    param.height = 64;
+    param.const_input_flag = 1;
+    var result: InterEncoder = default;
+    H264E_sizeof(&param, &result.persist_size, &result.scratch_size);
+    result.enc = bits(Encoder*, inter_zeros(result.persist_size, &result.persist_raw));
+    H264E_init(result.enc, &param);
+    result.scratch = inter_zeros(result.scratch_size, &result.scratch_raw);
+    enc_alloc_scratch(result.enc, &param, bits(usize, result.scratch));
+    result.enc.run_param.qp_min = 10;
+    result.enc.run_param.qp_max = 51;
+    return result;
+}
+
+// A luma prediction for part of a macroblock with the plain kernel
+fn inter_predict(enc: Encoder*, mv: Point, x: i32, y: i32, wh: Point, out: Pixel*): void {
+    var ref = enc.ref.yuv[0] + ((convert(i32, mv.y) >> 2) + y) * enc.ref.stride[0] + (convert(i32, mv.x) >> 2) + x;
+    plain_qpel.qpel_interpolate_luma(ref, enc.ref.stride[0], &out[16 * y + x], wh, point(mv.x & 3, mv.y & 3));
+}
+
+fn inter_new_reference(t: InterTest*, enc: Encoder*): void {
+    for (var i = 0; i < 3; i++) {
+        var w = i != 0 ? enc.frame.w >> 1 : enc.frame.w;
+        var h = i != 0 ? enc.frame.h >> 1 : enc.frame.h;
+        inter_fill(t, enc.ref.yuv[i], enc.ref.stride[i], w, h);
+        copy_borders(enc.ref.yuv[i], w, h, i != 0 ? 8 : 16);
+    }
+    fill(bits(u8*, enc.half.filled), 0, convert(usize, (enc.frame.nmbx + 2) * (HALF_PEL_ROWS / 16)) * sizeof(u16));
+    fill(bits(u8*, &enc.scratch.memo[0]), 0, sizeof(SadMemo) * 256);
+}
+
+// The motion functions of both flavors on one random picture
+fn check_inter(t: InterTest*, enc: Encoder*): void {
+    var mb = point(16, 16);
+    var inp = &enc.scratch.mb_pix_inp[0];
+    var stride = enc.ref.stride[0];
+    var c: i32[4];
+
+    inter_new_reference(t, enc);
+    rc_set_qp(enc, inter_range(t, 10, 51));
+
+    for (enc.mb.num = 0; enc.mb.num < enc.frame.nmb; enc.mb.num++) {
+        enc.mb.x = enc.mb.num % enc.frame.nmbx;
+        enc.mb.y = enc.mb.num / enc.frame.nmbx;
+        var limit = enc.frame.mv_limit;
+        var inner = enc.frame.mv_qpel_limit;
+        var whole = point(inter_range(t, limit.tl.x / 4, limit.br.x / 4) * 4, inter_range(t, limit.tl.y / 4, limit.br.y / 4) * 4);
+        var mv = point(inter_range(t, inner.tl.x, inner.br.x), inter_range(t, inner.tl.y, inner.br.y));
+
+        // The input is a noisy prediction, so that searches move and find something
+        inter_predict(enc, mv, 0, 0, mb, inp);
+        var noise = inter_range(t, 0, 12);
+        for (var i = 0; i < 256; i++) {
+            var value = convert(i32, inp[i]) + inter_range(t, -noise, noise);
+            inp[i] = wrap_u8(max(0, min(255, value)));
+        }
+
+        var sides: i32[2] = {8, 16};
+        var wh = point(sides[inter_range(t, 0, 1)], sides[inter_range(t, 0, 1)]);
+        var x = wh.x == 8 ? inter_range(t, 0, 1) * 8 : 0;
+        var y = wh.y == 8 ? inter_range(t, 0, 1) * 8 : 0;
+        var a: Pixel[256];
+        var b: Pixel[256];
+        inter_predict(enc, mv, 0, 0, mb, &a[0]);
+        predict_luma(enc, mv, x, y, wh.x, wh.y, &b[0]);
+        inter_check(t, "predict_luma", inter_same_block(&a[16 * y + x], &b[16 * y + x], wh.x, wh.y), (mv.x & 3) + (mv.y & 3) * 4);
+
+        var ref = enc.ref.yuv[0] + (convert(i32, whole.y) >> 2) * stride + (convert(i32, whole.x) >> 2);
+        var sad = plain_sad.sad_mb_8x8(ref, stride, inp, &c[0]);
+        for (var again = 0; again < 2; again++) {
+            var sads = sads_at(enc, whole.x, whole.y);
+            inter_check(t, "sads_at", block_sad(sads, 0) == c[0] && block_sad(sads, 1) == c[1] && block_sad(sads, 2) == c[2]
+                && block_sad(sads, 3) == c[3], again);
+            inter_check(t, "masked_sad", masked_sad(sads, ~convert(u64, 0)) == sad && masked_sad(sads, 0xFFFF0000) == c[1], again);
+        }
+        inter_check(t, "sad_at", sad_at(enc, whole.x, whole.y) == sad, 0);
+
+        var around: i32[4];
+        sad_neighbors(enc, whole.x, whole.y, &around[0]);
+        inter_check(t, "sad_neighbors", around[0] == plain_sad.sad_mb_8x8(ref + 1, stride, inp, &c[0])
+            && around[1] == plain_sad.sad_mb_8x8(ref - 1, stride, inp, &c[0])
+            && around[2] == plain_sad.sad_mb_8x8(ref + stride, stride, inp, &c[0])
+            && around[3] == plain_sad.sad_mb_8x8(ref - stride, stride, inp, &c[0]), 0);
+
+        // Whatever a search returns, its cost has to be that of its vector. The cost it starts from can be too high,
+        // which must not make it go round in circles.
+        for (var i = 0; i < 4; i++) {
+            var fraction: FractionalSearch;
+            var lambda: i32 = g_lambda_mv_q4[enc.rc.qp];
+            var start = clip_start(enc, whole, 0);
+            var pred = point(convert(i32, mv.x) + inter_range(t, -9, 9), convert(i32, mv.y) + inter_range(t, -9, 9));
+            var found = start;
+            var first = (i & 2) * inter_range(t, 0, 500) + masked_sad(sads_at(enc, start.x, start.y), ~convert(u64, 0))
+                + mul_lambda(bits_se(convert(i32, start.x) - pred.x) + bits_se(convert(i32, start.y) - pred.y), lambda);
+            var cost = search_macroblock(enc, &found, pred, first, &fraction, (i & 1) != 0);
+            inter_predict(enc, found, 0, 0, mb, &a[0]);
+            inter_check(t, "search_part", cost == first ? mv_equal(found, start) : cost < first && cost == plain_sad.sad_mb_8x8(&a[0], 16, inp, &c[0])
+                + mul_lambda(bits_se(convert(i32, found.x) - pred.x) + bits_se(convert(i32, found.y) - pred.y), lambda), i);
+        }
+
+        // Both chroma planes, in every partition
+        enc.mb.type = inter_range(t, -1, 3);
+        enc.ptest = &b[0];
+        for (var i = 0; i < 4; i++) {
+            enc.mb.mv[i] = mv_sub(point(inter_range(t, inner.tl.x, inner.br.x), inter_range(t, inner.tl.y, inner.br.y)),
+                point(enc.mb.x * 64, enc.mb.y * 64));
+        }
+        var type = max(enc.mb.type, 0);
+        var w = (type & 2) != 0 ? 4 : 8;
+        var h = (type & 1) != 0 ? 4 : 8;
+        interpolate_chroma_simd(enc, mb_abs_mv(enc, enc.mb.mv[0]));
+        var parts = (w == 4 ? 2 : 1) * (h == 4 ? 2 : 1);
+        for (var i = 0; i < parts; i++) {
+            var v = mb_abs_mv(enc, enc.mb.mv[i]);
+            var px = w == 4 ? (i & 1) * 4 : 0;
+            var py = w == 4 ? (i >> 1) * 4 : i * 4;
+            for (var plane = 1; plane < 3; plane++) {
+                var from = enc.ref.yuv[plane] + ((convert(i32, v.y) >> 3) + py) * enc.ref.stride[plane] + (convert(i32, v.x) >> 3) + px;
+                plain_qpel.qpel_interpolate_chroma(from, enc.ref.stride[plane], &a[16 * py + px + 8 * (plane - 1)], point(w, h),
+                    point(v.x & 7, v.y & 7));
+            }
+        }
+        inter_check(t, "interpolate_chroma", inter_same_block(&a[0], &b[0], 16, 8), enc.mb.type);
+    }
+}
+
+// The decisions of the SIMD path against the plain path
+
+fn inter_relocate(p: u8*, old_base: u8*, new_base: u8*, size: i32): u8* {
+    if p == null {
+        return null;
+    }
+    var address = bits(usize, p);
+    var old = bits(usize, old_base);
+    if address >= old && address < old + convert(usize, size) {
+        return new_base + (address - old);
+    }
+    return p;
+}
+
+// Points the pointers of enc that point into one block of the encoder into its copy
+fn inter_relocate_enc(enc: Encoder*, old_base: u8*, new_base: u8*, size: i32): void {
+    for (var i = 0; i < 3; i++) {
+        enc.dec.yuv[i] = inter_relocate(enc.dec.yuv[i], old_base, new_base, size);
+        enc.ref.yuv[i] = inter_relocate(enc.ref.yuv[i], old_base, new_base, size);
+        enc.denoise.yuv[i] = inter_relocate(enc.denoise.yuv[i], old_base, new_base, size);
+    }
+    enc.half.hor = inter_relocate(enc.half.hor, old_base, new_base, size);
+    enc.half.ver = inter_relocate(enc.half.ver, old_base, new_base, size);
+    enc.half.diag = inter_relocate(enc.half.diag, old_base, new_base, size);
+    enc.half.filled = bits(u16*, inter_relocate(bits(u8*, enc.half.filled), old_base, new_base, size));
+    enc.df.df_qp = inter_relocate(enc.df.df_qp, old_base, new_base, size);
+    enc.df.mb_type = bits(i8*, inter_relocate(bits(u8*, enc.df.mb_type), old_base, new_base, size));
+    enc.df.df_nzflag = inter_relocate(enc.df.df_nzflag, old_base, new_base, size);
+    enc.mv_pred = bits(Point*, inter_relocate(bits(u8*, enc.mv_pred), old_base, new_base, size));
+    enc.nnz = inter_relocate(enc.nnz, old_base, new_base, size);
+    enc.i4x4mode = bits(i32*, inter_relocate(bits(u8*, enc.i4x4mode), old_base, new_base, size));
+    enc.top_line = inter_relocate(enc.top_line, old_base, new_base, size);
+    enc.scratch = bits(Scratch*, inter_relocate(bits(u8*, enc.scratch), old_base, new_base, size));
+    enc.pbest = inter_relocate(enc.pbest, old_base, new_base, size);
+    enc.ptest = inter_relocate(enc.ptest, old_base, new_base, size);
+    enc.mv_before = bits(Point*, inter_relocate(bits(u8*, enc.mv_before), old_base, new_base, size));
+    enc.out = inter_relocate(enc.out, old_base, new_base, size);
+}
+
+// A copy of both blocks of an encoder, with its pointers moved into the copy. The input stays shared.
+fn inter_copy(source: InterEncoder*): InterEncoder {
+    var result = *source;
+    var persist = inter_zeros(source.persist_size, &result.persist_raw);
+    result.scratch = inter_zeros(source.scratch_size, &result.scratch_raw);
+    copy(persist, bits(u8*, source.enc), convert(usize, source.persist_size));
+    copy(result.scratch, source.scratch, convert(usize, source.scratch_size));
+    result.enc = bits(Encoder*, persist);
+    inter_relocate_enc(result.enc, bits(u8*, source.enc), persist, source.persist_size);
+    inter_relocate_enc(result.enc, source.scratch, result.scratch, source.scratch_size);
+    return result;
+}
+
+// A plausible vector in quarter pixels, sometimes missing
+fn inter_vector(t: InterTest*, missing: i32): Point {
+    if inter_range(t, 0, 99) < missing {
+        return point_from_u32(bits(u32, MV_NA));
+    }
+    var kind = inter_range(t, 0, 3);
+    if kind == 0 {
+        return point(0, 0);
+    }
+    if kind == 1 {
+        return point(inter_range(t, -8, 8), inter_range(t, -8, 8));
+    }
+    if kind == 2 {
+        return point(inter_range(t, -30, 30) * 4, inter_range(t, -15, 15) * 4);
+    }
+    return point(inter_range(t, -140, 140), inter_range(t, -70, 70));
+}
+
+// mb_encode up to mb_write, with either path
+fn inter_decide(enc: Encoder*, simd: bool): void {
+    var top = enc.top_line + 48 + enc.mb.x * 32;
+    var left = enc.top_line;
+    enc.mb.avail = mb_avail_flag(enc);
+    var avail = enc.mb.avail;
+    copy_16x16(&enc.scratch.mb_pix_inp[0], 16, mb_input_luma(enc), enc.inp.stride[0]);
+    if (avail & AVAIL_L) == 0 {
+        left = null;
+    }
+    if (avail & AVAIL_T) == 0 {
+        top = null;
+    }
+    enc.pbest = &enc.scratch.mb_pix_store[0];
+    enc.ptest = enc.pbest + 256;
+    enc.mb.type = 0;
+    enc.mb.cost = 0x7FFFFFFF;
+    if enc.slice.type == SLICE_TYPE_P {
+        if simd {
+            inter_choose_mode_simd(enc);
+        } else {
+            inter_choose_mode_plain(enc);
+        }
+        enc.mv_before[enc.mb.num] = enc.mb.mv[0];
+    }
+    if enc.mb.type >= 0 {
+        if simd {
+            intra_choose_16x16_simd(enc, left, top, avail);
+        } else {
+            intra_choose_16x16_plain(enc, left, top, avail);
+        }
+        if enc.run_param.encode_speed < 2 || enc.slice.type != SLICE_TYPE_P {
+            if simd {
+                intra_choose_4x4_simd(enc);
+            } else {
+                intra_choose_4x4_plain(enc);
+            }
+        }
+    }
+    if enc.mb.type < 5 {
+        mv_clusters_update(enc, enc.mb.mv[0]);
+    }
+    if enc.mb.type >= 5 {
+        intra_predict_chroma(enc.ptest, pix_offset(left, 16), pix_offset(top, 16), enc.mb.i16.pred_mode_luma);
+    } else if enc.mb.type >= 0 {
+        if simd {
+            interpolate_chroma_simd(enc, mb_abs_mv(enc, enc.mb.mv[0]));
+        } else {
+            interpolate_chroma_plain(enc, mb_abs_mv(enc, enc.mb.mv[0]));
+        }
+    }
+}
+
+fn inter_same_points(a: Point*, b: Point*, n: i32): bool {
+    for (var i = 0; i < n; i++) {
+        if !mv_equal(a[i], b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// What mb_write reads from the decisions, and the context they update
+fn inter_same_decisions(x: Encoder*, y: Encoder*): bool {
+    if x.mb.type != y.mb.type || x.mb.cost != y.mb.cost || x.mb.i16.pred_mode_luma != y.mb.i16.pred_mode_luma {
+        return false;
+    }
+    var type = x.mb.type;
+    if type == 5 {
+        for (var i = 0; i < 16; i++) {
+            if x.mb.i4x4_mode[i] != y.mb.i4x4_mode[i] {
+                return false;
+            }
+            // The SIMD path keeps the dequantized coefficients in registers; writing reads only qv
+            if !inter_same_block(bits(u8*, &x.scratch.qy[i].qv[0]), bits(u8*, &y.scratch.qy[i].qv[0]), 16, 2) {
+                return false;
+            }
+        }
+        if x.scratch.nz_mask != y.scratch.nz_mask {
+            return false;
+        }
+    }
+    if type < 5 {
+        var parts = type == 3 ? 4 : type == 1 || type == 2 ? 2 : 1;
+        if !inter_same_points(&x.mb.mv[0], &y.mb.mv[0], parts) {
+            return false;
+        }
+        if type >= 0 && !inter_same_points(&x.mb.mvd[0], &y.mb.mvd[0], parts) {
+            return false;
+        }
+    }
+    if !inter_same_block(x.pbest, y.pbest, 16, 16) || !inter_same_block(x.ptest, y.ptest, 16, 8) {
+        return false;
+    }
+    if !inter_same_points(&x.df.df_mv[0], &y.df.df_mv[0], 24) || !inter_same_points(&x.mv_clusters[0], &y.mv_clusters[0], 2) {
+        return false;
+    }
+    if !inter_same_points(x.mv_pred, y.mv_pred, x.frame.nmbx * 4 + 8) || !inter_same_points(x.mv_before, y.mv_before, x.frame.nmb) {
+        return false;
+    }
+    for (var row = 0; row < 16; row++) {
+        if !inter_same_block(x.dec.yuv[0] + row * x.dec.stride[0], y.dec.yuv[0] + row * y.dec.stride[0], 16, 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn check_decisions(t: InterTest*, base: InterEncoder*, input: u8*): void {
+    var enc = base.enc;
+    inter_new_reference(t, enc);
+    enc.slice.type = inter_range(t, 0, 5) == 0 ? SLICE_TYPE_I : SLICE_TYPE_P;
+    enc.rc.qp = -1;
+    rc_set_qp(enc, inter_range(t, 10, 51));
+    enc.run_param.encode_speed = inter_range(t, 0, 10);
+    enc.speed.disable_deblock = enc.run_param.encode_speed >= 8 ? 1 : 0;
+    // the input: the reference moved and changed a little, or something else
+    var dx = inter_range(t, -20, 20);
+    var dy = inter_range(t, -12, 12);
+    var noise = inter_range(t, 0, 10);
+    var other = inter_range(t, 0, 3) == 0;
+    for (var c = 0; c < 3; c++) {
+        var w = c != 0 ? enc.frame.w >> 1 : enc.frame.w;
+        var h = c != 0 ? enc.frame.h >> 1 : enc.frame.h;
+        var guard = c != 0 ? 8 : 16;
+        var plane = input + (c == 0 ? 0 : c == 1 ? enc.frame.w * enc.frame.h : enc.frame.w * enc.frame.h * 5 / 4);
+        enc.inp.yuv[c] = plane;
+        enc.inp.stride[c] = w;
+        if other {
+            inter_fill(t, plane, w, w, h);
+        } else {
+            for (var y = 0; y < h; y++) {
+                for (var x = 0; x < w; x++) {
+                    var sx = max(-guard, min(w + guard - 1, x + (c != 0 ? dx / 2 : dx)));
+                    var sy = max(-guard, min(h + guard - 1, y + (c != 0 ? dy / 2 : dy)));
+                    var v = convert(i32, enc.ref.yuv[c][sy * enc.ref.stride[c] + sx]) + inter_range(t, -noise, noise);
+                    plane[y * w + x] = wrap_u8(max(0, min(255, v)));
+                }
+            }
+        }
+    }
+    // neighbors: vectors (missing ones as MV_NA), modes and pixels; vectors of the previous picture; clusters
+    var missing = inter_range(t, 0, 2) == 0 ? 0 : inter_range(t, 5, 40);
+    for (var i = 0; i < enc.frame.nmbx * 4 + 8; i++) {
+        enc.mv_pred[i] = inter_vector(t, missing);
+    }
+    for (var i = 0; i < enc.frame.nmb; i++) {
+        enc.mv_before[i] = inter_vector(t, 0);
+    }
+    enc.mv_clusters[0] = inter_vector(t, 0);
+    enc.mv_clusters[1] = inter_vector(t, 0);
+    var modes = bits(i8*, enc.i4x4mode);
+    for (var i = 0; i < enc.frame.nmbx * 4 + 4; i++) {
+        modes[i] = wrap_i8(inter_range(t, -1, 8));
+    }
+    inter_fill(t, enc.top_line, enc.frame.nmbx * 32 + 32 + 16, enc.frame.nmbx * 32 + 32 + 16, 1);
+    enc.slice.start_mb_num = 0;
+    for (enc.mb.num = 0; enc.mb.num < enc.frame.nmb; enc.mb.num++) {
+        enc.mb.x = enc.mb.num % enc.frame.nmbx;
+        enc.mb.y = enc.mb.num / enc.frame.nmbx;
+        var plain = inter_copy(base);
+        var simd = inter_copy(base);
+        inter_decide(plain.enc, false);
+        inter_decide(simd.enc, true);
+        inter_check(t, "decisions", inter_same_decisions(plain.enc, simd.enc), enc.run_param.encode_speed);
+        free(plain.persist_raw);
+        free(plain.scratch_raw);
+        free(simd.persist_raw);
+        free(simd.scratch_raw);
+    }
+}
+
+fn inter_report(failures: i32): i32 {
+    if failures != 0 {
+        inter_write_number(failures);
+        inter_write(" mismatches\n");
+    } else {
+        inter_write("all motion functions match\n");
+    }
+    return failures;
+}
+
+// Runs check_inter and check_decisions the given number of times and returns the number of mismatches.
+fn inter_test_main(inter_rounds: i32, decision_rounds: i32): i32 {
+    var t: InterTest = default;
+    t.state = 11400714819323198485;     // 0x9E3779B97F4A7C15
+    var encoder = inter_encoder();
+    for (var round = 0; round < inter_rounds; round++) {
+        check_inter(&t, encoder.enc);
+    }
+    var input_raw: u8* = null;
+    var input = inter_zeros(encoder.enc.frame.w * encoder.enc.frame.h * 3 / 2, &input_raw);
+    for (var round = 0; round < decision_rounds; round++) {
+        check_decisions(&t, &encoder, input);
+    }
+    free(input_raw);
+    free(encoder.persist_raw);
+    free(encoder.scratch_raw);
+    return inter_report(t.failures);
+}
+
+if inter_test_main(300, 100) != 0 {
+    guest_exit(1);
+}

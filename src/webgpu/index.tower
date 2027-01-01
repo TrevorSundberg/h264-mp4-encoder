@@ -1,0 +1,212 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The backend "webgpu", dist/h264-mp4-encoder.webgpu.min.js. Pages and apps load it next to the library.
+import tower;
+import library.js;
+import .api.js_helpers;
+import .api.encoders;
+import library.float_math;
+import device;
+import encoder;
+import rate;
+
+struct WebGpuEncoder {
+    encoder: Encoder*;
+    control: RateControl*;
+    on_frame: JsValue;
+    on_failure: JsValue;
+    added: f64;
+    is_destroyed: bool;
+    /** The frames in order: each waits for the one before. */
+    last: JsValue;
+    /** Frames that still use this record; it is freed when there are none after destroy(). */
+    holds: u32;
+}
+
+fn webgpu_release(state: WebGpuEncoder*): void {
+    if !state.is_destroyed || state.holds != 0 { return; }
+    rate_control_free(state.control);
+    state.on_frame.release();
+    state.on_failure.release();
+    state.last.release();
+    free(state);
+}
+
+/** The quantizer of a frame: of the rate control with a bitrate, else the one asked for. */
+struct Choice {
+    control: RateControl*;
+    kbps: f64;
+    frame_rate: f64;
+    quantization_parameter: f64;
+}
+
+fn choose_quantizer(context: usize, is_key: bool): i32 {
+    var choice = bits(Choice*, context);
+    if choice.kbps != 0.0 { return rate_control_next(choice.control, is_key, choice.kbps, choice.frame_rate); }
+    return to_i32(choice.quantization_parameter);
+}
+
+/** A frame between add() and onFrame. */
+struct Delivery {
+    state: WebGpuEncoder*;
+    encoded: JsValue;
+    index: f64;
+    kbps: f64;
+}
+
+fn delivery_end(delivery: Delivery*): void {
+    var state = delivery.state;
+    delivery.encoded.release();
+    free(delivery);
+    state.holds--;
+    webgpu_release(state);
+}
+
+fn delivered(context: usize, frame: JsValue): JsValue {
+    var delivery = bits(Delivery*, context);
+    var state = delivery.state;
+    if !state.is_destroyed {
+        var data = frame.get("data");
+        var is_key = frame.get("isKey").truthy();
+        if delivery.kbps != 0.0 { rate_control_done(state.control, data.get_number("length") * 8.0); }
+        var message = js_object();
+        message.set_number("index", delivery.index);
+        message.set("data", data);
+        message.set_bool("isKey", is_key);
+        message.set("sets", is_key ? state.encoder.parameter_sets : js_undefined());
+        var result = state.on_frame.invoke1(message);
+        delivery_end(delivery);
+        return result.failed() ? result : js_undefined();
+    }
+    delivery_end(delivery);
+    return js_undefined();
+}
+
+fn delivery_failed(context: usize, error: JsValue): JsValue {
+    delivery_end(bits(Delivery*, context));
+    return js_throw(error);
+}
+
+/** The frame before this one is done: wait for this one (`await encoded`). */
+fn deliver(context: usize, value: JsValue): JsValue {
+    var delivery = bits(Delivery*, context);
+    return delivery.encoded.then(delivered, delivery_failed, context);
+}
+
+fn webgpu_add(context: usize, picture: JsValue, rate: JsValue, unused: JsValue): JsValue {
+    var state = bits(WebGpuEncoder*, encoder_state(context_id(context)));
+    if state == null { return js_throw_error(JsErrorKind.Error, "The encoder was destroyed"); }
+    var choice: Choice = {control: state.control, kbps: rate.get_number("kbps"), frame_rate: rate.get_number("frameRate"),
+        quantization_parameter: rate.get_number("quantizationParameter")};
+    if js_pending() { return js_failed(); }
+    var encoded = shader_encode(state.encoder, picture, {choose: choose_quantizer, context: bits(usize, &choice)});
+    if encoded.failed() { return encoded; }
+    var delivery = alloc(Delivery, 1);
+    if delivery == null { return js_throw_error(JsErrorKind.Error, "Out of memory"); }
+    *delivery = {state: state, encoded: encoded.dup().keep(), index: state.added, kbps: choice.kbps};
+    state.added += 1.0;
+    ignore_rejection(encoded); // Handled below, once it is its turn.
+    state.holds++;
+    var last = state.last.then(deliver, delivery_failed, bits(usize, delivery));
+    state.last.release();
+    state.last = last.keep();
+    last.call1("catch", state.on_failure);
+    return js_undefined();
+}
+
+fn webgpu_destroy(context: usize, unused: JsValue): JsValue {
+    var state = bits(WebGpuEncoder*, encoder_state(context_id(context)));
+    if state == null { return js_undefined(); }
+    // Stop further method calls now. Outstanding deliveries still hold the state until delivery_end.
+    encoder_close(context_id(context));
+    state.is_destroyed = true;
+    state.encoder.shared.listeners.call1("delete", state.on_failure);
+    shader_encoder_destroy(state.encoder);
+    webgpu_release(state);
+    return js_undefined();
+}
+
+struct Starting {
+    settings: JsValue;
+    delay: u32;
+    on_frame: JsValue;
+    on_failure: JsValue;
+    width: u32;
+    height: u32;
+    group_of_pictures: u32;
+    pixels: f64;
+}
+
+fn starting_done(context: usize, value: JsValue): JsValue {
+    var starting = bits(Starting*, context);
+    starting.settings.release();
+    starting.on_frame.release();
+    starting.on_failure.release();
+    free(starting);
+    return value;
+}
+
+fn starting_failed(context: usize, error: JsValue): JsValue {
+    starting_done(context, js_undefined());
+    return js_throw(error);
+}
+
+fn started_encoder(context: usize, e: Encoder*): JsValue {
+    var starting = bits(Starting*, context);
+    var shared = e.shared;
+    if !shared.lost.is_undefined() {
+        var lost = shared.lost.dup();
+        shader_encoder_destroy(e);
+        return js_throw(lost);
+    }
+    var control = rate_control_create(starting.pixels, starting.group_of_pictures, starting.delay);
+    var state = alloc(WebGpuEncoder, 1);
+    var id: u32 = 0;
+    if control != null && state != null { id = encoder_open(bits(usize, state)); }
+    if id == 0 {
+        rate_control_free(control);
+        free(state);
+        shader_encoder_destroy(e);
+        return js_throw_error(JsErrorKind.Error, "Out of memory");
+    }
+    var self = encoder_context(id, 0);
+    *state = {encoder: e, control: control, on_frame: starting.on_frame.dup().keep(),
+        on_failure: starting.on_failure.dup().keep(), added: 0.0, is_destroyed: false,
+        last: js_resolved(js_undefined()).keep(), holds: 0};
+    var object = js_object();
+    if js_pending() || shared.listeners.call1("add", state.on_failure).failed()
+        || !object.put("add", js_function3(webgpu_add, self))
+        || !object.put("destroy", js_function(webgpu_destroy, self)) {
+        var error = js_exception();
+        webgpu_destroy(self, js_undefined());
+        return js_throw(error);
+    }
+    return object;
+}
+
+fn started_device(context: usize, record: JsValue): JsValue {
+    var starting = bits(Starting*, context);
+    var shared = shared_device_of(record);
+    if shared == null { return js_throw(record.get("lost")); }
+    return shader_encoder_start(shared, starting.width, starting.height, starting.settings, started_encoder, context);
+}
+
+/**
+ * Starts the backend: a promise of { add(picture, rate), destroy() }. `on_frame` gets the frames
+ * { index, data, isKey, sets } in order, and `on_failure` the reason when one fails or the device is lost.
+ * `delay` is how many frames the caller lets wait at a time.
+ */
+fn create_webgpu_encoder(settings: JsValue, delay: f64, on_frame: JsValue, on_failure: JsValue): JsValue {
+    var width = settings.get_number("width");
+    var height = settings.get_number("height");
+    var group_of_pictures = settings.get_number("groupOfPictures");
+    var starting = alloc(Starting, 1);
+    if starting == null { return js_rejected(js_error(JsErrorKind.Error, "Out of memory")); }
+    var w = u32_trunc_sat_f64(width);
+    var h = u32_trunc_sat_f64(height);
+    // The size of the video: H.264 has one color for each 2x2 pixels, so its sizes are even.
+    *starting = {settings: settings.dup().keep(), delay: u32_trunc_sat_f64(delay), on_frame: on_frame.dup().keep(),
+        on_failure: on_failure.dup().keep(), width: w, height: h, group_of_pictures: u32_trunc_sat_f64(group_of_pictures),
+        pixels: convert(f64, w + (w & 1)) * convert(f64, h + (h & 1))};
+    return open_device().then(started_device, null, bits(usize, starting)).then(starting_done, starting_failed, bits(usize, starting));
+}

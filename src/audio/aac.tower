@@ -1,0 +1,2099 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// An AAC-LC encoder (ISO/IEC 14496-3).
+//
+// A model of hearing gives every band of every frame a weight: how much an error there is heard. It comes from the
+// loudness of the band and its neighbors, from how tonal the band is, and from how the sound changes within the
+// window, as noise is spread over all of it. The weights also decide between one long and eight short blocks, between
+// left and right and half their sum and difference, and whether a filter should shape the noise in time (TNS), or
+// noise may take the place of a band (PNS): whatever needs the fewest bits for the same audible error.
+//
+// Then one number, lambda, says how much error a bit is worth. For a given lambda, dynamic programming finds the
+// scalefactors with the smallest sum of weighted errors and bits, with coefficients that are quantized as a trial, and
+// the codebooks after that. Lambda follows the loudness of the sound slowly, so that the quality stays even. The
+// reservoir of bits that the format has takes up the difference, and only where it does not suffice is lambda searched
+// for a single frame.
+//
+// Spectra have a full scale of 1 for a sample of 1, as they come from mdct_forward. The format has 16 bits and
+// another factor of 2, so the step of 1 belongs to the scalefactor SCALE_ONE.
+//
+// The numbers in the tables of the standard are those of ISO/IEC 14496-3, read from the tables of vo-aacenc (Apache
+// License 2.0) and stored in another form, see THIRD_PARTY_LICENSES.md.
+//
+// The bytes of a packet depend on the order and the precision of the floating-point operations. The build without SIMD
+// gives the same bytes, as a vector's four lanes are calculated and summed in the same order there.
+import tower;
+import library.optimization;
+import library.simd128;
+import library.bit_writer;
+import library.c_integers;
+import library.float_math;
+import library.trigonometry;
+import common;
+import library.mdct;
+
+var AacFrame: u32 = 1024; // Samples per channel and packet
+
+var Long: u32 = 1024;
+var Short: u32 = 128;
+var Windows: u32 = 8;
+var MaxLongBands: u32 = 52;  // One more than there are, for the end of the last and SIMD
+var MaxShortBands: u32 = 16; // The same, for SIMD
+var MaxUnits: u32 = 128;     // Windows * MaxShortBands
+var Books: u32 = 12;
+var MaxCodeLength: u32 = 19;
+var MaxOrder: u32 = 12;
+var NoiseBook: u32 = 13;
+var AllBooks: u32 = 14;
+var Slots: u32 = 24;         // Short spectra that are known of the past and the future, 8 for each frame
+var Scales: u32 = 32;        // Trials that are kept for each unit
+var ScaleOne: i32 = 164;     // The scalefactor whose step is 1
+var Unusable: u32 = 1048576; // The bits of a book that does not have the values (1 << 20)
+var Never: u32 = 64;         // The same for a single code: more bits than any has
+
+// Shapes of the window. Between long and short blocks there is one with a short half.
+enum Sequence: u32 { OnlyLong, LongStart, EightShort, LongStop }
+var Sequences: u32 = 4;
+
+// Kinds of elements
+enum ElementKind: u32 { Single = 0, Pair = 1, LowFrequencies = 3, End = 7 }
+
+// ---------------------------------------------------------------------------------------
+// Tables of the standard
+// ---------------------------------------------------------------------------------------
+
+// The Huffman codes are canonical: among the symbols in the order of their codes, no code is shorter
+// than the one before, and each is the next free one. So the number of codes of every length and that
+// order are all there is to store. The last book is the one of the scalefactors.
+var code_counts: u8[19][12] = {
+    {1, 0, 0, 0, 8, 0, 24, 0, 24, 8, 16, 0, 0, 0, 0, 0, 0, 0, 0}, // 1
+    {0, 0, 1, 1, 7, 24, 15, 19, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {1, 0, 0, 4, 2, 6, 3, 5, 15, 15, 8, 9, 3, 3, 5, 2, 0, 0, 0},
+    {0, 0, 0, 10, 6, 0, 9, 21, 8, 14, 11, 2, 0, 0, 0, 0, 0, 0, 0},
+    {1, 0, 0, 4, 4, 0, 4, 12, 12, 12, 18, 10, 4, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 9, 0, 16, 13, 8, 23, 8, 4, 0, 0, 0, 0, 0, 0, 0, 0},
+    {1, 0, 2, 1, 0, 4, 5, 10, 14, 15, 8, 4, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 1, 5, 7, 10, 14, 15, 8, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {1, 0, 2, 1, 0, 4, 3, 8, 11, 20, 31, 38, 32, 14, 4, 0, 0, 0, 0},
+    {0, 0, 0, 3, 8, 14, 17, 25, 31, 41, 22, 8, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 2, 6, 7, 16, 59, 55, 95, 43, 6, 0, 0, 0, 0, 0, 0, 0}, // 11
+    {1, 0, 1, 3, 2, 4, 3, 5, 4, 6, 6, 6, 5, 8, 4, 7, 3, 7, 46}, // Scalefactors
+};
+
+// Books 1 to 10 and that of the scalefactors, one after the other.
+var code_order: u8[1073] = {
+    // Book 1
+    40, 67, 13, 39, 49, 41, 37, 43, 31, 58, 22, 38, 46, 34, 42, 76, 36, 4, 28, 64, 48, 16, 44, 70, 32, 52, 50,
+    10, 68, 12, 66, 14, 30, 73, 19, 61, 51, 47, 35, 33, 55, 65, 45, 25, 15, 7, 29, 59, 57, 21, 1, 27, 53, 69,
+    77, 23, 79, 5, 9, 75, 63, 11, 3, 17, 71, 60, 20, 24, 56, 80, 8, 72, 6, 0, 74, 62, 26, 18, 2, 54, 78,
+    // Book 2
+    40, 67, 13, 41, 37, 39, 31, 43, 49, 34, 22, 46, 42, 48, 38, 12, 58, 64, 4, 36, 70, 68, 32, 16, 50, 28, 14,
+    30, 10, 76, 52, 44, 66, 47, 65, 19, 33, 61, 75, 71, 25, 29, 79, 15, 1, 11, 55, 73, 59, 21, 7, 17, 5, 3, 27,
+    69, 63, 45, 53, 23, 9, 51, 57, 35, 77, 60, 20, 56, 0, 24, 26, 80, 6, 62, 18, 8, 72, 54, 2, 74, 78,
+    // Book 3
+    0, 27, 1, 9, 3, 36, 4, 12, 10, 30, 13, 28, 39, 40, 31, 37, 54, 2, 5, 63, 48, 7, 16, 45, 14, 66, 6, 21, 15,
+    18, 11, 57, 49, 22, 42, 43, 46, 33, 34, 19, 67, 41, 64, 32, 8, 17, 75, 51, 29, 55, 25, 72, 52, 38, 58, 44,
+    76, 24, 23, 35, 73, 69, 78, 26, 79, 70, 50, 53, 20, 60, 47, 61, 68, 65, 80, 77, 71, 59, 56, 74, 62,
+    // Book 4
+    40, 13, 37, 39, 31, 27, 36, 0, 4, 30, 28, 12, 1, 10, 3, 9, 67, 43, 49, 41, 66, 64, 48, 58, 16, 14, 42, 22,
+    32, 46, 38, 34, 63, 57, 45, 55, 11, 21, 5, 15, 19, 29, 7, 33, 54, 2, 18, 6, 52, 76, 70, 44, 50, 68, 51, 75,
+    69, 25, 17, 73, 23, 61, 35, 79, 47, 59, 65, 53, 71, 77, 24, 72, 8, 60, 20, 56, 80, 26, 78, 74, 62,
+    // Book 5
+    40, 31, 49, 41, 39, 48, 32, 30, 50, 22, 42, 58, 38, 21, 59, 29, 51, 23, 57, 33, 47, 13, 67, 37, 43, 12, 52,
+    68, 28, 14, 66, 46, 34, 24, 60, 20, 56, 11, 65, 25, 55, 69, 61, 15, 19, 36, 4, 77, 76, 3, 44, 75, 27, 53,
+    35, 5, 45, 64, 10, 16, 26, 2, 78, 54, 62, 70, 6, 18, 74, 63, 1, 7, 71, 17, 79, 73, 9, 72, 8, 80, 0,
+    // Book 6
+    40, 49, 39, 41, 31, 50, 32, 48, 30, 57, 59, 23, 21, 22, 33, 58, 47, 51, 38, 29, 42, 56, 24, 20, 60, 14, 68,
+    66, 34, 12, 52, 46, 28, 67, 13, 37, 43, 69, 11, 25, 61, 65, 55, 19, 15, 70, 64, 10, 16, 45, 27, 77, 5, 3,
+    53, 75, 35, 36, 6, 2, 62, 18, 4, 78, 74, 26, 76, 54, 44, 9, 17, 63, 73, 71, 79, 7, 1, 80, 8, 0, 72,
+    // Book 7
+    0, 8, 1, 9, 17, 10, 16, 2, 25, 11, 18, 24, 3, 19, 26, 12, 33, 13, 41, 27, 20, 4, 32, 34, 21, 42, 5, 49, 40,
+    14, 35, 29, 28, 43, 22, 50, 15, 30, 6, 48, 36, 57, 37, 58, 44, 51, 23, 59, 52, 45, 38, 31, 56, 7, 53, 46,
+    60, 39, 47, 61, 62, 54, 55, 63,
+    // Book 8
+    9, 17, 8, 10, 1, 18, 0, 16, 2, 25, 11, 26, 19, 27, 33, 12, 34, 20, 24, 3, 35, 28, 42, 41, 21, 13, 43, 29,
+    36, 44, 4, 37, 32, 22, 50, 49, 14, 30, 51, 45, 40, 52, 5, 38, 57, 58, 23, 53, 59, 15, 46, 31, 54, 60, 48,
+    39, 6, 61, 62, 55, 47, 56, 7, 63,
+    // Book 9
+    0, 13, 1, 14, 27, 15, 26, 2, 40, 28, 16, 39, 3, 29, 41, 17, 53, 30, 18, 54, 42, 4, 52, 66, 31, 19, 43, 67,
+    79, 55, 5, 32, 65, 20, 44, 21, 105, 56, 68, 80, 92, 6, 106, 34, 45, 33, 57, 118, 22, 93, 78, 69, 81, 107,
+    7, 119, 47, 58, 46, 8, 131, 82, 35, 70, 104, 91, 94, 132, 120, 108, 23, 95, 83, 71, 60, 59, 48, 144, 73,
+    117, 109, 133, 36, 9, 145, 121, 84, 157, 61, 110, 24, 122, 134, 72, 96, 37, 25, 158, 146, 49, 74, 85, 111,
+    147, 10, 97, 159, 130, 135, 62, 86, 38, 123, 124, 63, 143, 87, 50, 75, 112, 99, 161, 51, 148, 98, 160,
+    149, 136, 64, 100, 76, 11, 162, 88, 156, 137, 77, 101, 125, 12, 150, 113, 126, 138, 102, 163, 89, 115,
+    151, 103, 90, 114, 139, 116, 127, 128, 129, 141, 165, 140, 152, 164, 153, 166, 167, 142, 154, 155, 168,
+    // Book 10
+    14, 15, 27, 28, 13, 1, 16, 41, 40, 29, 42, 26, 2, 30, 54, 17, 53, 0, 55, 43, 39, 3, 56, 31, 67, 18, 66, 68,
+    44, 69, 57, 80, 32, 81, 52, 79, 4, 19, 45, 70, 82, 58, 83, 93, 46, 33, 71, 106, 94, 65, 92, 5, 105, 20,
+    107, 95, 59, 34, 84, 96, 21, 47, 108, 60, 72, 109, 73, 97, 85, 119, 78, 86, 120, 48, 118, 35, 6, 110, 121,
+    61, 132, 22, 98, 111, 122, 99, 133, 74, 134, 36, 131, 49, 123, 87, 104, 62, 91, 145, 100, 146, 136, 23,
+    144, 124, 7, 112, 135, 50, 75, 113, 148, 8, 147, 37, 101, 88, 137, 63, 24, 158, 125, 159, 149, 76, 160,
+    150, 161, 51, 89, 117, 138, 130, 157, 9, 64, 126, 162, 38, 114, 127, 25, 151, 163, 102, 77, 90, 139, 115,
+    164, 10, 103, 143, 140, 152, 153, 11, 154, 128, 141, 156, 116, 165, 142, 129, 155, 167, 12, 166, 168,
+    // Scalefactors
+    60, 59, 61, 58, 62, 57, 63, 56, 64, 55, 65, 66, 54, 67, 53, 68, 52, 69, 51, 70, 50, 49, 71, 72, 48, 73, 47,
+    74, 46, 76, 75, 77, 78, 45, 43, 44, 79, 42, 41, 80, 40, 81, 39, 82, 38, 83, 37, 35, 85, 33, 36, 34, 84, 32,
+    87, 89, 30, 31, 86, 29, 26, 27, 28, 24, 88, 25, 22, 23, 90, 21, 19, 3, 1, 2, 0, 98, 99, 100, 101, 102, 117,
+    97, 91, 92, 93, 94, 95, 96, 104, 111, 112, 113, 114, 115, 116, 110, 105, 106, 107, 108, 109, 118, 6, 8, 9,
+    10, 5, 103, 120, 119, 4, 7, 15, 16, 18, 20, 17, 11, 12, 14, 13,
+};
+
+var code_order_11: u16[289] = {
+    0, 18, 288, 17, 1, 35, 19, 36, 20, 52, 53, 34, 37, 2, 54, 69, 21, 70, 38, 71, 55, 51, 3, 86, 87, 39, 72,
+    22, 88, 56, 89, 73, 104, 40, 103, 105, 57, 23, 84, 67, 277, 275, 276, 106, 278, 68, 74, 4, 50, 90, 101,
+    279, 274, 280, 41, 121, 58, 107, 91, 118, 282, 122, 120, 281, 135, 33, 24, 75, 283, 123, 284, 152, 273,
+    108, 169, 42, 92, 186, 285, 139, 138, 59, 85, 286, 203, 124, 76, 109, 125, 5, 140, 287, 220, 25, 137, 254,
+    93, 237, 60, 141, 126, 43, 142, 155, 156, 271, 77, 110, 102, 157, 94, 143, 127, 26, 173, 6, 172, 154, 158,
+    78, 44, 159, 61, 111, 174, 144, 175, 160, 190, 27, 119, 176, 128, 62, 95, 171, 79, 189, 223, 112, 224, 45,
+    272, 96, 192, 191, 161, 129, 145, 16, 81, 7, 64, 193, 222, 225, 207, 47, 226, 146, 113, 178, 177, 240, 208,
+    28, 80, 188, 63, 30, 206, 130, 65, 97, 98, 242, 82, 194, 241, 209, 227, 210, 136, 195, 46, 162, 243, 115,
+    180, 257, 147, 163, 244, 179, 99, 196, 239, 48, 114, 29, 229, 8, 228, 131, 211, 132, 258, 205, 116, 49,
+    260, 259, 31, 164, 83, 245, 149, 230, 148, 100, 66, 181, 197, 212, 261, 262, 150, 256, 133, 153, 9, 166,
+    165, 213, 246, 183, 247, 214, 117, 134, 167, 263, 198, 201, 32, 182, 184, 232, 231, 200, 199, 151, 249,
+    233, 217, 264, 248, 170, 215, 168, 10, 216, 187, 218, 185, 234, 13, 250, 265, 266, 202, 251, 221, 11, 235,
+    267, 268, 219, 238, 252, 236, 204, 253, 14, 12, 269, 255, 15, 270,
+};
+
+// Widths of the scalefactor bands in units of 4 coefficients, one set after the other. Zeros end a set.
+var long_widths: u8[325] = {
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 4, 4, 6, 7, 9, 11, 16, 16, 16, 16, 16,
+    16, 16, 16, 16, 16, 16, 0,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 6, 6, 7, 9, 10, 10, 10, 10, 10, 10,
+    10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 0,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 24, 0,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 0,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 5, 5, 6, 6, 7, 7, 8, 9, 9,
+    10, 11, 12, 13, 13, 16, 16, 16, 16, 16, 0,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 6, 6, 7, 7, 8, 9, 10, 10, 11,
+    12, 13, 14, 15, 16, 16, 16, 0,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 7, 7, 8, 9, 9, 10, 11, 12, 13,
+    14, 15, 16, 20, 0,
+};
+
+var short_widths: u8[76] = {
+    1, 1, 1, 1, 1, 1, 2, 2, 2, 4, 7, 9, 0,
+    1, 1, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 0,
+    1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 3, 3, 4, 4, 5, 0,
+    1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 3, 3, 4, 5, 5, 0,
+    1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 4, 5, 5, 0,
+};
+
+// The model of hearing
+var UnderNoise: f32 = 7.0;    // Decibels by which a noise may be louder than an error that it hides
+var UnderTone: f32 = 17.0;    // The same for a tone
+var UnderAny: f32 = 10.0;     // The same in short blocks, which cannot tell
+var SlopeUp: f32 = 14.0;      // Decibels per Bark by which a sound hides less of what is higher,
+var SlopeDown: f32 = 27.0;    // and of what is lower
+var Decay: f32 = 4.0;         // Decibels per 128 samples at 48 kHz by which it hides less of what comes later,
+var Rise: f32 = 12.0;         // and of what came before
+var UnrestPower: f32 = 0.6;   // How much it matters that the sound changes within a window
+var QuietMargin: f32 = 10.0;  // Decibels below the threshold of hearing at which nothing is heard,
+var QuietLimit: f32 = 20.0;   // and the largest threshold, as someone may turn up the volume
+var MidShare: f32 = 1.5;      // How much the sum
+var SideShare: f32 = 0.3;     // and the difference of two channels matter, compared to the channels
+
+// Decisions
+var ShortBias: f32 = 0.85;    // Short blocks have to need this much less.
+var FilterGain: f32 = 40.0;   // Bits that a filter has to save
+var NoiseFrom: f32 = 6000.0;  // Lowest frequency at which noise may take the place of a band
+var NoisePrice: f32 = 0.3;    // How bad that is, compared to an error of the same loudness
+var KbdAlpha: f64 = 4.0;      // The shape of that window, as the format has it
+var KbdTonality: f32 = 0.15;  // The least mean tonality at which the KBD window is tried
+
+// Quantization
+var Rounding: f32 = 0.40;     // Values are rounded up from 0.6 on, as small ones are more frequent.
+var HolePrice: f32 = 1.3;     // How bad it is to leave out a band, compared to an error of the same loudness
+var DoubtLow: f32 = 0.35;     // Between these fractions both neighbors are tried.
+var DoubtHigh: f32 = 0.70;
+var DoubtPrice: f32 = 1.2;    // What a bit is worth there, compared to lambda
+var Trials: i32 = 8;          // Scalefactors that are tried in each band,
+var TrialsBelow: i32 = 3;     // and how many of them are below the expected one
+
+// Rate control. Levels are the binary logarithm of lambda.
+var Reservoir: f32 = 4.0;     // Size in frames, if the format allows as much
+var Drain: f32 = 0.6;         // The part of it that one frame may take
+var Pull: f32 = 4.0;          // Difference in level between a full and an empty reservoir
+var Push: f32 = 0.15;         // How fast the level learns
+var Lowest: f32 = -13.0;      // More accuracy than this is of no use.
+var Highest: f32 = 30.0;
+
+// Which set of band widths each of the 13 sample rates uses, and the bands that TNS may reach.
+var sample_rates: u32[13] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350};
+var long_set: u8[13] = {0, 0, 1, 2, 2, 3, 4, 4, 5, 5, 5, 6, 6};
+var filter_bands: u8[13] = {31, 31, 34, 40, 42, 51, 46, 46, 42, 42, 42, 39, 39};
+var short_set: u8[13] = {0, 0, 0, 1, 1, 1, 2, 2, 3, 3, 3, 4, 4};
+
+// Every function is compiled for size (OptimizeMinSize): every user downloads this file, and unrolled loops would make
+// it half as large again but little faster.
+
+[optimize(OptimizeMinSize | OptimizeAlwaysInline)] fn lesser(a: f32, b: f32): f32 { return a < b ? a : b; }
+[optimize(OptimizeMinSize | OptimizeAlwaysInline)] fn greater(a: f32, b: f32): f32 { return a > b ? a : b; }
+
+// Four numbers at a time, with SIMD or without: the operations on a v128 of library.simd128 are single wasm SIMD
+// instructions in simd.wasm and lane by lane code in scalar.wasm, with the same results.
+[optimize(OptimizeMinSize | OptimizeAlwaysInline)] fn sum4(v: v128): f32 {
+    return f32x4_extract_lane(v, 0) + f32x4_extract_lane(v, 1) + f32x4_extract_lane(v, 2) + f32x4_extract_lane(v, 3);
+}
+
+// lesser and greater of each lane, one instruction each: pmin(b, a) is a < b ? a : b, and pmax(b, a) is b < a ? a : b.
+[optimize(OptimizeMinSize | OptimizeAlwaysInline)] fn smaller4(a: v128, b: v128): v128 { return f32x4_pmin(b, a); }
+[optimize(OptimizeMinSize | OptimizeAlwaysInline)] fn larger4(a: v128, b: v128): v128 { return f32x4_pmax(b, a); }
+
+// Off by less than 0.0002
+[optimize(OptimizeMinSize | OptimizeAlwaysInline)] fn log2_4(x: v128): v128 {
+    var m = f32x4_sub(v128_or(v128_and(x, i32x4_splat(0x7fffff)), i32x4_splat(0x3f800000)), f32x4_splat(1.0));
+    var exponent = f32x4_convert_i32x4(i32x4_sub(i32x4_shr(x, 23), i32x4_splat(127)));
+    var p = f32x4_add(f32x4_splat(0.3211889), f32x4_mul(m, f32x4_splat(-0.0821307)));
+    p = f32x4_add(f32x4_splat(-0.6777840), f32x4_mul(m, p));
+    p = f32x4_add(f32x4_splat(1.4387257), f32x4_mul(m, p));
+    return f32x4_add(exponent, f32x4_mul(m, p));
+}
+
+// log2_4 of one number, with the same operations.
+[optimize(OptimizeMinSize | OptimizeAlwaysInline)] fn log2_1(x: f32): f32 {
+    var word = bits(i32, x);
+    var m = bits(f32, (word & 0x7fffff) | 0x3f800000) - 1.0;
+    var exponent = convert(f32, (word >> 23) - 127);
+    return exponent + m * (1.4387257 + m * (-0.6777840 + m * (0.3211889 + m * -0.0821307)));
+}
+
+[optimize(OptimizeMinSize)] fn two_to_whole(exponent: i32): f32 { return bits(f32, bits(u32, exponent + 127) << 23); }
+
+[optimize(OptimizeMinSize)] fn exp2_1(value: f32): f32 {
+    var x = value < -126.0 ? -126.0 : value > 127.0 ? 127.0 : value;
+    var whole = f32_floor(x);
+    var f = x - whole;
+    var power = 1.0 + f * (0.6930175 + f * (0.2414487 + f * (0.0519480 + f * 0.0135817)));
+    return two_to_whole(i32_trunc_sat_f32(whole)) * power;
+}
+
+// Exactly rounded, as the decoder has the same steps.
+[optimize(OptimizeMinSize)] fn two_to_sixteenths(exponent: i32): f32 {
+    var value = convert(f64, two_to_whole(exponent >> 4));
+    for (var i = bits(u32, exponent & 15); i != 0; i--) {
+        value *= 1.04427378242741384032;
+    }
+    return convert(f32, value);
+}
+
+[optimize(OptimizeMinSize)] fn decibels(db: f32): f32 { return exp2_1(db * 0.33219281); }
+
+// How far up the cochlea a frequency in Hertz is heard (Traunmueller)
+[optimize(OptimizeMinSize)] fn bark(f: f32): f32 {
+    var z = 26.81 * f / (1960.0 + f) - 0.53;
+    return z > 20.1 ? z + 0.22 * (z - 20.1) : z < 2.0 ? z + 0.15 * (2.0 - z) : z;
+}
+
+// The coefficients that share a scalefactor: a band, of all windows in the group if the blocks are short
+struct Unit {
+    start: u32;
+    size: u32;
+    group: u32;
+    band: u32;
+    weight: f32;
+    energy: f32;   // Sum of squares
+    peak: f32;     // Largest of power34
+    center: f32;   // The scalefactor that is about best for a lambda of 1
+    lowest: i32;   // Those that are of use
+    highest: i32;
+    base: i32;     // The one of the first trial that is kept, or -1
+    scale: i32;    // The chosen one, or -1 if there is none
+    noise: i32;    // The loudness if noise takes the place of the coefficients
+    book: u8;
+    is_noise: bool;
+}
+
+struct Channel {
+    samples: f32[3 * Long];
+    ahead: f32[Long][2];             // Spectra of this frame and the next with the usual window
+    slots: f32[Short][Slots];        // Short spectra. Those of this frame are 4 to 11.
+    x: f32[Long];                    // What is coded,
+    power34: f32[Long];              // and the same to the power of 3 / 4
+    q: i16[Long];                    // The same, quantized
+    units: Unit[MaxUnits];
+    distortion: f32[Scales][MaxUnits]; // The trials. -1 if there was none.
+    trial_bits: u16[Scales][MaxUnits];
+}
+
+// What is known of a channel, or of half the sum or difference of two
+struct Signal {
+    mask: f32[MaxLongBands][2];      // The power of errors that are about to be heard, in this frame and the next
+    tonality: f32[MaxLongBands][2];  // From 0 for noise to 1 for tones
+    time: f32[MaxShortBands][Slots]; // The mask of each short spectrum
+}
+
+// A prediction of each coefficient from those below it. It shapes the noise in time like the sound itself.
+struct Filter {
+    order: u32; // 0 if there is none,
+    start: u32; // and the first band
+    index: i32[MaxOrder];
+}
+
+// One or two channels that are coded together
+struct Element {
+    kind: ElementKind;
+    tag: u32;
+    channels: u32;
+    first: u32;
+    sequence: Sequence;
+    next_short: bool;
+    shape: u32;      // Of the second half of the window. 1 is KBD.
+    last_shape: u32;
+    groups: u32;
+    group_size: u32[Windows];
+    unit_count: u32; // In all,
+    bands: u32;      // and in each group
+    ms: u8[MaxUnits]; // Whether a unit is half the sum and difference
+    filter: Filter;
+    signals: Signal[4]; // Left, right, half the sum, half the difference
+}
+
+// The scalefactor bands of long or short blocks
+struct Bands {
+    count: u32;                      // All that the sample rate has,
+    used: u32;                       // and those within the bandwidth
+    start: u16[MaxLongBands];
+    importance: f32[MaxLongBands];   // Their width in Bark, more or less
+    quiet: f32[MaxLongBands];        // What nobody hears even in silence
+    spread: f32[MaxLongBands][MaxLongBands]; // [b][from] is how much of band `from` hides errors in band b.
+}
+
+struct Aac {
+    rate_index: u32;
+    channels: u32;
+    elements: u32;
+    long_mdct: MdctWorkspace*;
+    short_mdct: MdctWorkspace*;
+    longs: Bands;
+    shorts: Bands;
+    noise_from: u32;                 // The first band that may be noise,
+    filter_end: u32;                 // and the end of those with a filter
+    short_of: u8[MaxLongBands];      // The short band at the same frequencies
+    slot_weight: f32[16][Sequences]; // How much of the window's power is at each short spectrum
+    decay: f32;                      // As factors
+    rise: f32;
+    under_any: f32;
+    long_window: f32[Long][2];       // A sine, and the window of Kaiser, Bessel and Derived
+    short_window: f32[Short];
+    slot_cosine: f32[16][MaxOrder + 1];
+    reflection: f32[16];             // What a filter can have, by its index plus 8
+
+    codes: u32[289][Books];          // code << 8 | length
+    // The bits of four values in books 1 to 4, and of two values in books 5 to 8 and 9 to 11, 16 bits for each book
+    quad_bits: u64[625];
+    pair_bits: u64[225];
+    large_bits: u64[289];
+    power43: f32[8192];              // What a quantized value stands for, before the step
+    step: f32[256];                  // By scalefactor: the step,
+    inverse34: f32[256];             // and one over its power of 3 / 4
+
+    // In bits: what a frame has on average, the size of the reservoir, and what is in it
+    bits_per_frame: f32;
+    capacity: f32;
+    fill: f32;
+    slow: f32;     // The usual level,
+    ratio: f32;    // and how the real bits compare to the estimated ones
+    started: bool; // Whether there was a sound yet
+
+    path: f32[256][MaxUnits + 1];
+    residual: f32[Long][2];
+    work: f32[2 * Long];
+    reversed: f32[2 * Long];
+    im: f32[Long][2];
+    im_slots: f32[Short][Windows][2];
+    element: Element[5];
+    channel: Channel*; // One for each channel
+}
+
+// ---------------------------------------------------------------------------------------
+// Setup
+// ---------------------------------------------------------------------------------------
+[optimize(OptimizeMinSize)] fn code_length(aac: Aac*, book: u32, symbol: u32): u32 { return aac.codes[book - 1][symbol] & 255; }
+
+[optimize(OptimizeMinSize)] fn four(a: u32, b: u32, c: u32, d: u32): u64 {
+    return convert(u64, a) | convert(u64, b) << 16 | convert(u64, c) << 32 | convert(u64, d) << 48;
+}
+
+[optimize(OptimizeMinSize)] fn nonzero(value: i32): u32 { return value != 0 ? 1 : 0; }
+
+[optimize(OptimizeMinSize)] fn create_books(aac: Aac*): void {
+    var sizes: u16[12] = {81, 81, 81, 81, 81, 81, 64, 64, 169, 169, 289, 121};
+    var order: u32 = 0; // Where the book's symbols begin in code_order
+    for (var book: u32 = 0; book < Books; book++) {
+        var code: u32 = 0;
+        var symbol: u32 = 0;
+        for (var length: u32 = 1; length <= MaxCodeLength; length++) {
+            for (var i: u32 = 0; i < code_counts[book][length - 1]; i++) {
+                var at: u32 = book == 10 ? code_order_11[symbol] : code_order[order + symbol];
+                aac.codes[book][at] = code << 8 | length;
+                symbol++;
+                code++;
+            }
+            code <<= 1;
+        }
+        if book != 10 { order += sizes[book]; }
+    }
+    for (var i: i32 = 0; i < 625; i++) {
+        var a = i / 125 - 2;
+        var b = i / 25 % 5 - 2;
+        var c = i / 5 % 5 - 2;
+        var d = i % 5 - 2;
+        var symbol = bits(u32, 27 * abs(a) + 9 * abs(b) + 3 * abs(c) + abs(d));
+        var signs = nonzero(a) + nonzero(b) + nonzero(c) + nonzero(d);
+        var has_code = abs(a) < 2 && abs(b) < 2 && abs(c) < 2 && abs(d) < 2;
+        var with_signs: u32 = has_code ? bits(u32, 27 * a + 9 * b + 3 * c + d + 40) : 0;
+        aac.quad_bits[i] = four(has_code ? code_length(aac, 1, with_signs) : Never,
+            has_code ? code_length(aac, 2, with_signs) : Never, code_length(aac, 3, symbol) + signs,
+            code_length(aac, 4, symbol) + signs);
+    }
+    for (var i: i32 = 0; i < 225; i++) {
+        var a = i / 15 - 7;
+        var b = i % 15 - 7;
+        var symbol = bits(u32, 8 * abs(a) + abs(b));
+        var signs = nonzero(a) + nonzero(b);
+        var has_code = abs(a) < 5 && abs(b) < 5;
+        var with_signs: u32 = has_code ? bits(u32, 9 * a + b + 40) : 0;
+        aac.pair_bits[i] = four(has_code ? code_length(aac, 5, with_signs) : Never,
+            has_code ? code_length(aac, 6, with_signs) : Never, code_length(aac, 7, symbol) + signs,
+            code_length(aac, 8, symbol) + signs);
+    }
+    for (var i: u32 = 0; i < 289; i++) {
+        var a = i / 17;
+        var b = i % 17;
+        var signs: u32 = (a != 0 ? 1 : 0) + (b != 0 ? 1 : 0);
+        var has_code = a < 13 && b < 13;
+        var symbol: u32 = has_code ? 13 * a + b : 0;
+        aac.large_bits[i] = four(has_code ? code_length(aac, 9, symbol) + signs : Never,
+            has_code ? code_length(aac, 10, symbol) + signs : Never, code_length(aac, 11, i) + signs, 0);
+    }
+}
+
+// The window that keeps distant frequencies apart better than a sine, at the expense of near ones.
+[optimize(OptimizeMinSize)] fn create_kbd(window: f32*): void {
+    var sums: f64[1025];
+    var sum: f64 = 0.0;
+    for (var i: u32 = 0; i <= Long; i++) {
+        var t = 2.0 * convert(f64, i) / convert(f64, Long) - 1.0;
+        var quarter = KbdAlpha * KbdAlpha * Pi * Pi * (1.0 - t * t) / 4.0;
+        var term: f64 = 1.0;
+        var bessel: f64 = 1.0;
+        for (var k: u32 = 1; k < 40; k++) {
+            term *= quarter / convert(f64, k * k);
+            bessel += term;
+        }
+        sum += bessel;
+        sums[i] = sum;
+    }
+    for (var i: u32 = 0; i < Long; i++) {
+        window[i] = convert(f32, f64_sqrt(sums[i] / sum));
+    }
+}
+
+// Sets up the bands of a kind of block, whose coefficients are `hertz` apart. `loudest` is the power of a sine.
+[optimize(OptimizeMinSize)] fn create_bands(bands: Bands*, all_widths: u8*, which: u32, hertz: f32, loudest: f32, limit: f32): void {
+    var widths = all_widths;
+    var set = which;
+    while set != 0 {
+        if *widths == 0 { set--; }
+        widths++;
+    }
+    var center: f32[MaxLongBands];
+    var width: f32[MaxLongBands];
+    while *widths != 0 {
+        var b = bands.count;
+        var start: u32 = bands.start[b];
+        var size = 4 * convert(u32, *widths);
+        widths++;
+        bands.start[b + 1] = convert(u16, start + size);
+        if convert(f32, start) * hertz < limit { bands.used = b + 1; }
+        var low = bark(convert(f32, start) * hertz);
+        var high = bark(convert(f32, start + size) * hertz);
+        center[b] = 0.5 * (low + high);
+        width[b] = high - low;
+        bands.importance[b] = 31.0 * width[b]; // This makes level 0 a usual one.
+        var least = QuietLimit;
+        for (var i: u32 = 0; i <= 4; i++) {
+            // Terhardt's threshold of hearing in decibels, if the largest sample is as loud as 96
+            var k = greater((convert(f32, start) + convert(f32, size * i) * 0.25) * hertz, 50.0) * 0.001;
+            var away = k - 3.3;
+            least = lesser(least, 3.64 * exp2_1(-0.8 * log2_1(k)) - 6.5 * exp2_1(-0.8656 * away * away)
+                + 0.001 * k * k * k * k);
+        }
+        bands.quiet[b] = loudest * decibels(least - QuietMargin - 96.0) * lesser(width[b], 1.0);
+        bands.count++;
+    }
+    for (var b: u32 = 0; b < bands.count; b++) {
+        var sum: f32 = 0.0;
+        for (var from: u32 = 0; from < bands.count; from++) {
+            var distance = center[b] - center[from];
+            bands.spread[b][from] = decibels(distance > 0.0 ? -SlopeUp * distance : SlopeDown * distance);
+            sum += bands.spread[b][from] * width[from];
+        }
+        for (var from: u32 = 0; from < bands.count; from++) {
+            bands.spread[b][from] *= width[b] / sum;
+        }
+    }
+}
+
+// The bandwidth in Hertz
+[optimize(OptimizeMinSize)] fn cutoff(bitrate: f32): f32 {
+    // Kilohertz that are worth their bits, by kbps per channel
+    var points: f32[2][11] = {{0.0, 5.0}, {8.0, 5.0}, {12.0, 7.5}, {16.0, 10.0}, {24.0, 14.0}, {32.0, 17.0},
+        {48.0, 18.5}, {64.0, 20.0}, {128.0, 22.0}, {160.0, 24.0}, {1000.0, 100.0}};
+    var i: u32 = 1;
+    while points[i][0] * 1000.0 < bitrate { i++; }
+    var a0 = points[i - 1][0];
+    var a1 = points[i - 1][1];
+    var b0 = points[i][0];
+    var b1 = points[i][1];
+    return 1000.0 * a1 + (b1 - a1) * (bitrate - 1000.0 * a0) / (b0 - a0);
+}
+
+// The element layouts of 1 to 8 channels: 1 for a single channel, 2 for a pair, L for low frequencies.
+// Channels are in the order of the standard: C; L R; C L R; C L R Cs; C L R Ls Rs; C L R Ls Rs LFE;
+// C L R Ls Rs Lb Rb LFE. There is none for 7 channels.
+[optimize(OptimizeMinSize)] fn layout_kind(channels: u32, element: u32): u8 {
+    var layouts: u8[6][8] = {{b'1', 0, 0, 0, 0, 0}, {b'2', 0, 0, 0, 0, 0}, {b'1', b'2', 0, 0, 0, 0},
+        {b'1', b'2', b'1', 0, 0, 0}, {b'1', b'2', b'2', 0, 0, 0}, {b'1', b'2', b'2', b'L', 0, 0},
+        {0, 0, 0, 0, 0, 0}, {b'1', b'2', b'2', b'2', b'L', 0}};
+    return layouts[channels - 1][element];
+}
+
+// AAC-LC. sample_rate is one of the 13 rates that AAC has an index for. Null if an argument does not fit or memory
+// ran out.
+[optimize(OptimizeMinSize)] fn aac_create(sample_rate: u32, channels: u32, bitrate: u32): Aac* {
+    var rate_index: u32 = 0;
+    while rate_index < 13 && sample_rates[rate_index] != sample_rate { rate_index++; }
+    if rate_index == 13 || channels == 0 || channels == 7 || channels > AudioMaxChannels { return null; }
+    var aac = alloc(Aac, 1);
+    if aac == null { return null; }
+    *aac = default;
+    aac.channel = alloc(Channel, channels);
+    if aac.channel == null {
+        aac_destroy(aac);
+        return null;
+    }
+    fill(aac.channel, 0, convert(usize, channels) * sizeof(Channel));
+    aac.rate_index = rate_index;
+    aac.channels = channels;
+    aac.long_mdct = mdct_create(Long);
+    aac.short_mdct = mdct_create(Short);
+    if aac.long_mdct == null || aac.short_mdct == null {
+        aac_destroy(aac);
+        return null;
+    }
+    var tags: u32[4] = default;
+    var first: u32 = 0;
+    while first < channels {
+        var kind = layout_kind(channels, aac.elements);
+        var e = &aac.element[aac.elements];
+        e.kind = kind == b'1' ? ElementKind.Single : kind == b'2' ? ElementKind.Pair : ElementKind.LowFrequencies;
+        e.tag = tags[e.kind];
+        tags[e.kind]++;
+        e.channels = kind == b'2' ? 2 : 1;
+        e.first = first;
+        first += e.channels;
+        aac.elements++;
+    }
+    var least = 8000.0 * convert(f32, channels);
+    var most = 6144.0 * convert(f32, channels) * convert(f32, sample_rate) / convert(f32, Long);
+    var rate = lesser(greater(convert(f32, bitrate), least), most);
+    aac.bits_per_frame = rate * convert(f32, Long) / convert(f32, sample_rate);
+    var room = 6144.0 * convert(f32, channels) - aac.bits_per_frame;
+    aac.capacity = lesser(room, Reservoir * aac.bits_per_frame);
+    aac.fill = 0.5 * aac.capacity;
+    aac.ratio = 1.0;
+
+    create_books(aac);
+    var root: f64 = 1.0; // The cube root of i, by Newton's method from the one before
+    for (var i: u32 = 1; i < 8192; i++) {
+        for (var k: u32 = 0; k < 4; k++) {
+            root -= (root * root * root - convert(f64, i)) / (3.0 * root * root);
+        }
+        aac.power43[i] = convert(f32, convert(f64, i) * root);
+    }
+    for (var i: i32 = 0; i < 256; i++) {
+        aac.step[i] = two_to_sixteenths(4 * (i - ScaleOne));
+        aac.inverse34[i] = two_to_sixteenths(-3 * (i - ScaleOne));
+    }
+    for (var i: u32 = 0; i < Long; i++) {
+        aac.long_window[0][i] = convert(f32, sine_turns((convert(f64, i) + 0.5) / convert(f64, 4 * Long)));
+    }
+    create_kbd(&aac.long_window[1][0]);
+    for (var i: u32 = 0; i < Short; i++) {
+        aac.short_window[i] = convert(f32, sine_turns((convert(f64, i) + 0.5) / convert(f64, 4 * Short)));
+    }
+
+    var hertz = 0.5 * convert(f32, sample_rate) / convert(f32, Long);
+    var limit = cutoff(rate / convert(f32, channels));
+    var longs = &aac.longs;
+    var shorts = &aac.shorts;
+    create_bands(longs, &long_widths[0], long_set[rate_index], hertz,
+        0.25 * convert(f32, Long) * convert(f32, Long), limit);
+    create_bands(shorts, &short_widths[0], short_set[rate_index], 8.0 * hertz,
+        0.25 * convert(f32, Short) * convert(f32, Short), limit);
+    while aac.noise_from < longs.count && convert(f32, longs.start[aac.noise_from]) * hertz < NoiseFrom {
+        aac.noise_from++;
+    }
+    var reach: u32 = filter_bands[rate_index];
+    aac.filter_end = longs.used < reach ? longs.used : reach;
+    for (var b: u32 = 0; b < longs.count; b++) {
+        while convert(u32, shorts.start[aac.short_of[b] + 1]) * 16 < convert(u32, longs.start[b]) + longs.start[b + 1] {
+            aac.short_of[b]++;
+        }
+    }
+
+    for (var i: i32 = -8; i < 8; i++) {
+        aac.reflection[i + 8] = convert(f32, sine_turns(convert(f64, i) / (i < 0 ? 34.0 : 30.0)));
+    }
+    for (var i: u32 = 0; i <= MaxOrder; i++) {
+        for (var slot: u32 = 0; slot < 16; slot++) {
+            aac.slot_cosine[i][slot] =
+                convert(f32, sine_turns(convert(f64, i) * (convert(f64, slot) + 4.5) / 16.0 + 0.25));
+        }
+    }
+    // There was silence before the first sample.
+    for (var i: u32 = 0; i < 4 * aac.elements; i++) {
+        for (var slot: u32 = 0; slot < Slots; slot++) {
+            copy(&aac.element[i / 4].signals[i % 4].time[slot][0], &shorts.quiet[0], MaxShortBands * 4);
+        }
+    }
+    aac.decay = decibels(-Decay * 48000.0 / convert(f32, sample_rate));
+    aac.rise = decibels(-Rise * 48000.0 / convert(f32, sample_rate));
+    aac.under_any = decibels(-UnderAny);
+    for (var s: u32 = 0; s < Sequences; s++) {
+        var sum: f32 = 0.0;
+        for (var slot: u32 = 0; slot < 16; slot++) {
+            var t = (convert(f32, slot) + 0.5) / 16.0;
+            var flat = s == Sequence.LongStop ? slot < 8 : s == Sequence.LongStart ? slot >= 8 : false;
+            var zero = s == Sequence.LongStop ? slot < 4 : s == Sequence.LongStart ? slot >= 12 : false;
+            var w: f32 = zero ? 0.0 : flat ? 1.0 : 4.0 * t * (1.0 - t); // Close to the square of a sine.
+            aac.slot_weight[s][slot] = w;
+            sum += w;
+        }
+        for (var slot: u32 = 0; slot < 16; slot++) {
+            aac.slot_weight[s][slot] /= sum;
+        }
+    }
+    return aac;
+}
+
+[optimize(OptimizeMinSize)] fn aac_destroy(aac: Aac*): void {
+    if aac == null { return; }
+    mdct_destroy(aac.long_mdct);
+    mdct_destroy(aac.short_mdct);
+    free(aac.channel);
+    free(aac);
+}
+
+// Samples by which decoded sound is late, including the overlap of the first frame.
+[optimize(OptimizeMinSize)] fn aac_delay(aac: Aac*): u32 { return 2 * Long; }
+
+// The AudioSpecificConfig. Returns its size, at most 8 bytes.
+[optimize(OptimizeMinSize)] fn aac_config(aac: Aac*, out: u8*): u32 {
+    var w: BitWriter = {out: out, room: 8, ..default};
+    w.put(2, 5); // AAC-LC
+    w.put(aac.rate_index, 4);
+    w.put(aac.channels == 8 ? 7 : aac.channels, 4);
+    w.put(0, 3);
+    return w.size;
+}
+
+// The largest packet that aac_encode can return.
+[optimize(OptimizeMinSize)] fn aac_max_packet(aac: Aac*): u32 { return 768 * aac.channels; }
+
+// ---------------------------------------------------------------------------------------
+// Analysis
+// ---------------------------------------------------------------------------------------
+
+// Transforms what is in aac.work. The imaginary part of the spectrum is the same transform of the reversed samples,
+// but for signs that nobody needs.
+[optimize(OptimizeMinSize)] fn transform(aac: Aac*, m: MdctWorkspace*, size: u32, out: f32*, imaginary: f32*): void {
+    mdct_forward(m, &aac.work[0], out);
+    if imaginary == null { return; }
+    for (var i: u32 = 0; i < 2 * size; i++) {
+        aac.reversed[i] = aac.work[2 * size - 1 - i];
+    }
+    mdct_forward(m, &aac.reversed[0], imaginary);
+}
+
+[optimize(OptimizeMinSize)] fn transform_long(aac: Aac*, sequence: Sequence, left: u32, right: u32, input: f32*, out: f32*, imaginary: f32*): void {
+    var flat = (Long - Short) / 2; // Samples beside the short half of a window, which are 0 or as they are
+    var work = &aac.work[0];
+    var rise = &aac.long_window[left][0];
+    var fall = &aac.long_window[right][0];
+    var edge = &aac.short_window[0];
+    copy(work, input, 2 * Long * 4);
+    if sequence == Sequence.LongStop {
+        fill(work, 0, flat * 4);
+        for (var i: u32 = 0; i < Short; i++) {
+            work[flat + i] *= edge[i];
+        }
+    } else {
+        for (var i: u32 = 0; i < Long; i++) {
+            work[i] *= rise[i];
+        }
+    }
+    if sequence == Sequence.LongStart {
+        for (var i: u32 = 0; i < Short; i++) {
+            work[Long + flat + i] *= edge[Short - 1 - i];
+        }
+        fill(work + 2 * Long - flat, 0, flat * 4);
+    } else {
+        for (var i: u32 = 0; i < Long; i++) {
+            work[Long + i] *= fall[Long - 1 - i];
+        }
+    }
+    transform(aac, aac.long_mdct, Long, out, imaginary);
+}
+
+[optimize(OptimizeMinSize)] fn transform_short(aac: Aac*, input: f32*, out: f32*, imaginary: f32*): void {
+    for (var i: u32 = 0; i < Short; i++) {
+        aac.work[i] = input[i] * aac.short_window[i];
+        aac.work[Short + i] = input[Short + i] * aac.short_window[Short - 1 - i];
+    }
+    transform(aac, aac.short_mdct, Short, out, imaginary);
+}
+
+// Half the power of the complex spectrum of a signal: a channel, or half the sum or difference of two. re2 is tested
+// once, and the loop written for each case: no branch in the loop, and no vector that comes from either of two ways
+// (which, without SIMD, compilers carry as four integers).
+[optimize(OptimizeMinSize)] fn power_of(re: f32*, im: f32*, re2: f32*, im2: f32*, sign: f32, count: u32, power: f32*): void {
+    var half = f32x4_splat(0.5);
+    var signs = f32x4_splat(sign);
+    if re2 == null {
+        for (var i: u32 = 0; i < count; i += 4) {
+            v128_store(power + i, power4(v128_load(re + i), v128_load(im + i)));
+        }
+        return;
+    }
+    for (var i: u32 = 0; i < count; i += 4) {
+        var r = f32x4_mul(half, f32x4_add(v128_load(re + i), f32x4_mul(signs, v128_load(re2 + i))));
+        var j = f32x4_mul(half, f32x4_add(v128_load(im + i), f32x4_mul(signs, v128_load(im2 + i))));
+        v128_store(power + i, power4(r, j));
+    }
+}
+
+// 0.5 * (r * r + j * j) of four values.
+[optimize(OptimizeMinSize | OptimizeAlwaysInline)] fn power4(r: v128, j: v128): v128 {
+    return f32x4_mul(f32x4_splat(0.5), f32x4_add(f32x4_mul(r, r), f32x4_mul(j, j)));
+}
+
+[optimize(OptimizeMinSize)] fn find_long_mask(aac: Aac*, power: f32*, mask: f32*, tonality: f32*): void {
+    var energy: f32[MaxLongBands];
+    var logs: f32[MaxLongBands];
+    var maskers: f32[MaxLongBands] = default;
+    var longs = &aac.longs;
+    for (var b: u32 = 0; b < longs.count; b++) {
+        var sum = f32x4_splat(0.0);
+        var log_sum = f32x4_splat(0.0);
+        for (var i: u32 = longs.start[b]; i < longs.start[b + 1]; i += 4) {
+            var p = v128_load(power + i);
+            sum = f32x4_add(sum, p);
+            log_sum = f32x4_add(log_sum, log2_4(f32x4_add(p, f32x4_splat(1e-9))));
+        }
+        energy[b] = sum4(sum);
+        logs[b] = sum4(log_sum);
+    }
+    for (var b: u32 = 0; b < longs.count; b++) {
+        // The geometric mean of a noise is well below the arithmetic one, and that of a tone is far below. Narrow bands
+        // are too few values to tell, so their neighbors help.
+        var low = b;
+        var high = b + 1;
+        var sum = energy[b];
+        var log_sum = logs[b];
+        while convert(u32, longs.start[high]) - longs.start[low] < 20 {
+            if low > 0 {
+                low--;
+                sum += energy[low];
+                log_sum += logs[low];
+            }
+            if high < longs.count {
+                sum += energy[high];
+                log_sum += logs[high];
+                high++;
+            }
+        }
+        var count = convert(f32, convert(u32, longs.start[high]) - longs.start[low]);
+        var below = 3.0103 * (log2_1(sum / count + 1e-9) - log_sum / count); // About 2.5 dB for noise
+        tonality[b] = lesser(greater((below - 4.0) / 12.0, 0.0), 1.0);
+        maskers[b] = energy[b] * decibels(-(UnderNoise + (UnderTone - UnderNoise) * tonality[b]));
+    }
+    for (var b: u32 = 0; b < longs.count; b++) {
+        var sum = f32x4_splat(0.0);
+        for (var i: u32 = 0; i < longs.count; i += 4) {
+            sum = f32x4_add(sum, f32x4_mul(v128_load(&longs.spread[b][i]), v128_load(&maskers[i])));
+        }
+        mask[b] = sum4(sum);
+    }
+}
+
+[optimize(OptimizeMinSize)] fn find_short_mask(aac: Aac*, power: f32*, mask: f32*): void {
+    var maskers: f32[MaxShortBands] = default;
+    var shorts = &aac.shorts;
+    for (var b: u32 = 0; b < shorts.count; b++) {
+        var sum = f32x4_splat(0.0);
+        for (var i: u32 = shorts.start[b]; i < shorts.start[b + 1]; i += 4) {
+            sum = f32x4_add(sum, v128_load(power + i));
+        }
+        maskers[b] = sum4(sum) * aac.under_any;
+    }
+    for (var b: u32 = 0; b < shorts.count; b++) {
+        var sum = f32x4_splat(0.0);
+        for (var i: u32 = 0; i < MaxShortBands; i += 4) {
+            sum = f32x4_add(sum, f32x4_mul(v128_load(&shorts.spread[b][i]), v128_load(&maskers[i])));
+        }
+        mask[b] = sum4(sum) + shorts.quiet[b];
+    }
+}
+
+// How much less noise is allowed in each short band as the sound is not even over the window of a long frame: the mean
+// of the mask over the window times the mean of its inverse. The noise is even, or has the given envelope.
+[optimize(OptimizeMinSize)] fn find_unrest(aac: Aac*, signal: Signal*, next: u32, sequence: Sequence, envelope: f32*, unrest: f32*): void {
+    var noise: f32 = 0.0;
+    var mean: v128[4] = default;
+    var inverse: v128[4] = default;
+    for (var slot: u32 = 0; slot < 16 - next; slot++) { // The last one of the next frame is not known yet.
+        var w = aac.slot_weight[sequence][slot];
+        var n = envelope != null ? w * envelope[slot] : w;
+        noise += n;
+        for (var i: u32 = 0; i < MaxShortBands / 4; i++) {
+            var m = f32x4_add(v128_load(&signal.time[slot + Windows * next][4 * i]), f32x4_splat(1e-20));
+            mean[i] = f32x4_add(mean[i], f32x4_mul(f32x4_splat(w), m));
+            inverse[i] = f32x4_add(inverse[i], f32x4_div(f32x4_splat(n), m));
+        }
+    }
+    for (var i: u32 = 0; i < MaxShortBands / 4; i++) {
+        var power: f32[4];
+        v128_store(&power[0], log2_4(f32x4_div(f32x4_mul(mean[i], inverse[i]), f32x4_splat(noise))));
+        for (var k: u32 = 0; k < 4; k++) {
+            unrest[4 * i + k] = noise * exp2_1(UnrestPower * power[k]);
+        }
+    }
+}
+
+[optimize(OptimizeMinSize)] fn weigh_long(aac: Aac*, signal: Signal*, next: u32, unrest: f32*, b: u32): f32 {
+    return aac.longs.importance[b] * unrest[aac.short_of[b]] / (signal.mask[next][b] + aac.longs.quiet[b]);
+}
+
+// The transform of a short block sums up over an eighth of the samples.
+[optimize(OptimizeMinSize)] fn weigh_short(aac: Aac*, signal: Signal*, slot: u32, b: u32): f32 {
+    return 0.125 * aac.shorts.importance[b] / signal.time[slot][b];
+}
+
+// The factor from a weight to one over the error that is about right at the usual level.
+[optimize(OptimizeMinSize)] fn usual_scale(aac: Aac*): f32 { return 1.386 * exp2_1(-aac.slow); }
+
+// The bits that coefficients need when an error of 1 / scale is allowed in each: nothing if they are below it, but then
+// they are lost, which counts like bits. With a second channel, half the sum or difference is meant.
+// Two loops, with and without y, for the reason given at power_of.
+[optimize(OptimizeMinSize)] fn bits_needed(x: f32*, y: f32*, sign: f32, count: u32, scale: f32): f32 {
+    var one = f32x4_splat(1.0);
+    var scales = f32x4_splat(scale);
+    var lost = f32x4_splat(0.0);
+    var total = f32x4_splat(0.0);
+    if y == null {
+        for (var i: u32 = 0; i < count; i += 4) {
+            var v = v128_load(x + i);
+            var ratio = f32x4_mul(f32x4_mul(scales, v), v);
+            lost = f32x4_add(lost, smaller4(ratio, one));
+            total = f32x4_add(total, log2_4(larger4(ratio, one)));
+        }
+    } else {
+        var half = f32x4_splat(0.5);
+        var signs = f32x4_splat(sign);
+        for (var i: u32 = 0; i < count; i += 4) {
+            var v = f32x4_mul(half, f32x4_add(v128_load(x + i), f32x4_mul(signs, v128_load(y + i))));
+            var ratio = f32x4_mul(f32x4_mul(scales, v), v);
+            lost = f32x4_add(lost, smaller4(ratio, one));
+            total = f32x4_add(total, log2_4(larger4(ratio, one)));
+        }
+    }
+    return 0.7213 * sum4(lost) + 0.5 * sum4(total);
+}
+
+struct PairWeights {
+    direct: f32[2];
+    mixed: f32[2];
+}
+
+// Errors are heard in each channel as well as in the sum and difference of both. When a pair is coded as half the sum
+// and difference, an error in either is in both channels.
+[optimize(OptimizeMinSize)] fn pair_up(weight: f32*): PairWeights {
+    var mid = MidShare * weight[2];
+    var side = SideShare * weight[3];
+    var both = 0.25 * (mid + side);
+    var result: PairWeights;
+    result.direct[0] = 0.5 * (weight[0] + both);
+    result.direct[1] = 0.5 * (weight[1] + both);
+    result.mixed[0] = 0.5 * (weight[0] + weight[1] + mid);
+    result.mixed[1] = 0.5 * (weight[0] + weight[1] + side);
+    return result;
+}
+
+// The bits that a band needs in one or two channels, and whether it takes fewer as half the sum and difference.
+[optimize(OptimizeMinSize)] fn band_bits(left: f32*, right: f32*, size: u32, weight: f32*, scale: f32, mixed: u8*): f32 {
+    *mixed = 0;
+    if right == null { return bits_needed(left, null, 0.0, size, scale * weight[0]); }
+    var w = pair_up(weight);
+    var direct = bits_needed(left, null, 0.0, size, scale * w.direct[0]) +
+        bits_needed(right, null, 0.0, size, scale * w.direct[1]);
+    var mix = bits_needed(left, right, 1.0, size, scale * w.mixed[0]) +
+        bits_needed(left, right, -1.0, size, scale * w.mixed[1]);
+    *mixed = mix < direct ? 1 : 0;
+    return lesser(mix, direct);
+}
+
+// Weighs the bands of a long frame, this one or the next. Returns the bits that they need, in all and each, and those
+// that a sound without changes would save at most.
+[optimize(OptimizeMinSize)] fn weigh_frame(aac: Aac*, e: Element*, next: u32, sequence: Sequence, left: f32*, right: f32*, weight: f32[4]*,
+    needed: f32*, hope: f32*): f32 {
+    var scale = usual_scale(aac);
+    var signals: u32 = right != null ? 4 : 1;
+    var unrest: f32[MaxShortBands][4];
+    var total: f32 = 0.0;
+    *hope = 0.0;
+    for (var s: u32 = 0; s < signals; s++) {
+        find_unrest(aac, &e.signals[s], next, sequence, null, &unrest[s][0]);
+    }
+    for (var b: u32 = 0; b < aac.longs.used; b++) {
+        var start: u32 = aac.longs.start[b];
+        var size = convert(u32, aac.longs.start[b + 1]) - start;
+        var worst: f32 = 1.0;
+        for (var s: u32 = 0; s < signals; s++) {
+            weight[b][s] = weigh_long(aac, &e.signals[s], next, &unrest[s][0], b);
+            worst = greater(worst, unrest[s][aac.short_of[b]]);
+        }
+        var mixed: u8 = 0;
+        needed[b] = band_bits(left + start, right != null ? right + start : null, size, &weight[b][0], scale, &mixed);
+        total += needed[b];
+        *hope += lesser(needed[b], 0.5 * convert(f32, size) * log2_1(worst));
+    }
+    return total;
+}
+
+[optimize(OptimizeMinSize)] fn apply_filter(a: f32*, order: u32, input: f32*, count: u32, out: f32*): void {
+    for (var k: u32 = 0; k < count; k++) {
+        var sum = input[k];
+        // a[i] * input[k - i] for i = 1, 2, ... while i <= order and i <= k: pointers that walk up and down and a count
+        // of the terms.
+        var past = input + k;
+        var weight = a + 1;
+        for (var left = order < k ? order : k; left > 0; left--) {
+            past = past - 1;
+            sum += *weight * *past;
+            weight = weight + 1;
+        }
+        out[k] = sum;
+    }
+}
+
+// Finds the filter that predicts best (Levinson and Durbin), with the coefficients that the format has. Returns the
+// part of the power that is left.
+[optimize(OptimizeMinSize)] fn predict(aac: Aac*, correlation: f32*, a: f32*, filter: Filter*): f32 {
+    var error: f32 = 1.0001;
+    filter.order = 0;
+    for (var m: u32 = 1; m <= MaxOrder; m++) {
+        var sum: f32 = 0.0;
+        var before: f32[MaxOrder + 1];
+        for (var i: u32 = 0; i < m; i++) {
+            before[i] = a[i];
+            sum += a[i] * correlation[m - i] / correlation[0];
+        }
+        var index: i32 = 0;
+        for (var i: i32 = -8; i < 8; i++) {
+            if f32_abs(aac.reflection[i + 8] + sum / error) < f32_abs(aac.reflection[index + 8] + sum / error) {
+                index = i;
+            }
+        }
+        var k = aac.reflection[index + 8];
+        filter.index[m - 1] = index;
+        if index != 0 { filter.order = m; }
+        for (var i: u32 = 1; i < m; i++) {
+            a[i] = before[i] + k * before[m - i];
+        }
+        a[m] = k;
+        error *= 1.0 - k * k;
+    }
+    return error;
+}
+
+// Looks for a filter that saves bits. If there is one, the filtered spectra are in aac.residual, and the weights are
+// changed. Returns the bits saved.
+[optimize(OptimizeMinSize)] fn find_filter(aac: Aac*, e: Element*, next: u32, sequence: Sequence, left: f32*, right: f32*, weight: f32[4]*,
+    needed: f32*, filter: Filter*): f32 {
+    var x: f32*[2] = {left, right};
+    var scale = usual_scale(aac);
+    var end = aac.filter_end;
+    var signals: u32 = right != null ? 4 : 1;
+    var first: u32 = 0;
+    while first < end && aac.longs.start[first] < 32 { first++; }
+    filter.order = 0;
+    if first + 4 > end || e.kind == ElementKind.LowFrequencies { return 0.0; }
+
+    // The correlation of neighbors, with all bands made equally loud.
+    var from: u32 = aac.longs.start[first];
+    var count = convert(u32, aac.longs.start[end]) - from;
+    var correlation: f32[MaxOrder + 1] = default;
+    var flat = &aac.work[0];
+    for (var i: u32 = 0; i < e.channels; i++) {
+        for (var b = first; b < end; b++) {
+            var start: u32 = aac.longs.start[b];
+            var stop: u32 = aac.longs.start[b + 1];
+            var sum = f32x4_splat(0.0);
+            for (var k = start; k < stop; k += 4) {
+                var v = v128_load(x[i] + k);
+                sum = f32x4_add(sum, f32x4_mul(v, v));
+            }
+            var gain = 1.0 / f32_sqrt(sum4(sum) / convert(f32, stop - start) + 1.0 / (scale * weight[b][i]));
+            for (var k = start; k < stop; k += 4) {
+                v128_store(flat + k - from, f32x4_mul(f32x4_splat(gain), v128_load(x[i] + k)));
+            }
+        }
+        for (var lag: u32 = 0; lag <= MaxOrder; lag++) {
+            var sum = f32x4_splat(0.0);
+            for (var k = MaxOrder; k < count; k += 4) {
+                sum = f32x4_add(sum, f32x4_mul(v128_load(flat + k), v128_load(flat + k - lag)));
+            }
+            correlation[lag] += sum4(sum) * (1.0 - 0.0004 * convert(f32, lag) * convert(f32, lag));
+        }
+    }
+    var a: f32[MaxOrder + 1] = default;
+    a[0] = 1.0;
+    if correlation[0] <= 0.0 || predict(aac, &correlation[0], &a[0], filter) > 0.97 {
+        filter.order = 0;
+        return 0.0;
+    }
+
+    // The decoder's filter gives the noise this envelope.
+    var order = filter.order;
+    var envelope: f32[16];
+    var unrest: f32[MaxShortBands][4];
+    for (var slot: u32 = 0; slot < 16; slot++) {
+        var sum: f32 = 0.0;
+        for (var lag: u32 = 0; lag <= order; lag++) {
+            for (var i = lag; i <= order; i++) {
+                sum += (lag != 0 ? 2.0 : 1.0) * a[i] * a[i - lag] * aac.slot_cosine[lag][slot];
+            }
+        }
+        envelope[slot] = 1.0 / greater(sum, 0.001);
+    }
+    for (var s: u32 = 0; s < signals; s++) {
+        find_unrest(aac, &e.signals[s], next, sequence, &envelope[0], &unrest[s][0]);
+    }
+    for (var i: u32 = 0; i < e.channels; i++) {
+        apply_filter(&a[0], order, x[i] + from, count, &aac.residual[i][from]);
+    }
+
+    // It reaches down to where that helps.
+    var shaped: f32[4][MaxLongBands];
+    var gain: f32 = 0.0;
+    var best: f32 = 0.0;
+    var b = end;
+    while b > first {
+        b--;
+        var start: u32 = aac.longs.start[b];
+        var size = convert(u32, aac.longs.start[b + 1]) - start;
+        for (var s: u32 = 0; s < signals; s++) {
+            shaped[b][s] = weigh_long(aac, &e.signals[s], next, &unrest[s][0], b);
+        }
+        var mixed: u8 = 0;
+        gain += needed[b] - band_bits(&aac.residual[0][start], right != null ? &aac.residual[1][start] : null, size,
+            &shaped[b][0], scale, &mixed);
+        if gain > best {
+            best = gain;
+            filter.start = b;
+        }
+    }
+    if best < FilterGain + convert(f32, (4 * order + 16) * e.channels) {
+        filter.order = 0;
+        return 0.0;
+    }
+    copy(&weight[filter.start][0], &shaped[filter.start][0], (end - filter.start) * 16);
+    var start: u32 = aac.longs.start[filter.start];
+    for (var i: u32 = 0; i < e.channels; i++) {
+        apply_filter(&a[0], order, x[i] + start, convert(u32, aac.longs.start[end]) - start, &aac.residual[i][start]);
+    }
+    return best;
+}
+
+// Whether short blocks suit the next frame better than a long one.
+[optimize(OptimizeMinSize)] fn wants_short(aac: Aac*, e: Element*): bool {
+    var c = aac.channel + e.first;
+    var pair = e.channels == 2;
+    var left = &c[0].ahead[1][0];
+    var right: f32* = pair ? &c[1].ahead[1][0] : null;
+    var weight: f32[4][MaxLongBands];
+    var needed: f32[MaxLongBands];
+    var hope: f32 = 0.0;
+    var needs_long = weigh_frame(aac, e, 1, Sequence.OnlyLong, left, right, &weight[0], &needed[0], &hope);
+    if hope < (1.0 - ShortBias) * needs_long { return false; }
+    var filter: Filter = default;
+    needs_long -= find_filter(aac, e, 1, Sequence.OnlyLong, left, right, &weight[0], &needed[0], &filter);
+    var needs_short: f32 = 0.0;
+    for (var slot: u32 = 12; slot < 12 + Windows; slot++) {
+        for (var b: u32 = 0; b < aac.shorts.used; b++) {
+            var start: u32 = aac.shorts.start[b];
+            var size = convert(u32, aac.shorts.start[b + 1]) - start;
+            var w: f32[4];
+            var mixed: u8 = 0;
+            for (var s: u32 = 0; s < (pair ? 4 : 1); s++) {
+                w[s] = weigh_short(aac, &e.signals[s], slot, b);
+            }
+            needs_short += band_bits(&c[0].slots[slot][start], pair ? &c[1].slots[slot][start] : null, size, &w[0],
+                usual_scale(aac), &mixed);
+        }
+    }
+    return needs_short < ShortBias * needs_long;
+}
+
+// Looks at the frame after the one that is about to be coded.
+[optimize(OptimizeMinSize)] fn analyze(aac: Aac*, e: Element*): void {
+    var c = aac.channel + e.first;
+    var power: f32[Long];
+    for (var i: u32 = 0; i < e.channels; i++) {
+        copy(&c[i].ahead[0][0], &c[i].ahead[1][0], Long * 4);
+        transform_long(aac, Sequence.OnlyLong, 0, 0, &c[i].samples[Long], &c[i].ahead[1][0], &aac.im[i][0]);
+        copy(&c[i].slots[0][0], &c[i].slots[Windows][0], (Slots - Windows) * Short * 4);
+        for (var t: u32 = 0; t < Windows; t++) {
+            transform_short(aac, &c[i].samples[(15 + t) * Short - Short / 2], &c[i].slots[15 + t][0],
+                &aac.im_slots[i][t][0]);
+        }
+    }
+    for (var s: u32 = 0; s < (e.channels == 2 ? 4 : 1); s++) {
+        var signal = &e.signals[s];
+        var i: u32 = s == 1 ? 1 : 0;
+        var other: Channel* = s > 1 ? &c[1] : null;
+        var sign: f32 = s == 3 ? -1.0 : 1.0;
+        copy(&signal.mask[0][0], &signal.mask[1][0], MaxLongBands * 4);
+        copy(&signal.tonality[0][0], &signal.tonality[1][0], MaxLongBands * 4);
+        power_of(&c[i].ahead[1][0], &aac.im[i][0], other != null ? &other.ahead[1][0] : null, &aac.im[1][0], sign, Long,
+            &power[0]);
+        find_long_mask(aac, &power[0], &signal.mask[1][0], &signal.tonality[1][0]);
+        copy(&signal.time[0][0], &signal.time[Windows][0], (Slots - Windows) * MaxShortBands * 4);
+        for (var t: u32 = 0; t < Windows; t++) {
+            var slot = 15 + t;
+            power_of(&c[i].slots[slot][0], &aac.im_slots[i][t][0], other != null ? &other.slots[slot][0] : null,
+                &aac.im_slots[1][t][0], sign, Short, &power[0]);
+            find_short_mask(aac, &power[0], &signal.time[slot][0]);
+            for (var b: u32 = 0; b < aac.shorts.count; b++) {
+                signal.time[slot][b] = greater(signal.time[slot][b], signal.time[slot - 1][b] * aac.decay);
+            }
+        }
+        var slot = 15 + Windows - 1;
+        while slot > 14 {
+            slot--;
+            for (var b: u32 = 0; b < aac.shorts.count; b++) {
+                signal.time[slot][b] = greater(signal.time[slot][b], signal.time[slot + 1][b] * aac.rise);
+            }
+        }
+    }
+    e.next_short = e.kind != ElementKind.LowFrequencies && wants_short(aac, e);
+}
+
+// ---------------------------------------------------------------------------------------
+// Preparation: from samples to coefficients in the order of the bitstream, with their weights
+// ---------------------------------------------------------------------------------------
+
+// Short blocks next to each other may share their scalefactors. Finds the groups that need the fewest bits.
+[optimize(OptimizeMinSize)] fn group_windows(aac: Aac*, e: Element*): void {
+    var c = aac.channel + e.first;
+    var weight: f32[MaxShortBands][Windows][2] = default;
+    var energy: f32[MaxShortBands][Windows][2] = default;
+    var half: f32[MaxShortBands] = default; // Of the coefficients in each band
+    for (var b: u32 = 0; b < aac.shorts.used; b++) {
+        var start: u32 = aac.shorts.start[b];
+        var end: u32 = aac.shorts.start[b + 1];
+        half[b] = 0.5 * convert(f32, end - start);
+        for (var i: u32 = 0; i < e.channels; i++) {
+            for (var t: u32 = 0; t < Windows; t++) {
+                weight[i][t][b] = weigh_short(aac, &e.signals[i], 4 + t, b);
+                for (var k = start; k < end; k++) {
+                    energy[i][t][b] += c[i].slots[4 + t][k] * c[i].slots[4 + t][k] / convert(f32, end - start);
+                }
+            }
+        }
+    }
+    var best: f32[Windows + 1] = default;
+    var from: u32[Windows + 1] = default;
+    var four = f32x4_splat(4.0);
+    for (var end: u32 = 1; end <= Windows; end++) {
+        best[end] = 1e30;
+        for (var start: u32 = 0; start < end; start++) {
+            var cost = best[start];
+            for (var i: u32 = 0; i < e.channels; i++) {
+                cost += 20.0;
+                for (var b: u32 = 0; b < MaxShortBands; b += 4) {
+                    var sum = f32x4_splat(0.0);
+                    var total = f32x4_splat(0.0);
+                    for (var t = start; t < end; t++) {
+                        sum = f32x4_add(sum, v128_load(&weight[i][t][b]));
+                    }
+                    for (var t = start; t < end; t++) {
+                        var share = f32x4_mul(sum, f32x4_splat(usual_scale(aac) / convert(f32, end - start)));
+                        total = f32x4_add(total, log2_4(f32x4_add(f32x4_splat(1.0),
+                            f32x4_mul(share, v128_load(&energy[i][t][b])))));
+                    }
+                    total = f32x4_mul(total, v128_load(&half[b]));
+                    cost += sum4(f32x4_add(total, smaller4(total, four))); // A scalefactor takes about 4.
+                }
+            }
+            if cost < best[end] {
+                best[end] = cost;
+                from[end] = start;
+            }
+        }
+    }
+    e.groups = 0;
+    for (var end = Windows; end != 0; end = from[end]) { e.groups++; }
+    var g = e.groups;
+    for (var end = Windows; end != 0; end = from[end]) {
+        g--;
+        e.group_size[g] = end - from[end];
+    }
+}
+
+// Makes the spectra of a long frame, with the better window and a filter if there is one, and weighs its bands.
+[optimize(OptimizeMinSize)] fn prepare_long(aac: Aac*, e: Element*, weight: f32[4]*): void {
+    var c = aac.channel + e.first;
+    var pair = e.channels == 2;
+    var left = &c[0].ahead[0][0];
+    var right: f32* = pair ? &c[1].ahead[0][0] : null;
+    var needed: f32[MaxLongBands];
+    var hope: f32 = 0.0;
+    if e.sequence != Sequence.OnlyLong || e.last_shape != 0 {
+        for (var i: u32 = 0; i < e.channels; i++) {
+            transform_long(aac, e.sequence, e.last_shape, 0, &c[i].samples[0], &c[i].ahead[0][0], null);
+        }
+    }
+    var total = weigh_frame(aac, e, 0, e.sequence, left, right, weight, &needed[0], &hope);
+
+    var tonality: f32 = 0.0;
+    for (var b: u32 = 0; b < aac.longs.used; b++) {
+        tonality += greater(e.signals[0].tonality[0][b], pair ? e.signals[1].tonality[0][b] : 0.0)
+            / convert(f32, aac.longs.used);
+    }
+    if e.sequence != Sequence.LongStart && e.kind != ElementKind.LowFrequencies && tonality > KbdTonality {
+        for (var i: u32 = 0; i < e.channels; i++) {
+            transform_long(aac, e.sequence, e.last_shape, 1, &c[i].samples[0], &c[i].x[0], null);
+        }
+        // The frame was weighed with the sine window above. The weighing with the Kaiser-Bessel window goes
+        // elsewhere, so that the first one is still there if the sine window stays.
+        var kbd_weight: f32[4][MaxLongBands];
+        var kbd_needed: f32[MaxLongBands];
+        var kbd_hope: f32 = 0.0;
+        e.shape = weigh_frame(aac, e, 0, e.sequence, &c[0].x[0], pair ? &c[1].x[0] : null, &kbd_weight[0],
+            &kbd_needed[0], &kbd_hope) < total ? 1 : 0;
+        if e.shape != 0 {
+            for (var i: u32 = 0; i < e.channels; i++) {
+                copy(&c[i].ahead[0][0], &c[i].x[0], Long * 4);
+            }
+            // As weigh_frame writes them: the bands in use.
+            copy(weight, &kbd_weight[0], aac.longs.used * 16);
+            copy(&needed[0], &kbd_needed[0], aac.longs.used * 4);
+            hope = kbd_hope;
+        }
+    }
+
+    if hope >= FilterGain && find_filter(aac, e, 0, e.sequence, left, right, weight, &needed[0], &e.filter) > 0.0 {
+        var start: u32 = aac.longs.start[e.filter.start];
+        var size = convert(u32, aac.longs.start[aac.filter_end]) - start;
+        for (var i: u32 = 0; i < e.channels; i++) {
+            copy(&c[i].ahead[0][start], &aac.residual[i][start], size * 4);
+        }
+    }
+}
+
+// What it costs, in bits, when noise takes the place of a band. That is an error as loud as the band, but one that is
+// hardly heard if the band is a noise itself.
+[optimize(OptimizeMinSize)] fn noise_cost(x: f32*, size: u32, weight: f32, tonality: f32, loudness: i32*): f32 {
+    var energy = f32x4_splat(0.0);
+    for (var i: u32 = 0; i < size; i += 4) {
+        var v = v128_load(x + i);
+        energy = f32x4_add(energy, f32x4_mul(v, v));
+    }
+    var sum = sum4(energy);
+    *loudness = i32_trunc_sat_f32(f32_floor(2.0 * log2_1(sum + 1e-20) + 64.5));
+    return 0.7213 * weight * sum * (NoisePrice + 4.0 * tonality) + 4.0;
+}
+
+[optimize(OptimizeMinSize)] fn create_unit(c: Channel*, unit: Unit*): void {
+    var energy = f32x4_splat(0.0);
+    var roots = f32x4_splat(0.0);
+    var peaks = f32x4_splat(0.0);
+    for (var k = unit.start; k < unit.start + unit.size; k += 4) {
+        var x = f32x4_abs(v128_load(&c.x[k]));
+        var root = f32x4_sqrt(x);
+        var power = f32x4_sqrt(f32x4_mul(x, root));
+        v128_store(&c.power34[k], power);
+        energy = f32x4_add(energy, f32x4_mul(x, x));
+        roots = f32x4_add(roots, root);
+        peaks = larger4(peaks, power);
+    }
+    unit.energy = sum4(energy);
+    unit.peak = greater(greater(f32x4_extract_lane(peaks, 0), f32x4_extract_lane(peaks, 1)),
+        greater(f32x4_extract_lane(peaks, 2), f32x4_extract_lane(peaks, 3)));
+    if unit.peak == 0.0 { return; }
+    // With the power law of the format, the mean error of a value x is 4 / 27 * step^1.5 * |x|^0.5. The best step is
+    // where a finer one saves as much error as it takes bits, for a lambda of 1.
+    unit.center = convert(f32, ScaleOne) + 0.5
+        + 2.6667 * log2_1(4.87 * convert(f32, unit.size) / (unit.weight * sum4(roots)));
+    unit.highest = i32_trunc_sat_f32(lesser(f32_floor(convert(f32, ScaleOne)
+        + 5.3333 * log2_1(unit.peak / (1.0 - Rounding))), 255.0));
+    // The largest value is 8191.
+    unit.lowest = i32_trunc_sat_f32(greater(f32_ceil(convert(f32, ScaleOne) + 5.3333 * log2_1(unit.peak / 8180.0)), 0.0));
+}
+
+[optimize(OptimizeMinSize)] fn prepare(aac: Aac*, e: Element*): void {
+    var c = aac.channel + e.first;
+    var is_short = e.sequence == Sequence.EightShort;
+    var pair = e.channels == 2;
+    var bands = is_short ? &aac.shorts : &aac.longs;
+    var scale = usual_scale(aac);
+    var long_weight: f32[4][MaxLongBands];
+    e.filter.order = 0;
+    e.group_size[0] = 1;
+    e.groups = 1;
+    if is_short {
+        group_windows(aac, e);
+    } else {
+        prepare_long(aac, e, &long_weight[0]);
+    }
+    e.bands = bands.used;
+    while e.kind == ElementKind.LowFrequencies && bands.start[e.bands] > 12 { // The format allows no more.
+        e.bands--;
+    }
+    e.unit_count = 0;
+    var position: u32 = 0;
+    var window: u32 = 0;
+    for (var g: u32 = 0; g < e.groups; g++) {
+        for (var b: u32 = 0; b < e.bands; b++) {
+            var u = e.unit_count;
+            e.unit_count++;
+            var windows = e.group_size[g];
+            var start: u32 = bands.start[b];
+            var width = convert(u32, bands.start[b + 1]) - start;
+            var size = width * windows;
+            var w: f32[4] = default;
+            var left = &c[0].x[position];
+            var right: f32* = pair ? &c[1].x[position] : null;
+            for (var s: u32 = 0; s < (pair ? 4 : 1); s++) {
+                if is_short {
+                    for (var t = window; t < window + windows; t++) {
+                        w[s] += weigh_short(aac, &e.signals[s], 4 + t, b) / convert(f32, windows);
+                    }
+                } else {
+                    w[s] = long_weight[b][s];
+                }
+            }
+            for (var i: u32 = 0; i < e.channels; i++) {
+                for (var t: u32 = 0; t < windows; t++) {
+                    var source = is_short ? &c[i].slots[4 + window + t][0] : &c[i].ahead[0][0];
+                    copy(&c[i].x[position + t * width], source + start, width * 4);
+                }
+            }
+
+            var needed_bits = band_bits(left, right, size, &w[0], scale, &e.ms[u]);
+            var p = pair_up(&w[0]);
+            var weight = !pair ? &w[0] : e.ms[u] != 0 ? &p.mixed[0] : &p.direct[0];
+            var is_noise = false;
+            var noise: i32[2] = default;
+            if !is_short && b >= aac.noise_from {
+                var cost: f32 = 0.0;
+                for (var i: u32 = 0; i < e.channels; i++) {
+                    var share = pair ? p.direct[i] : w[i];
+                    cost += noise_cost(&c[i].x[position], size, scale * share, e.signals[i].tonality[0][b], &noise[i]);
+                }
+                is_noise = cost < needed_bits;
+            }
+            if is_noise { e.ms[u] = 0; }
+            if e.ms[u] != 0 {
+                for (var i: u32 = 0; i < size; i++) {
+                    var mid = 0.5 * (left[i] + right[i]);
+                    right[i] = left[i] - mid;
+                    left[i] = mid;
+                }
+            }
+            for (var i: u32 = 0; i < e.channels; i++) {
+                var unit = &c[i].units[u];
+                *unit = {start: position, size: size, group: g, band: b, weight: weight[i], scale: -1, base: -1,
+                    is_noise: is_noise, noise: noise[i], ..default};
+                create_unit(&c[i], unit);
+            }
+            position += size;
+        }
+        window += e.group_size[g];
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Scalefactors
+// ---------------------------------------------------------------------------------------
+
+// The place of two values in large_bits. Those above 15 are written after the code, as as many ones as the number has
+// binary digits beyond 5, a zero, and the number without its first digit.
+[optimize(OptimizeMinSize | OptimizeAlwaysInline)] fn pair_symbol(first: i32, second: i32, escapes: u32*): u32 {
+    var a = abs(first);
+    var b = abs(second);
+    if a > 15 {
+        *escapes += 2 * (31 - clz32(bits(u32, a))) - 3;
+        a = 16;
+    }
+    if b > 15 {
+        *escapes += 2 * (31 - clz32(bits(u32, b))) - 3;
+        b = 16;
+    }
+    return bits(u32, 17 * a + b);
+}
+
+// Quantizes a unit as a trial. Returns the bits it takes with the best book.
+[optimize(OptimizeMinSize)] fn try_scale(aac: Aac*, c: Channel*, u: Unit*, scale: i32, distortion: f32*): u32 {
+    var up = aac.inverse34[scale];
+    var down = aac.step[scale];
+    var largest = i32_trunc_sat_f32(u.peak * up + Rounding);
+    var total_bits: u64 = 0;
+    var escapes: u32 = 0;
+    var ups = f32x4_splat(up);
+    var downs = f32x4_splat(down);
+    var errors = f32x4_splat(0.0);
+    for (var k = u.start; k < u.start + u.size; k += 4) {
+        var x = v128_load(&c.x[k]);
+        var sign = i32x4_shr(x, 31);
+        var whole = i32x4_trunc_sat_f32x4(f32x4_add(f32x4_mul(v128_load(&c.power34[k]), ups), f32x4_splat(Rounding)));
+        var back = f32x4_make(aac.power43[i32x4_extract_lane(whole, 0)], aac.power43[i32x4_extract_lane(whole, 1)],
+            aac.power43[i32x4_extract_lane(whole, 2)], aac.power43[i32x4_extract_lane(whole, 3)]);
+        var error = f32x4_sub(f32x4_abs(x), f32x4_mul(back, downs));
+        errors = f32x4_add(errors, f32x4_mul(error, error));
+        var q = i32x4_sub(v128_xor(whole, sign), sign);
+        var q0 = i32x4_extract_lane(q, 0);
+        var q1 = i32x4_extract_lane(q, 1);
+        var q2 = i32x4_extract_lane(q, 2);
+        var q3 = i32x4_extract_lane(q, 3);
+        if largest <= 2 {
+            total_bits += aac.quad_bits[125 * q0 + 25 * q1 + 5 * q2 + q3 + 312];
+        } else if largest <= 7 {
+            total_bits += aac.pair_bits[15 * q0 + q1 + 112] + aac.pair_bits[15 * q2 + q3 + 112];
+        } else {
+            total_bits += aac.large_bits[pair_symbol(q0, q1, &escapes)] + aac.large_bits[pair_symbol(q2, q3, &escapes)];
+        }
+    }
+    *distortion = sum4(errors);
+    var least: u32 = 65535;
+    var books: u32 = largest > 7 ? 3 : 4;
+    for (var i: u32 = 0; i < books; i++) {
+        var field = convert(u32, total_bits & 65535);
+        least = field < least ? field : least;
+        total_bits >>= 16;
+    }
+    return least + escapes;
+}
+
+// Leaving out a unit costs its energy, unless a noise takes its place.
+[optimize(OptimizeMinSize)] fn skip_cost(u: Unit*): f32 { return u.is_noise ? 0.0 : HolePrice * u.weight * u.energy; }
+
+// Chooses the scalefactors of a channel, which are written as differences to the one before: finds the cheapest path
+// through the units, whose states are the last scalefactor. Units that are left out do not change it. Returns the
+// estimated bits.
+[optimize(OptimizeMinSize)] fn choose_scales(aac: Aac*, c: Channel*, count: u32, lambda: f32): f32 {
+    var change_cost: f32[121]; // By the scalefactor before minus the one after, plus 60
+    for (var i: u32 = 0; i <= 120; i++) {
+        change_cost[i] = lambda * convert(f32, aac.codes[11][120 - i] & 255);
+    }
+    var idle: f32[MaxUnits + 1] = default; // The cost when nothing is coded so far
+    var lows: i32[MaxUnits + 1];           // The states that are of use
+    var highs: i32[MaxUnits + 1];
+    lows[0] = 255;
+    highs[0] = -1;
+    for (var i: u32 = 0; i < count; i++) {
+        var u = &c.units[i];
+        var skipped = skip_cost(u);
+        var last = &aac.path[i][0];
+        var next = &aac.path[i + 1][0];
+        var low = lows[i];
+        var high = highs[i];
+        var from: i32 = 255; // What to try
+        var to: i32 = -1;
+        if u.peak > 0.0 && !u.is_noise && u.lowest <= u.highest {
+            from = i32_trunc_sat_f32(u.center + 2.6667 * log2_1(lambda)) - TrialsBelow;
+            from = from > u.highest - Trials + 1 ? u.highest - Trials + 1 : from;
+            from = from < u.lowest ? u.lowest : from;
+            to = from + Trials - 1 > u.highest ? u.highest : from + Trials - 1;
+            if u.base < 0 || from < u.base || to >= u.base + convert(i32, Scales) {
+                u.base = from < 8 ? 0 : from - 8;
+                for (var k: u32 = 0; k < Scales; k++) {
+                    c.distortion[i][k] = -1.0;
+                }
+            }
+        }
+        var next_low = from < low ? from : low;
+        var next_high = to > high ? to : high;
+        for (var s = next_low; s <= next_high; s++) {
+            next[s] = s >= low && s <= high ? last[s] + skipped : 1e30;
+        }
+        for (var s = from; s <= to; s++) {
+            var distortion = &c.distortion[i][s - u.base];
+            var trial_bits = &c.trial_bits[i][s - u.base];
+            if *distortion < 0.0 {
+                *trial_bits = convert(u16, try_scale(aac, c, u, s, distortion) & 65535);
+            }
+            // The first scalefactor is written elsewhere, and once more as no difference, which takes a bit.
+            var best = idle[i] + lambda;
+            var before = low > s - 60 ? low : s - 60;
+            var end = high < s + 60 ? high : s + 60;
+            var least = f32x4_splat(best);
+            while before + 3 <= end {
+                least = smaller4(least, f32x4_add(v128_load(last + before), v128_load(&change_cost[60 + before - s])));
+                before += 4;
+            }
+            best = lesser(lesser(f32x4_extract_lane(least, 0), f32x4_extract_lane(least, 1)),
+                lesser(f32x4_extract_lane(least, 2), f32x4_extract_lane(least, 3)));
+            while before <= end {
+                best = lesser(best, last[before] + change_cost[60 + before - s]);
+                before++;
+            }
+            next[s] = lesser(next[s], best + u.weight * *distortion + lambda * convert(f32, *trial_bits));
+        }
+        // No difference takes more than 19 bits, so states that are worse by more are of no use.
+        idle[i + 1] = idle[i] + skipped;
+        var limit = idle[i + 1] + lambda;
+        for (var s = next_low; s <= next_high; s++) {
+            limit = lesser(limit, next[s]);
+        }
+        limit += convert(f32, MaxCodeLength) * lambda;
+        while next_low <= next_high && next[next_low] > limit { next_low++; }
+        while next_low <= next_high && next[next_high] > limit { next_high--; }
+        lows[i + 1] = next_low <= next_high ? next_low : 255;
+        highs[i + 1] = next_low <= next_high ? next_high : -1;
+    }
+
+    // Back along the cheapest path
+    var best = idle[count];
+    var total: f32 = 0.0;
+    var state: i32 = -1;
+    for (var s = lows[count]; s <= highs[count]; s++) {
+        if aac.path[count][s] < best {
+            best = aac.path[count][s];
+            state = s;
+        }
+    }
+    var i = count;
+    while i > 0 {
+        i--;
+        var u = &c.units[i];
+        u.scale = -1;
+        if state < 0 || (state >= lows[i] && state <= highs[i]
+            && aac.path[i + 1][state] == aac.path[i][state] + skip_cost(u)) {
+            continue;
+        }
+        u.scale = state;
+        var least = idle[i] + lambda;
+        var before: i32 = -1;
+        for (var s = lows[i]; s <= highs[i]; s++) {
+            if abs(s - state) <= 60 && aac.path[i][s] + change_cost[60 + s - state] < least {
+                least = aac.path[i][s] + change_cost[60 + s - state];
+                before = s;
+            }
+        }
+        var change: u32 = before < 0 ? 1 : aac.codes[11][60 + state - before] & 255;
+        total += convert(f32, convert(u32, c.trial_bits[i][state - u.base]) + change);
+        state = before;
+    }
+    return total;
+}
+
+// ---------------------------------------------------------------------------------------
+// Quantization and codebooks
+// ---------------------------------------------------------------------------------------
+var book_largest: i32[12] = {0, 1, 1, 2, 2, 4, 4, 7, 7, 12, 12, 15}; // Book 11 has escapes.
+
+[optimize(OptimizeMinSize)] fn quantize(aac: Aac*, c: Channel*, u: Unit*): void {
+    var up: f32 = u.scale < 0 ? 0.0 : aac.inverse34[u.scale];
+    // Four at a time. The conversion to integers saturates, and the low 16 bits are kept.
+    var ups = f32x4_splat(up);
+    var rounding = f32x4_splat(Rounding);
+    var zero = f32x4_splat(0.0);
+    for (var k = u.start; k < u.start + u.size; k += 4) {
+        var q = i32x4_trunc_sat_f32x4(f32x4_add(f32x4_mul(v128_load(&c.power34[k]), ups), rounding));
+        var signed = v128_bitselect(i32x4_neg(q), q, f32x4_lt(v128_load(&c.x[k]), zero));
+        var low = i8x16_shuffle(signed, signed, 0, 1, 4, 5, 8, 9, 12, 13, 0, 1, 4, 5, 8, 9, 12, 13);
+        v128_store64_lane(&c.q[k], low, 0);
+    }
+}
+
+[optimize(OptimizeMinSize)] fn find_largest(c: Channel*, u: Unit*): i32 {
+    var lanes = i32x4_splat(0);
+    for (var k = u.start; k < u.start + u.size; k += 4) {
+        lanes = i32x4_max(lanes, i32x4_abs(i32x4_load16x4(&c.q[k])));
+    }
+    var a = i32x4_extract_lane(lanes, 0);
+    var b = i32x4_extract_lane(lanes, 1);
+    var c2 = i32x4_extract_lane(lanes, 2);
+    var d = i32x4_extract_lane(lanes, 3);
+    var first = a > b ? a : b;
+    var second = c2 > d ? c2 : d;
+    return first > second ? first : second;
+}
+
+// Units that have become zero since the scalefactors were chosen need none, unless their neighbors are too far
+// apart for one step.
+[optimize(OptimizeMinSize)] fn drop_scales(c: Channel*, count: u32): void {
+    var next: u32 = 0; // The first unit after the last one that is not zero
+    for (var i: u32 = 0; i <= count; i++) {
+        if i < count && (c.units[i].scale < 0 || find_largest(c, &c.units[i]) == 0) { continue; }
+        if i == count || next == 0 || abs(c.units[i].scale - c.units[next - 1].scale) <= 60 {
+            for (var k = next; k < i; k++) {
+                c.units[k].scale = -1;
+            }
+        }
+        next = i + 1;
+    }
+}
+
+[optimize(OptimizeMinSize)] fn field16(value: u64, book: u32): u32 { return convert(u32, value >> (16 * ((book - 1) % 4)) & 65535); }
+
+// The bits of a unit in every book
+[optimize(OptimizeMinSize)] fn count_bits(aac: Aac*, c: Channel*, u: Unit*, out: u32*): void {
+    for (var book: u32 = 0; book < AllBooks; book++) {
+        out[book] = Unusable;
+    }
+    if u.is_noise {
+        out[NoiseBook] = 3; // About what the loudness takes
+        return;
+    }
+    var largest = find_largest(c, u);
+    var quads: u64 = 0;
+    var pairs: u64 = 0;
+    var large: u64 = 0;
+    var escapes: u32 = 0;
+    for (var k = u.start; k < u.start + u.size; k += 2) {
+        var q = &c.q[k];
+        var q0 = convert(i32, q[0]);
+        var q1 = convert(i32, q[1]);
+        if largest <= 2 && k % 4 == 0 {
+            quads += aac.quad_bits[125 * q0 + 25 * q1 + 5 * convert(i32, q[2]) + convert(i32, q[3]) + 312];
+        }
+        if largest <= 7 {
+            pairs += aac.pair_bits[15 * q0 + q1 + 112];
+        }
+        if largest > 2 {
+            large += aac.large_bits[pair_symbol(q0, q1, &escapes)];
+        }
+    }
+    // Zeros need no book, but they may go along with their neighbors if that saves a section. Then they have a
+    // scalefactor, the same as before.
+    if largest == 0 && u.scale < 0 { out[0] = 0; }
+    for (var book: u32 = 1; book < Books; book++) {
+        // 9 to 11 never suit small values.
+        if (largest <= book_largest[book] || book == 11) && (largest > 2 || book < 9) {
+            var packed = book < 5 ? quads : book < 9 ? pairs : large;
+            out[book] = field16(packed, book) + escapes + (largest == 0 ? 1 : 0);
+        }
+    }
+}
+
+// Finds the cheapest sections: runs of units with the same book.
+[optimize(OptimizeMinSize)] fn choose_books(aac: Aac*, c: Channel*, count: u32, is_short: bool): void {
+    var header: u32 = is_short ? 7 : 9;
+    var start: u32 = 0;
+    while start < count {
+        var cost: u32[14];
+        var best: u32 = 0;
+        var from: u8[14][MaxUnits];
+        var best_book: u8 = 0;
+        var end = start;
+        while end < count && c.units[end].group == c.units[start].group {
+            var bits_of: u32[14];
+            var next_best: u32 = 4294967295;
+            var next_book: u8 = 0;
+            count_bits(aac, c, &c.units[end], &bits_of[0]);
+            for (var book: u8 = 0; book < 14; book++) {
+                var is_new = end == start || best + header < cost[book];
+                from[end][book] = is_new ? best_book : book;
+                cost[book] = (is_new ? best + header : cost[book]) + bits_of[book];
+                if cost[book] < next_best {
+                    next_best = cost[book];
+                    next_book = book;
+                }
+            }
+            best = next_best;
+            best_book = next_book;
+            end++;
+        }
+        var i = end;
+        while i > start {
+            i--;
+            c.units[i].book = best_book;
+            best_book = from[i][best_book];
+        }
+        start = end;
+    }
+}
+
+// Quantizes once more, now that the books are known: where a value is about between two others, the error of the
+// smaller one may be worth the bits that it saves.
+[optimize(OptimizeMinSize)] fn refine(aac: Aac*, c: Channel*, count: u32, lambda: f32): void {
+    var places: u8[4][3] = {{125, 25, 5, 1}, {15, 1, 15, 1}, {17, 1, 17, 1}};
+    for (var i: u32 = 0; i < count; i++) {
+        var u = &c.units[i];
+        if u.book == 0 || u.scale < 0 { continue; }
+        var book = convert(u32, u.book);
+        var kind = (book - 1) / 4;
+        var shift = 16 * ((book - 1) % 4);
+        var tuple: u32 = kind != 0 ? 2 : 4;
+        // The table, and where its symbol 0 is
+        var table = kind == 0 ? &aac.quad_bits[0] : kind == 1 ? &aac.pair_bits[0] : &aac.large_bits[0];
+        var zero: i32 = kind == 0 ? 312 : kind == 1 ? 112 : 0;
+        var up = aac.inverse34[u.scale];
+        var down = aac.step[u.scale];
+        var price = DoubtPrice * lambda / u.weight;
+        var limit = book_largest[book];
+        var ups = f32x4_splat(up);
+        for (var k = u.start; k < u.start + u.size; k += 4) {
+            var y = f32x4_mul(v128_load(&c.power34[k]), ups);
+            var whole_lanes = i32x4_trunc_sat_f32x4(y);
+            var part = f32x4_sub(y, f32x4_convert_i32x4(whole_lanes));
+            var above = f32x4_gt(part, f32x4_splat(DoubtLow)); // All ones, which is -1, where true
+            var rounded_lanes = i32x4_sub(whole_lanes, above);
+            var doubt_lanes = v128_and(v128_and(above, v128_or(f32x4_lt(part, f32x4_splat(DoubtHigh)),
+                i32x4_eq(whole_lanes, i32x4_splat(0)))), i32x4_le(rounded_lanes, i32x4_splat(limit)));
+            // value: rounded where the book has it, else the magnitude that quantize gave.
+            var value_lanes = v128_bitselect(rounded_lanes, i32x4_abs(i32x4_load16x4(&c.q[k])),
+                i32x4_le(rounded_lanes, i32x4_splat(limit)));
+            if !v128_any_true(doubt_lanes) {
+                refine_store(&c.q[k], value_lanes, v128_load(&c.x[k]));
+                continue;
+            }
+            var whole: i32[4];
+            var rounded: i32[4];
+            var doubt: i32[4];
+            var value: i32[4];
+            var step: i32[4];
+            v128_store(&whole[0], whole_lanes);
+            v128_store(&rounded[0], rounded_lanes);
+            v128_store(&doubt[0], doubt_lanes);
+            v128_store(&value[0], value_lanes);
+            for (var t: u32 = 0; t < 4; t += tuple) {
+                var symbol: i32 = 0;
+                for (var j = t; j < t + tuple; j++) {
+                    var place = convert(i32, places[kind][j]);
+                    step[j] = kind < 2 && c.x[k + j] < 0.0 ? -place : place;
+                    symbol += step[j] * (value[j] > 15 ? 16 : value[j]);
+                }
+                for (var j = t; j < t + tuple; j++) {
+                    if doubt[j] != 0 {
+                        var x = f32_abs(c.x[k + j]);
+                        var high = x - aac.power43[rounded[j]] * down;
+                        var low = x - aac.power43[whole[j]] * down;
+                        var saved = bits(i32, convert(u32, table[zero + symbol] >> shift & 65535))
+                            - bits(i32, convert(u32, table[zero + symbol - step[j]] >> shift & 65535));
+                        if low * low - high * high < price * convert(f32, saved) {
+                            symbol -= step[j];
+                            value[j] = whole[j];
+                        }
+                    }
+                }
+            }
+            refine_store(&c.q[k], v128_load(&value[0]), v128_load(&c.x[k]));
+        }
+    }
+}
+
+// Stores the low 16 bits of four values, negated where x is negative.
+[optimize(OptimizeMinSize | OptimizeAlwaysInline)] fn refine_store(q: i16*, value: v128, x: v128): void {
+    var signed = v128_bitselect(i32x4_neg(value), value, f32x4_lt(x, f32x4_splat(0.0)));
+    v128_store64_lane(q, i8x16_shuffle(signed, signed, 0, 1, 4, 5, 8, 9, 12, 13, 0, 1, 4, 5, 8, 9, 12, 13), 0);
+}
+
+// ---------------------------------------------------------------------------------------
+// Writing
+// ---------------------------------------------------------------------------------------
+[optimize(OptimizeMinSize)] fn put_code(aac: Aac*, w: BitWriter*, book: u32, symbol: u32): void {
+    var code = aac.codes[book][symbol];
+    w.put(code >> 8, code & 255);
+}
+
+[optimize(OptimizeMinSize)] fn put_window(w: BitWriter*, e: Element*, bands: u32): void {
+    w.put(0, 1);
+    w.put(e.sequence, 2);
+    w.put(e.shape, 1);
+    if e.sequence == Sequence.EightShort {
+        w.put(bands, 4);
+        for (var g: u32 = 0; g < e.groups; g++) {
+            for (var i: u32 = 0; i < e.group_size[g]; i++) {
+                if g != 0 || i != 0 {
+                    w.put(i > 0 ? 1 : 0, 1); // Whether the window is in the group of the one before
+                }
+            }
+        }
+    } else {
+        w.put(bands, 6);
+        w.put(0, 1); // No prediction from the last frame
+    }
+}
+
+[optimize(OptimizeMinSize)] fn put_sections(w: BitWriter*, e: Element*, c: Channel*, bands: u32): void {
+    var length_bits: u32 = e.sequence == Sequence.EightShort ? 3 : 5;
+    var longest = (convert(u32, 1) << length_bits) - 1;
+    for (var g: u32 = 0; g < e.groups; g++) {
+        var units = &c.units[g * e.bands];
+        var start: u32 = 0;
+        while start < bands {
+            var end = start;
+            while end < bands && units[end].book == units[start].book { end++; }
+            w.put(units[start].book, 4);
+            var left = end - start;
+            while left >= longest {
+                w.put(longest, length_bits);
+                left -= longest;
+            }
+            w.put(left, length_bits);
+            start = end;
+        }
+    }
+}
+
+// Writes the scalefactors after the first one, and the loudness of the bands that are noise.
+[optimize(OptimizeMinSize)] fn put_scales(aac: Aac*, w: BitWriter*, e: Element*, c: Channel*, first_scale: i32): void {
+    var scale = first_scale;
+    var noise = scale - 90;
+    var is_first_noise = true;
+    for (var i: u32 = 0; i < e.unit_count; i++) {
+        var u = &c.units[i];
+        if u.book == NoiseBook {
+            var limit: i32 = is_first_noise ? 255 : 60;
+            var change = u.noise - noise;
+            change = change < -limit ? -limit : change > limit ? limit : change;
+            if is_first_noise {
+                w.put(bits(u32, change + 256), 9);
+            } else {
+                put_code(aac, w, 11, bits(u32, 60 + change));
+            }
+            is_first_noise = false;
+            noise += change;
+        } else if u.book != 0 {
+            var next = u.scale < 0 ? scale : u.scale;
+            put_code(aac, w, 11, bits(u32, 60 + next - scale));
+            scale = next;
+        }
+    }
+}
+
+[optimize(OptimizeMinSize)] fn put_unit(aac: Aac*, w: BitWriter*, c: Channel*, u: Unit*): void {
+    var places: u8[12] = {0, 3, 3, 3, 3, 9, 9, 8, 8, 13, 13, 17};
+    var book = convert(u32, u.book);
+    var tuple: u32 = book < 5 ? 4 : 2;
+    var has_signs = book < 3 || book == 5 || book == 6;
+    for (var k = u.start; k < u.start + u.size; k += tuple) {
+        var q = &c.q[k];
+        var symbol: i32 = 0;
+        for (var j: u32 = 0; j < tuple; j++) {
+            var magnitude = abs(convert(i32, q[j]));
+            var value = magnitude > 16 ? 16 : magnitude;
+            symbol = symbol * convert(i32, places[book]) + (has_signs && q[j] < 0 ? -value : value);
+        }
+        put_code(aac, w, book - 1, bits(u32, symbol + (has_signs ? 40 : 0)));
+        for (var j: u32 = 0; j < tuple; j++) {
+            if q[j] != 0 && !has_signs { w.put(q[j] < 0 ? 1 : 0, 1); }
+        }
+        for (var j: u32 = 0; j < tuple; j++) {
+            var magnitude = bits(u32, abs(convert(i32, q[j])));
+            if magnitude > 15 {
+                var size = 31 - clz32(magnitude);
+                w.put((convert(u32, 1) << (size - 3)) - 2, size - 3);
+                w.put(magnitude - (convert(u32, 1) << size), size);
+            }
+        }
+    }
+}
+
+[optimize(OptimizeMinSize)] fn put_channel(aac: Aac*, w: BitWriter*, e: Element*, c: Channel*, bands: u32): void {
+    var scale: i32 = 0;
+    var i = e.unit_count;
+    while i > 0 {
+        i--;
+        scale = c.units[i].scale < 0 ? scale : c.units[i].scale;
+    }
+    w.put(bits(u32, scale), 8);
+    if e.channels == 1 { put_window(w, e, bands); }
+    put_sections(w, e, c, bands);
+    put_scales(aac, w, e, c, scale);
+    w.put(0, 1); // No pulses
+    w.put(e.filter.order != 0 ? 1 : 0, 1);
+    if e.filter.order != 0 {
+        w.put(1, 2); // One filter
+        w.put(1, 1); // of 4 bits for each coefficient
+        w.put(aac.longs.count - e.filter.start, 6);
+        w.put(e.filter.order, 5);
+        w.put(0, 2); // that runs upward and has all 4 bits.
+        for (var k: u32 = 0; k < e.filter.order; k++) {
+            w.put(bits(u32, e.filter.index[k] & 15), 4);
+        }
+    }
+    w.put(0, 1); // No gain control
+    for (var k: u32 = 0; k < e.unit_count; k++) {
+        if c.units[k].book != 0 && c.units[k].book != NoiseBook { put_unit(aac, w, c, &c.units[k]); }
+    }
+}
+
+[optimize(OptimizeMinSize)] fn put_frame(aac: Aac*, out: u8*): u32 {
+    var w: BitWriter = {out: out, room: aac_max_packet(aac), ..default};
+    for (var i: u32 = 0; i < aac.elements; i++) {
+        var e = &aac.element[i];
+        var c = aac.channel + e.first;
+        var pair = e.channels == 2;
+        var bands: u32 = 0;
+        var any: u32 = 0;
+        var all: u32 = 1;
+        for (var k: u32 = 0; k < e.unit_count; k++) {
+            if c[0].units[k].book != 0 || (pair && c[1].units[k].book != 0) {
+                bands = c[0].units[k].band >= bands ? c[0].units[k].band + 1 : bands;
+                any |= e.ms[k];
+                all &= e.ms[k];
+            }
+        }
+        w.put(e.kind, 3);
+        w.put(e.tag, 4);
+        if pair {
+            w.put(1, 1); // Both channels have the same window.
+            put_window(&w, e, bands);
+            w.put(any + (any & all), 2);
+            for (var k: u32 = 0; any != 0 && all == 0 && k < e.unit_count; k++) {
+                if c[0].units[k].band < bands { w.put(e.ms[k], 1); }
+            }
+        }
+        for (var j: u32 = 0; j < e.channels; j++) {
+            put_channel(aac, &w, e, &c[j], bands);
+        }
+    }
+    w.put(ElementKind.End, 3);
+    w.put(0, (8 - w.count) % 8);
+    return w.size;
+}
+
+// ---------------------------------------------------------------------------------------
+// Encoding
+// ---------------------------------------------------------------------------------------
+
+// Chooses all scalefactors for a level. Returns the estimated bits.
+[optimize(OptimizeMinSize)] fn plan(aac: Aac*, level: f32): f32 {
+    var total: f32 = 16.0;
+    for (var i: u32 = 0; i < aac.elements; i++) {
+        var e = &aac.element[i];
+        total += 40.0;
+        for (var j: u32 = 0; j < e.channels; j++) {
+            total += choose_scales(aac, aac.channel + e.first + j, e.unit_count, exp2_1(level));
+        }
+    }
+    return total * aac.ratio;
+}
+
+// Changes the level until the plan takes about the wanted bits, if there is such a level. Returns what it takes.
+[optimize(OptimizeMinSize)] fn approach(aac: Aac*, level: f32*, estimate: f32, wanted: f32): f32 {
+    var total = estimate;
+    var slope = 0.35 * wanted; // Bits for each unit of the level
+    for (var i: u32 = 0; i < 10 && f32_abs(total - wanted) > 0.03 * wanted; i++) {
+        var step = lesser(greater((total - wanted) / slope, -3.0), 3.0);
+        var next = lesser(greater(*level + step, Lowest), Highest);
+        var change = next - *level;
+        if change == 0.0 { break; }
+        var now = plan(aac, next);
+        slope = lesser(greater((total - now) / change, 0.15 * wanted), 2.0 * wanted);
+        *level = next;
+        total = now;
+    }
+    return total;
+}
+
+// Quantizes as planned, and writes the frame. Returns its size.
+[optimize(OptimizeMinSize)] fn finish(aac: Aac*, level: f32, out: u8*): u32 {
+    for (var i: u32 = 0; i < aac.elements; i++) {
+        var e = &aac.element[i];
+        for (var j: u32 = 0; j < e.channels; j++) {
+            var c = aac.channel + e.first + j;
+            for (var k: u32 = 0; k < e.unit_count; k++) {
+                quantize(aac, c, &c.units[k]);
+            }
+            choose_books(aac, c, e.unit_count, e.sequence == Sequence.EightShort);
+            refine(aac, c, e.unit_count, exp2_1(level));
+            drop_scales(c, e.unit_count);
+            choose_books(aac, c, e.unit_count, e.sequence == Sequence.EightShort);
+        }
+    }
+    return put_frame(aac, out);
+}
+
+// Leaves nothing to write but the frame itself, which always fits.
+[optimize(OptimizeMinSize)] fn give_up(aac: Aac*): void {
+    for (var i: u32 = 0; i < aac.elements; i++) {
+        aac.element[i].filter.order = 0;
+    }
+    for (var i: u32 = 0; i < aac.channels; i++) {
+        for (var k: u32 = 0; k < MaxUnits; k++) {
+            aac.channel[i].units[k].scale = -1;
+            aac.channel[i].units[k].is_noise = false;
+        }
+    }
+}
+
+// Encodes AacFrame samples per channel into a raw_data_block. Returns its size.
+[optimize(OptimizeMinSize)] fn aac_encode(aac: Aac*, samples: f32**, out: u8*): u32 {
+    for (var i: u32 = 0; i < aac.channels; i++) {
+        var history = &aac.channel[i].samples[0];
+        copy(history, history + Long, 2 * Long * 4);
+        for (var k: u32 = 0; k < Long; k++) {
+            var x = samples[i][k];
+            history[2 * Long + k] = x != x ? 0.0 : lesser(greater(x, -16.0), 16.0);
+        }
+    }
+    for (var i: u32 = 0; i < aac.elements; i++) {
+        var e = &aac.element[i];
+        var was_short = e.sequence == Sequence.EightShort;
+        var is_short = e.next_short;
+        analyze(aac, e);
+        is_short = is_short || (was_short && e.next_short); // No long window fits between two short ones.
+        e.sequence = is_short ? Sequence.EightShort : was_short ? Sequence.LongStop
+            : e.next_short ? Sequence.LongStart : Sequence.OnlyLong;
+        e.last_shape = e.shape;
+        e.shape = 0;
+        prepare(aac, e);
+    }
+
+    // The usual level, a bit higher or lower as the reservoir is emptier or fuller than half. It is changed only if the
+    // reservoir would run over, or give too much to a single frame.
+    var average = aac.bits_per_frame;
+    var most = average + Drain * aac.fill;
+    var least = average + aac.fill - aac.capacity;
+    var lean: f32 = aac.capacity > 0.0 ? 0.5 - aac.fill / aac.capacity : 0.0;
+    var planned = greater(aac.slow + Pull * lean, Lowest);
+    var level = planned;
+    var estimate = plan(aac, level);
+    if !aac.started && estimate > 0.1 * average { // The first sound tells what is usual.
+        estimate = approach(aac, &level, estimate, 1.2 * average);
+        aac.started = true;
+    }
+    if estimate < least { estimate = approach(aac, &level, estimate, least); }
+    if estimate > most { estimate = approach(aac, &level, estimate, most); }
+    if level != planned { aac.slow = level - Pull * lean; }
+
+    // What was estimated may still turn out to be too large.
+    var limit = lesser(convert(f32, 8 * aac_max_packet(aac)), average + aac.fill);
+    var size = finish(aac, level, out);
+    for (var tries: u32 = 1; convert(f32, 8 * size) > limit && tries < 10; tries++) {
+        level += convert(f32, tries);
+        if tries < 9 {
+            plan(aac, level);
+        } else {
+            give_up(aac);
+        }
+        size = finish(aac, level, out);
+    }
+    var used = convert(f32, 8 * size);
+    if used > 0.3 * average {
+        aac.ratio += 0.1 * aac.ratio * (used / estimate - 1.0);
+    }
+    aac.slow = greater(aac.slow + Push * lean * lesser(1.0, used / average), Lowest);
+    aac.fill = greater(lesser(aac.fill + average - used, aac.capacity), 0.0);
+    return size;
+}

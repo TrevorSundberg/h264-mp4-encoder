@@ -1,0 +1,225 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Loads the core module for the realm instance: the one that the package's entry embeds (compiled by the entry while
+// the realm started, or unpacked here), or that slim.mjs finds beside itself, or what the `wasm` option names, with the
+// error messages of each. Also what the entry hands the realm.
+import tower;
+import library.js;
+import library.bytes;
+import library.bytes_types;
+import library.js.node;
+import js_helpers;
+import native;
+
+struct Realm {
+    // From the entry (generated build/templates/entry.js): { instantiate, version, wasm, early, unpack, exports }.
+    // `instantiate` starts another module with a bridge of its own; `early` is the promise of the embedded module's
+    // WebAssembly.Module where the entry compiled it while the realm started (or undefined); `unpack` decodes an
+    // embedded text; `exports` are the realm instance's own exports.
+    host: JsValue;
+    // The services object that every encoder receives.
+    services: JsValue;
+    // The promise of the embedded module, compiled once and shared; failed while there is none.
+    embedded: JsValue;
+    // host.early was looked at: it is used once, so that after a failed compile the next attempt compiles again.
+    early_taken: bool;
+}
+
+fn new_realm(): Realm* {
+    var realm = alloc(Realm, 1);
+    *realm = default;
+    return realm;
+}
+
+fn realm(): Realm* { return comptime(new_realm()); }
+
+fn realm_host(): JsValue { return realm().host; }
+fn realm_services(): JsValue { return realm().services; }
+
+// The realm instance's own WebAssembly.Table (host.exports, from the entry), through whose slots the sync encoders call
+// their cores (frames.tower); undefined if the entry gave no exports.
+fn realm_table(): JsValue {
+    var exports = get_optional(realm().host, "exports");
+    if exports.failed() || exports.is_nullish() {
+        js_exception();
+        return js_undefined();
+    }
+    var table = get_optional(exports, "__indirect_function_table");
+    if table.failed() {
+        js_exception();
+        return js_undefined();
+    }
+    return table;
+}
+
+fn new_realm_native(): Native* {
+    var native = alloc(Native, 1);
+    *native = default;
+    return native;
+}
+
+// The realm instance itself, seen through its exports as a core instance is. It has the exports of the muxer
+// (src/mp4/muxer.tower), for the containers of worker encoders (container.tower).
+fn realm_native(): Native* { return comptime(new_realm_native()); }
+
+// Keeps what the entry hands over, once per realm. Returns the services object, new or as it was.
+fn realm_open(host: JsValue): JsValue {
+    var state = realm();
+    if state.host.failed() {
+        state.host = host.permanent();
+        state.services = js_object().permanent();
+        native_open(realm_native(), host.get("exports"));
+    }
+    return state.services;
+}
+
+// Every encoder has an instance of its own, so dropping the encoder releases all of its memory. Returns a
+// promise of the new instance's bridge object.
+fn realm_instantiate(module: JsValue): JsValue {
+    return realm().host.get("instantiate").invoke1(module);
+}
+
+// ---------------------------------------------------------------------------------------
+// The embedded module
+// ---------------------------------------------------------------------------------------
+
+// An embedded module's text (the entry's simd.wasm, the webgpu file's module): a promise of the module's bytes, or a
+// failed value with the exception pending. host.unpack decodes it at once with a new instance of the entry's decoder,
+// whose memory lasts only as long as the call: the first one's memory became the realm's.
+fn unpack(text: JsValue): JsValue {
+    var decoded = realm_host().get("unpack").invoke1(text);
+    if decoded.failed() { return decoded; }
+    return js_resolved(decoded);
+}
+
+// ---------------------------------------------------------------------------------------
+// Modules from any source
+// ---------------------------------------------------------------------------------------
+
+fn compile_failed(context: usize, error: JsValue): JsValue {
+    var text: Text = default;
+    defer text.dispose();
+    text.add("Cannot compile the WebAssembly: ");
+    text.add_template(error.get("message"));
+    text.add(". If this engine lacks SIMD, pass { wasm } with the URL of h264-mp4-encoder/scalar.wasm.");
+    if text.failed { return js_failed(); }
+    return js_throw(js_error_text(JsErrorKind.Error, text.buffer.data, text.buffer.length, error));
+}
+
+// A promise of the compiled module; a failure rejects with an error of ours that has the engine's as its cause.
+fn compile_bytes(bytes: JsValue): JsValue {
+    var compiled = js_global("WebAssembly").call1("compile", bytes);
+    if compiled.failed() { compiled = js_rejected(js_exception()); }
+    return compiled.then(null, compile_failed, 0);
+}
+
+fn compile_downloaded(context: usize, bytes: JsValue): JsValue { return compile_bytes(bytes); }
+
+fn response_arrived(context: usize, response: JsValue): JsValue {
+    var ok = response.get("ok");
+    if ok.failed() { return ok; }
+    if !ok.truthy() {
+        var text: Text = default;
+        defer text.dispose();
+        text.add("Cannot load the WebAssembly from ");
+        text.add_template(response.get("url"));
+        text.add(": HTTP ");
+        text.add_template(response.get("status"));
+        return js_throw(text.error(JsErrorKind.Error));
+    }
+    // Not compileStreaming, which rejects servers that send the wrong MIME type.
+    return response.call0("arrayBuffer");
+}
+
+// Whether String(source) starts with "file:". False with the exception pending if String() threw.
+fn names_file(source: JsValue, is_file: bool*): bool {
+    var text: ByteBuffer = default;
+    defer bytes_dispose(&text);
+    if !source.utf8(&text) { return false; }
+    *is_file = text.length >= 5 && bytes_compare(text.data, 5, "file:", 5) == 0;
+    return true;
+}
+
+// The bytes of a URL, a string or a Response: always a promise.
+fn download(source: JsValue): JsValue {
+    var is_response = source.instanceof("Response");
+    if !is_response {
+        // Node's fetch cannot read files, which is where the slim build finds its .wasm in Node.
+        var is_file = false;
+        if !names_file(source, &is_file) { return js_rejected(js_exception()); }
+        if is_file {
+            var files = js_node_builtin("node:fs/promises");
+            if files.failed() { return js_rejected(js_exception()); }
+            if files.truthy() {
+                var read = files.call1("readFile", js_new1("URL", source));
+                return read.failed() ? js_rejected(js_exception()) : read;
+            }
+        }
+    }
+    var response = is_response ? js_resolved(source) : js_global("fetch").invoke1(source);
+    if response.failed() { return js_rejected(js_exception()); }
+    return response.then(response_arrived, null, 0);
+}
+
+// Compiles any source that the `wasm` option may be: always a promise of a WebAssembly.Module.
+fn compile_source(source: JsValue): JsValue {
+    if source.instanceof_value(js_global("WebAssembly").get("Module")) { return js_resolved(source); }
+    if source.is_string() || source.instanceof("URL") || source.instanceof("Response") {
+        return download(source).then(compile_downloaded, null, 0);
+    }
+    return compile_bytes(source);
+}
+
+// What unpack or host.early gave: bytes to compile, or the module itself.
+fn compile_unpacked(context: usize, value: JsValue): JsValue {
+    if value.instanceof_value(js_global("WebAssembly").get("Module")) { return value; }
+    return compile_bytes(value);
+}
+
+// Allows another attempt after a failure, instead of failing forever.
+fn forget_embedded(context: usize, error: JsValue): JsValue {
+    var state = realm();
+    state.embedded.release();
+    state.embedded = js_failed();
+    return js_undefined();
+}
+
+// Compiles a module: a promise of a WebAssembly.Module. Without a source, the embedded one, compiled once and shared. A
+// failed value (exception pending) if it fails before there is a promise.
+fn load_module(input: JsValue): JsValue {
+    var source = input.get("wasm");
+    if source.truthy() {
+        // The entry consumed caller-owned buffers and Response bodies before yielding.
+        var compiling = input.get("compiling");
+        if compiling.truthy() { return compiling.then(null, compile_failed, 0); }
+        var reading = input.get("reading");
+        if reading.truthy() { return reading.then(compile_downloaded, null, 0); }
+        return compile_source(source);
+    }
+    var state = realm();
+    if state.embedded.failed() {
+        var wasm = state.host.get("wasm");
+        if wasm.failed() { return wasm; }
+        var compiling = js_failed();
+        if wasm.is_string() {
+            // The entry's compile of this text, the first time only: after a failure the text is unpacked and compiled
+            // again.
+            var unpacked = js_undefined();
+            if !state.early_taken {
+                state.early_taken = true;
+                unpacked = state.host.get("early");
+                if unpacked.failed() { return unpacked; }
+            }
+            if unpacked.is_undefined() { unpacked = unpack(wasm); }
+            if unpacked.failed() { return unpacked; }
+            // A compile that the entry started and that failed is reported as compile_bytes reports one.
+            compiling = unpacked.then(compile_unpacked, compile_failed, 0);
+        } else {
+            compiling = compile_source(wasm);
+        }
+        if compiling.failed() { return compiling; }
+        state.embedded = compiling.keep();
+        compiling.then(null, forget_embedded, 0);
+    }
+    return state.embedded;
+}

@@ -1,0 +1,211 @@
+// The kernels of the H.264 encoder: the small functions that most of the time goes to.
+//
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md). Based on minih264, see THIRD_PARTY_LICENSES.md.
+//
+// Each kernel has two versions with the same result, in plain/ (for scalar.wasm) and in simd/ (for simd.wasm). The
+// functions here choose between them at compile time with HME_SIMD (src/module/hme.tower). They are always inlined, so
+// the call is direct, and the version that is not chosen is not in the module at all. The test in
+// test/native/kernels.tower compares both versions.
+import tower;
+import types;
+import .module.hme;
+import library.optimization;
+import plain.qpel as plain_qpel;
+import plain.deblock as plain_deblock;
+import plain.intra as plain_intra;
+import plain.cavlc as plain_cavlc;
+import plain.sad as plain_sad;
+import plain.transform as plain_transform;
+import plain.denoise as plain_denoise;
+import simd.qpel as simd_qpel;
+import simd.deblock as simd_deblock;
+import simd.intra as simd_intra;
+import simd.cavlc as simd_cavlc;
+import simd.sad as simd_sad;
+import simd.transform as simd_transform;
+import simd.denoise as simd_denoise;
+
+// Motion compensation
+
+[optimize(OptimizeAlwaysInline)]
+fn qpel_interpolate_chroma(src: u8*, src_stride: i32, dst: u8*, wh: Point, dxdy: Point): void {
+    comptime if HME_SIMD {
+        simd_qpel.qpel_interpolate_chroma(src, src_stride, dst, wh, dxdy);
+    } else {
+        plain_qpel.qpel_interpolate_chroma(src, src_stride, dst, wh, dxdy);
+    }
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn qpel_interpolate_luma(src: u8*, src_stride: i32, dst: u8*, wh: Point, dxdy: Point): void {
+    comptime if HME_SIMD {
+        simd_qpel.qpel_interpolate_luma(src, src_stride, dst, wh, dxdy);
+    } else {
+        plain_qpel.qpel_interpolate_luma(src, src_stride, dst, wh, dxdy);
+    }
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn qpel_average_wh_align(p0: u8*, p1: u8*, d: u8*, wh: Point): void {
+    comptime if HME_SIMD {
+        simd_qpel.qpel_average_wh_align(p0, p1, d, wh);
+    } else {
+        plain_qpel.qpel_average_wh_align(p0, p1, d, wh);
+    }
+}
+
+// Deblocking filter
+
+[optimize(OptimizeAlwaysInline)]
+fn deblock_chroma(pSrcDst: u8*, srcdstStep: i32, par: DeblockParams*): void {
+    comptime if HME_SIMD {
+        simd_deblock.deblock_chroma(pSrcDst, srcdstStep, par);
+    } else {
+        plain_deblock.deblock_chroma(pSrcDst, srcdstStep, par);
+    }
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn deblock_luma(pSrcDst: u8*, srcdstStep: i32, par: DeblockParams*): void {
+    comptime if HME_SIMD {
+        simd_deblock.deblock_luma(pSrcDst, srcdstStep, par);
+    } else {
+        plain_deblock.deblock_luma(pSrcDst, srcdstStep, par);
+    }
+}
+
+// Intra prediction
+
+[optimize(OptimizeAlwaysInline)]
+fn intra_predict_chroma(predict: Pixel*, left: Pixel*, top: Pixel*, mode: i32): void {
+    comptime if HME_SIMD {
+        simd_intra.intra_predict_chroma(predict, left, top, mode);
+    } else {
+        plain_intra.intra_predict_chroma(predict, left, top, mode);
+    }
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn intra_predict_16x16(predict: Pixel*, left: Pixel*, top: Pixel*, mode: i32): void {
+    comptime if HME_SIMD {
+        simd_intra.intra_predict_16x16(predict, left, top, mode);
+    } else {
+        plain_intra.intra_predict_16x16(predict, left, top, mode);
+    }
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn intra_choose_4x4_mode(blockin: Pixel*, blockpred: Pixel*, avail: i32, edge: Pixel*, mpred: i32, penalty: i32): i32 {
+    comptime if HME_SIMD {
+        return simd_intra.intra_choose_4x4_mode(blockin, blockpred, avail, edge, mpred, penalty);
+    } else {
+        return plain_intra.intra_choose_4x4_mode(blockin, blockpred, avail, edge, mpred, penalty);
+    }
+}
+
+// CAVLC
+
+[optimize(OptimizeAlwaysInline)]
+fn vlc_encode(bs: BitStream*, quant: i16*, maxNumCoeff: i32, nz_ctx: u8*): void {
+    comptime if HME_SIMD {
+        simd_cavlc.vlc_encode(bs, quant, maxNumCoeff, nz_ctx);
+    } else {
+        plain_cavlc.vlc_encode(bs, quant, maxNumCoeff, nz_ctx);
+    }
+}
+
+// Block differences and copies
+
+[optimize(OptimizeAlwaysInline)]
+fn sad_mb_8x8(a: Pixel*, a_stride: i32, b: Pixel*, sad: i32*): i32 {
+    comptime if HME_SIMD {
+        return simd_sad.sad_mb_8x8(a, a_stride, b, sad);
+    } else {
+        return plain_sad.sad_mb_8x8(a, a_stride, b, sad);
+    }
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn sad_mb_wh(a: Pixel*, a_stride: i32, b: Pixel*, wh: Point): i32 {
+    comptime if HME_SIMD {
+        return simd_sad.sad_mb_wh(a, a_stride, b, wh);
+    } else {
+        return plain_sad.sad_mb_wh(a, a_stride, b, wh);
+    }
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn copy_8x8(d: Pixel*, d_stride: i32, s: Pixel*): void {
+    comptime if HME_SIMD {
+        simd_sad.copy_8x8(d, d_stride, s);
+    } else {
+        plain_sad.copy_8x8(d, d_stride, s);
+    }
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn copy_16x16(d: Pixel*, d_stride: i32, s: Pixel*, s_stride: i32): void {
+    comptime if HME_SIMD {
+        simd_sad.copy_16x16(d, d_stride, s, s_stride);
+    } else {
+        plain_sad.copy_16x16(d, d_stride, s, s_stride);
+    }
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn copy_borders(pic: u8*, w: i32, h: i32, guard: i32): void {
+    comptime if HME_SIMD {
+        simd_sad.copy_borders(pic, w, h, guard);
+    } else {
+        plain_sad.copy_borders(pic, w, h, guard);
+    }
+}
+
+// Transform and quantization
+
+[optimize(OptimizeAlwaysInline)]
+fn transform_add(out: Pixel*, out_stride: i32, pred: Pixel*, q: QuantizedBlock*, side: i32, mask: i32): void {
+    comptime if HME_SIMD {
+        simd_transform.transform_add(out, out_stride, pred, q, side, mask);
+    } else {
+        plain_transform.transform_add(out, out_stride, pred, q, side, mask);
+    }
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn transform_sub_quant_dequant(inp: Pixel*, pred: Pixel*, inp_stride: i32, mode: i32, q: QuantizedBlock*, qdat: u16*): i32 {
+    comptime if HME_SIMD {
+        return simd_transform.transform_sub_quant_dequant(inp, pred, inp_stride, mode, q, qdat);
+    } else {
+        return plain_transform.transform_sub_quant_dequant(inp, pred, inp_stride, mode, q, qdat);
+    }
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn quant_luma_dc(q: QuantizedBlock*, deq: i16*, qdat: u16*): void {
+    comptime if HME_SIMD {
+        simd_transform.quant_luma_dc(q, deq, qdat);
+    } else {
+        plain_transform.quant_luma_dc(q, deq, qdat);
+    }
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn quant_chroma_dc(q: QuantizedBlock*, deq: i16*, qdat: u16*): i32 {
+    comptime if HME_SIMD {
+        return simd_transform.quant_chroma_dc(q, deq, qdat);
+    } else {
+        return plain_transform.quant_chroma_dc(q, deq, qdat);
+    }
+}
+
+// Noise suppression
+
+[optimize(OptimizeAlwaysInline)]
+fn denoise_run(frm: u8*, frmprev: u8*, w: i32, h: i32, stride_frm: i32, stride_frmprev: i32): void {
+    comptime if HME_SIMD {
+        simd_denoise.denoise_run(frm, frmprev, w, h, stride_frm, stride_frmprev);
+    } else {
+        plain_denoise.denoise_run(frm, frmprev, w, h, stride_frm, stride_frmprev);
+    }
+}

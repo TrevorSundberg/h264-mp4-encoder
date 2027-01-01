@@ -1,0 +1,135 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import library.js.node;
+import library.js.values;
+import library.js.assertions;
+
+// Checks files with ffmpeg, an independent decoder. Tests skip these checks if it is missing.
+
+struct FfmpegState {
+    checked: bool;
+    available: bool;
+    directory: JsValue;
+    count: u32;
+}
+var ffmpeg_state: FfmpegState = default;
+
+fn ffmpeg_exists(name: u8*): bool {
+    var result = js_node_builtin("node:child_process").call3("spawnSync", js_literal(name), js_parse('["-version"]'), js_parse('{ stdio: "ignore" }'));
+    return result.get("error").is_undefined();
+}
+
+fn has_ffmpeg(): bool {
+    if !ffmpeg_state.checked {
+        ffmpeg_state.available = ffmpeg_exists("ffmpeg") && ffmpeg_exists("ffprobe");
+        ffmpeg_state.checked = true;
+    }
+    return ffmpeg_state.available;
+}
+
+// The skip reason of a test that is only about what ffmpeg says, or null.
+fn needs_ffmpeg(): u8* { return has_ffmpeg() ? null : "ffmpeg and ffprobe are not on the PATH"; }
+
+// Writes bytes to a new file in a directory that is removed when the process ends; its path.
+fn save(bytes: JsValue, extension: u8*): JsValue {
+    var fs = js_node_builtin("node:fs");
+    if ffmpeg_state.directory.handle == 0 {
+        var directory = fs.call1("mkdtempSync", js_path_join(js_node_builtin("node:os").call0("tmpdir"), js_literal("hme-files-"))).must();
+        ffmpeg_state.directory = directory.keep();
+        js_global("process").call2("on", js_literal("exit"), js_function(ffmpeg_remove, 0));
+    }
+    ffmpeg_state.count++;
+    var path = js_path_join(ffmpeg_state.directory, fmt("{}.{}").u(ffmpeg_state.count).s(extension).js());
+    fs.call2("writeFileSync", path, bytes).must();
+    return path;
+}
+fn save_mp4(bytes: JsValue): JsValue { return save(bytes, "mp4"); }
+
+fn ffmpeg_remove(context: usize, unused: JsValue): JsValue {
+    js_node_builtin("node:fs").call2("rmSync", ffmpeg_state.directory, js_parse('{ recursive: true, force: true, maxRetries: 3 }'));
+    return js_undefined();
+}
+
+// The output of a tool, which must not print a single warning.
+fn ffmpeg_tool(name: u8*, arguments: JsValue): JsValue {
+    var all = js_array2(js_literal("-v"), js_literal("warning")).call1("concat", arguments);
+    var result = js_node_builtin("node:child_process").call3("spawnSync", js_literal(name), all, js_parse('{ maxBuffer: 1073741824 }')).must();
+    var command = fmt("{} {}").s(name).v(arguments.call1("join", js_literal(" "))).js();
+    assert_equal(result.get("stderr").call0("toString"), js_literal(""), command);
+    assert_equal(result.get("status"), js_int(0), js_undefined());
+    return result.get("stdout");
+}
+
+// Raw output of ffmpeg for a file: ffmpeg -xerror -i path ...arguments pipe:1.
+fn ffmpeg(path: JsValue, arguments: JsValue): JsValue {
+    var all = js_array3(js_literal("-xerror"), js_literal("-i"), path).call1("concat", arguments);
+    all.push(js_literal("pipe:1"));
+    return ffmpeg_tool("ffmpeg", all);
+}
+
+// Streams, format and packets (with the MD5 of their data).
+fn probe(path: JsValue): JsValue {
+    var arguments = js_parse('["-of", "json", "-show_streams", "-show_format", "-show_packets", "-show_data_hash", "md5"]');
+    arguments.push(path);
+    return js_global("JSON").call1("parse", ffmpeg_tool("ffprobe", arguments)).must();
+}
+
+// Decodes every frame to I420: an array of views of the decoded bytes.
+fn decode(path: JsValue, width: i32, height: i32): JsValue {
+    var raw = ffmpeg(path, js_parse('["-map", "0:v:0", "-fps_mode", "passthrough", "-pix_fmt", "yuv420p", "-f", "rawvideo"]'));
+    var size = convert(u32, width * height * 3 / 2);
+    var length = raw.get_u32("length");
+    assert_equal(js_number(convert(f64, length % size)), js_int(0), js_literal("The decoder returned part of a frame"));
+    var frames = js_array();
+    for (var at: u32 = 0; at < length; at += size) {
+        frames.push(raw.call2("subarray", js_number(convert(f64, at)), js_number(convert(f64, at + size))));
+    }
+    return frames;
+}
+
+// [y, u, v] at a pixel of an I420 frame (even sizes).
+fn pixel_at(frame: JsValue, width: i32, height: i32, x: i32, y: i32): JsValue {
+    var chroma = (y / 2) * (width / 2) + x / 2;
+    var luma = frame.at(convert(u32, y * width + x));
+    var u = frame.at(convert(u32, width * height + chroma));
+    var v = frame.at(convert(u32, width * height * 5 / 4 + chroma));
+    return js_array3(luma, u, v);
+}
+
+// The sound of a file as 16-bit samples. Warnings are allowed: raw ADTS files always cause one.
+fn decode_audio(path: JsValue): JsValue {
+    var arguments = js_parse('["-v", "error", "-i"]');
+    arguments.push(path);
+    arguments = arguments.call1("concat", js_parse('["-map", "0:a:0", "-f", "s16le", "pipe:1"]'));
+    return js_node_builtin("node:child_process").call3("execFileSync", js_literal("ffmpeg"), arguments, js_parse('{ maxBuffer: 268435456 }')).must();
+}
+
+// Peak signal to noise ratio, in dB, between two arrays of byte samples.
+fn psnr(a: JsValue, b: JsValue): f64 {
+    var length = a.get_u32("length");
+    assert_equal(js_number(convert(f64, length)), b.get("length"), js_undefined());
+    var count = convert(usize, length);
+    var left = alloc(u8, count + 1);
+    defer free(left);
+    var right = alloc(u8, count + 1);
+    defer free(right);
+    a.read_bytes(0, left, count);
+    b.read_bytes(0, right, count);
+    return psnr_of(left, right, count);
+}
+
+fn psnr_of(left: u8*, right: u8*, count: usize): f64 {
+    // The sum is an integer below 2^53 for the sizes used, so the order of the additions does not matter.
+    var sum: f64 = 0.0;
+    for (var i: usize = 0; i < count; i++) {
+        var d = convert(f64, left[i]) - convert(f64, right[i]);
+        sum += d * d;
+    }
+    if sum == 0.0 { return 1.0 / 0.0; }
+    return 10.0 * math_log10((255.0 * 255.0 * convert(f64, count)) / sum);
+}
+
+// Math.log10 of the engine.
+fn math_log10(x: f64): f64 { return js_global("Math").call1("log10", js_number(x)).number(); }

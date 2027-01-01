@@ -1,0 +1,163 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// tsc needs real imports with two different module suffixes. Emit the entry
+// points and their type probes into the temporary consumer project. Only the
+// entry points run. Tower drives every encoder and checks the results.
+import tower;
+import library.js;
+import library.js.node;
+import library.js_async;
+import library.js.testing;
+import library.js.values;
+import .support.package;
+
+struct TypeInput { lines: JsValue; }
+
+fn TypeInput_line(input: TypeInput*, line: u8*): void { input.lines.push(js_text(line)); }
+fn TypeInput_save(input: TypeInput*, directory: JsValue, file: u8*): void {
+    var path = js_path_join(directory, js_text(file));
+    js_node_builtin("node:fs").call2("writeFileSync", path, input.lines.call1("join", js_literal("\n"))).must();
+}
+
+// TypeScript checks these expressions, including overloaded methods, without
+// requiring a browser or running the calls in the compile-only input.
+fn TypeInput_accept(input: TypeInput*, expression: u8*): void {
+    input.lines.push(fmt("{};").s(expression).js());
+}
+fn TypeInput_reject(input: TypeInput*, expression: u8*): void {
+    input.line("// @ts-expect-error");
+    input.accept(expression);
+}
+
+fn write_type_inputs(directory: JsValue, common: bool): void {
+    var input: TypeInput = {lines: js_array()};
+    if common {
+        input.line('import HME = require("h264-mp4-encoder");');
+    } else {
+        input.line('import * as HME from "h264-mp4-encoder";');
+        input.line('import HMEDefault from "h264-mp4-encoder";');
+        input.line('import { createH264MP4Encoder as createSlim } from "h264-mp4-encoder/slim";');
+    }
+    input.line('import { createH264MP4WorkerEncoder } from "h264-mp4-encoder";');
+    input.line('import "h264-mp4-encoder/webgpu";');
+    input.line('export const create: typeof HME.createH264MP4Encoder = HME.createH264MP4Encoder;');
+    input.line('export const parallel: typeof HME.createH264MP4WorkerEncoder = createH264MP4WorkerEncoder;');
+    if !common {
+        input.line('export const fromDefault: typeof create = HMEDefault.createH264MP4Encoder;');
+        input.line('export const slim: typeof create = createSlim;');
+    }
+    input.save(directory, common ? "cjs.cts" : "esm.mts");
+
+    input.line('declare const encoder: HME.H264MP4Encoder;');
+    input.line('declare const worker: HME.H264MP4WorkerEncoder;');
+    input.accept('const syncResult: Promise<HME.H264MP4Encoder> = create()');
+    input.accept('const asyncResult: Promise<HME.H264MP4WorkerEncoder> = parallel({ width: 64, height: 48, workers: 1 })');
+    input.accept("encoder.width = 64");
+    input.accept("encoder.height = 48");
+    input.accept("encoder.initialize()");
+    input.accept("const file: Uint8Array = encoder.finalize()");
+    input.accept("const video: Promise<Uint8Array> = worker.finalize()");
+    input.accept("encoder.delete()");
+    input.accept("worker.delete()");
+    if common {
+        input.accept("encoder.addFrameYuv(new Uint8Array(4608))");
+        input.accept("encoder.addAudio({ data: new Float32Array(480), sampleRate: 48000, numberOfChannels: 1 })");
+        input.accept('worker.addFrame({ data: new Uint8Array(4608), format: "i420" })');
+        input.accept("worker.addAudio({ data: new Float32Array(480), sampleRate: 48000, numberOfChannels: 1 })");
+        input.reject("encoder.addFrameRgba(5)");
+        input.save(directory, "checks.cts");
+        return;
+    }
+    input.line('import type { H264MP4Encoder as Old } from "h264-mp4-encoder/embuild/dist/h264-mp4-encoder";');
+    input.line('import type { AudioSource, FrameSource, H264MP4Encoder, PixelFormat, VideoSettings, WorkerEncoderOptions } from "h264-mp4-encoder";');
+    input.accept("const old: Old = encoder as H264MP4Encoder");
+    input.accept('const settings: Partial<VideoSettings> = { frameRate: 29.97, colorSpace: "bt601" }');
+    input.accept('const formats: PixelFormat[] = ["rgba", "bgra", "rgb", "bgr", "i420", "nv12"]');
+    input.accept("encoder.addFrameRgba(new Uint8ClampedArray(12288), { duration: 0.5 })");
+    input.accept("encoder.addFrame(new ArrayBuffer(12288), formats[0])");
+    input.accept('const text: string = encoder.FS.readFile(encoder.outputFilename, { encoding: "utf8" })');
+    input.accept("const same: Uint8Array = encoder.FS.readFile(encoder.outputFilename)");
+    input.accept('const options: Omit<WorkerEncoderOptions, "width" | "height"> = {}');
+    input.accept('parallel({ ...options, width: 64, height: 48, workers: 1 })');
+    input.accept('worker.addAudioTrack({ codec: "opus", sampleRate: 48000, numberOfChannels: 2, bitrate: 96000 })');
+    input.accept('const samples: AudioSource[] = [{ data: new Int16Array(960), sampleRate: 48000, numberOfChannels: 2 }, { data: [new Float32Array(480), new Float32Array(480)], sampleRate: 48000 }, { data: new ArrayBuffer(960), format: "s24be-planar", sampleRate: 44100, numberOfChannels: 1 }]');
+    input.accept("worker.addAudio(samples[0])");
+    input.accept("worker.addFrame({ data: new Uint8Array(12288), format: formats[0] })");
+    input.line("declare const canvas: HTMLCanvasElement, bitmap: ImageBitmap, frame: VideoFrame;");
+    input.line("declare const chunk: EncodedAudioChunk, audio: AudioBuffer, data: AudioData;");
+    input.accept('parallel({ width: 2, height: 2, worker: () => new Worker("/worker.js"), wasm: new URL("https://example.com/simd.wasm") })');
+    input.accept("const frames: FrameSource[] = [canvas, new OffscreenCanvas(2, 2), bitmap, frame, new ImageData(2, 2)]");
+    input.accept("worker.addFrame(frames[0])");
+    input.accept("worker.addAudioChunk(chunk)");
+    input.accept("worker.addAudio(audio)");
+    input.accept("worker.addAudio(data)");
+    input.accept('worker.addAudio({ data: new ArrayBuffer(960), format: "wav" })');
+    input.reject('worker.addAudio({ data: new Uint8Array(4), format: "s12", sampleRate: 48000, numberOfChannels: 1 })');
+    input.reject('worker.addFrame({ data: new Uint8Array(4), format: "argb" })');
+    input.reject("worker.workers = 3");
+    input.reject("const missing: WorkerEncoderOptions = {}");
+    input.save(directory, "checks.mts");
+}
+
+fn typed_sync(create: JsValue): JsValue {
+    var encoder = wait(create.invoke0());
+    js_global("Object").call2("assign", encoder, js_parse('{ frameRate: 29.97, colorSpace: "bt601", width: 64, height: 48 }')).must();
+    encoder.call0("initialize").must();
+    encoder.call2("addFrameRgba", js_new1("Uint8ClampedArray", js_int(12288)), js_parse('{ duration: 0.5 }')).must();
+    encoder.call2("addFrame", js_new1("ArrayBuffer", js_int(12288)), js_literal("rgba")).must();
+    var file = encoder.call0("finalize").must();
+    var fs = encoder.get("FS");
+    var path = encoder.get("outputFilename");
+    var text = fs.call2("readFile", path, js_parse('{ encoding: "utf8" }')).must();
+    var same = fs.call1("readFile", path).must();
+    encoder.call0("delete").must();
+    return js_array3(file.get("length"), text.get("length"), same.get("length"));
+}
+
+fn typed_audio(data: JsValue, channels: i32): JsValue {
+    return js_object().with("data", data).with("sampleRate", js_int(48000)).with("numberOfChannels", js_int(channels));
+}
+
+fn typed_files(api: JsValue, common: bool): JsValue {
+    var lengths = js_array();
+    if !common {
+        lengths.push(typed_sync(api.get("create")));
+        lengths.push(typed_sync(api.get("fromDefault")));
+        lengths.push(typed_sync(api.get("slim")));
+    } else {
+        var encoder = wait(api.call0("create"));
+        encoder.set_number("width", 64.0);
+        encoder.set_number("height", 48.0);
+        encoder.call0("initialize").must();
+        encoder.call1("addFrameYuv", js_new1("Uint8Array", js_int(4608))).must();
+        encoder.call1("addAudio", typed_audio(js_new1("Float32Array", js_int(480)), 1)).must();
+        lengths.push(encoder.call0("finalize").must().get("length"));
+        encoder.call0("delete").must();
+    }
+    var worker = wait(api.call1("parallel", js_parse('{ width: 64, height: 48, workers: 1 }')));
+    if common {
+        wait(worker.call1("addFrame", js_object().with("data", js_new1("Uint8Array", js_int(4608))).with("format", js_literal("i420"))));
+        wait(worker.call1("addAudio", typed_audio(js_new1("Float32Array", js_int(480)), 1)));
+    } else {
+        worker.call1("addAudioTrack", js_parse('{ codec: "opus", sampleRate: 48000, numberOfChannels: 2, bitrate: 96000 }')).must();
+        wait(worker.call1("addAudio", typed_audio(js_new1("Int16Array", js_int(960)), 2)));
+        var stereo = js_array2(js_new1("Float32Array", js_int(480)), js_new1("Float32Array", js_int(480)));
+        wait(worker.call1("addAudio", typed_audio(stereo, 2)));
+        var samples = js_parse('{ format: "s24be-planar", sampleRate: 44100, numberOfChannels: 1 }');
+        wait(worker.call1("addAudio", samples.with("data", js_new1("ArrayBuffer", js_int(960)))));
+        wait(worker.call1("addFrame", js_object().with("data", js_new1("Uint8Array", js_int(12288))).with("format", js_literal("rgba"))));
+    }
+    lengths.push(wait(worker.call0("finalize")).get("length"));
+    worker.call0("delete").must();
+    return lengths;
+}
+
+// The same launcher runs a separate Node process for each compiled entry.
+fn typed_consumer(context: usize, unused: JsValue): JsValue {
+    var file = test_argv().at(1);
+    var common = file.call1("endsWith", js_literal(".cjs")).truthy();
+    var entry = wait(test_import(js_node_builtin("node:url").call1("pathToFileURL", file).get("href")));
+    var result = typed_files(common ? entry.get("default") : entry, common);
+    js_global("console").call1("log", js_json(result)).must();
+    return js_int(0);
+}

@@ -1,0 +1,178 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// What the WebGPU encoder writes on the CPU: the parameter sets, the slice header of each frame and the NAL unit of a
+// frame, made of the header, the bits that the shaders wrote and the end of the slice.
+// The bits go through the CPU encoder's bit writer (src/h264/bitstream.tower), and the tables and the escapes
+// come from src/h264/standard.tower, which both encoders share.
+import tower;
+import .h264.types;
+import .h264.bitstream;
+import .h264.standard;
+import library.big_endian;
+import sizes;
+
+/// Bits of frame_num, so that it counts up to 255.
+var FRAME_NUMBER_BITS: u32 = 8;
+
+/// Writes headers bit by bit, the highest bit first, into words of its own (at most 192 bytes).
+struct Bits {
+    bs: BitStream;
+    words: u32[48];
+}
+
+fn bits_open(b: Bits*): void { bs_init_bits(&b.bs, &b.words[0]); }
+fn Bits_put(b: Bits*, size: u32, value: u32): void { bs_put_bits(&b.bs, size, value); }
+fn Bits_ue(b: Bits*, value: u32): void { bs_put_golomb(&b.bs, value); }
+fn Bits_se(b: Bits*, value: i32): void { bs_put_sgolomb(&b.bs, value); }
+/// How many bits there are.
+fn Bits_length(b: Bits*): u32 { return bs_get_pos_bits(&b.bs); }
+/// The bytes, the last one filled up with zeros: Bits_bytes_length() of them.
+fn Bits_bytes(b: Bits*): u8* {
+    bs_flush(&b.bs);
+    return bits(u8*, &b.words[0]);
+}
+fn Bits_bytes_length(b: Bits*): u32 { return (b.length() + 7) / 8; }
+
+/** Bytes that a NAL unit of `length` bytes takes at most with its escapes, after 4 bytes for its length. */
+fn nal_room(length: usize): usize { return 4 + length + length / 2 + 1; }
+
+/**
+ * Clause 7.4.1: a 3 after any two zeros that a byte of 3 or less follows. Writes the unit to `out` (nal_room() of
+ * room) after 4 bytes that hold its length, big-endian, and returns the whole length.
+ */
+fn nal_of(raw: u8*, length: usize, out: u8*): usize {
+    var escaped = convert(u32, nal_put_esc(out + 4, raw, convert(i32, length)));
+    store_be32(out, escaped);
+    return 4 + convert(usize, escaped);
+}
+
+/// Table A-1: the first level whose limits the size and the frame rate meet, else the last one.
+fn level_of(count: u32, frame_rate: f64): u32 {
+    for (var i: usize = 0; i < 19; i++) {
+        var limit = &h264_levels[i];
+        if count <= limit.max_fs && convert(f64, count) * frame_rate <= convert(f64, limit.max_mbps) { return limit.level; }
+    }
+    return h264_levels[18].level;
+}
+
+/**
+ * The sequence and picture parameter sets, as NAL units without their lengths: into `sps` and `pps` (64 bytes of
+ * room each), with their lengths in *sps_length and *pps_length. `matrix` is that of src/module/hme.tower:
+ * 0 for BT.601, 1 for BT.709.
+ */
+fn parameter_sets(width: u32, height: u32, matrix: u32, frame_rate: f64, sps: u8*, sps_length: usize*, pps: u8*,
+    pps_length: usize*): void {
+    var size = sizes_of(width, height);
+    var columns = size.columns;
+    var rows = size.rows;
+    var b: Bits = default;
+    bits_open(&b);
+    b.put(8, 103);  // 0x67
+    b.put(8, 66);   // Baseline profile, and with the next bits its constrained variant
+    b.put(8, 192);  // 0xc0
+    b.put(8, level_of(columns * rows, frame_rate));
+    b.ue(0);
+    b.ue(FRAME_NUMBER_BITS - 4);
+    b.ue(2); // Frames are shown in the order of decoding
+    b.ue(1); // Reference frames
+    b.put(1, 0);
+    b.ue(columns - 1);
+    b.ue(rows - 1);
+    b.put(2, 3); // Frame macroblocks only, direct_8x8_inference
+    // What to cut off, in pairs of pixels. The pixel that makes an odd size even stays.
+    var right = (columns * 16 - width) / 2;
+    var bottom = (rows * 16 - height) / 2;
+    var is_cut = right != 0 || bottom != 0;
+    b.put(1, is_cut ? 1 : 0);
+    if is_cut {
+        b.ue(0);
+        b.ue(right);
+        b.ue(0);
+        b.ue(bottom);
+    }
+    b.put(1, 1); // VUI
+    b.put(2, 0);
+    b.put(5, 26); // 0b11010: video signal type, of unspecified format, limited range
+    b.put(1, 1);
+    b.put(8, 1);  // Primaries of BT.709, which sRGB shares
+    b.put(8, 13); // Transfer function of sRGB
+    b.put(8, matrix == 0 ? 6 : 1);
+    b.put(5, 0);  // No chroma location, timing, NAL and VCL HRD, picture structure
+    b.put(2, 3);  // Bitstream restriction, motion vectors over picture boundaries
+    // The last two: nothing is reordered, and one frame is kept
+    b.ue(0);
+    b.ue(0);
+    b.ue(15);
+    b.ue(15);
+    b.ue(0);
+    b.ue(1);
+    b.put(1, 1);
+    *sps_length = convert(usize, nal_put_esc(sps, b.bytes(), convert(i32, b.bytes_length())));
+
+    bits_open(&b);
+    b.put(8, 104); // 0x68
+    b.ue(0);
+    b.ue(0);
+    b.put(2, 0); // CAVLC
+    b.ue(0);     // Slice groups, reference frames
+    b.ue(0);
+    b.ue(0);
+    b.put(3, 0); // No weighted prediction
+    b.se(0);     // Quantizers are 26 plus what the slice says
+    b.se(0);
+    b.se(0);
+    b.put(3, 4); // 0b100: deblocking control, no constrained intra prediction, no redundant pictures
+    b.put(1, 1);
+    *pps_length = convert(usize, nal_put_esc(pps, b.bytes(), convert(i32, b.bytes_length())));
+}
+
+/** The slice header of a frame, into `header`. */
+fn slice_header(header: Bits*, is_key: bool, qp: i32, frame_in_group: u32, key_frames: u32): void {
+    bits_open(header);
+    header.put(8, is_key ? 101 : 97); // 0x65, 0x61
+    header.ue(0);
+    header.ue(is_key ? 7 : 5); // All slices of the picture are I, or P
+    header.ue(0);
+    header.put(FRAME_NUMBER_BITS, frame_in_group % 256);
+    if is_key {
+        header.ue(key_frames % 2);
+        header.put(2, 0);
+    } else {
+        header.put(3, 0); // One reference frame, in its usual place, and sliding window marking
+    }
+    header.se(qp - 26);
+    header.ue(0); // Deblocking, with
+    header.put(2, 3); // no offsets to its thresholds
+}
+
+/** Bytes that frame_raw needs for a frame of `length` bits after a header of `header_length` bits. */
+fn frame_raw_room(header_length: u32, length: u32): usize { return convert(usize, (header_length + length + 64) / 8 + 8); }
+
+/**
+ * The slice of a frame without its escapes: the header, the bits of the macroblocks, which go on in the middle of
+ * the header's last byte, the skipped macroblocks at the end and the stop bit. The caller has read the bytes
+ * of the macroblocks to `raw + (header_length >> 3)` (frame_raw_room() of room); returns the slice's length.
+ */
+fn frame_raw(header: Bits*, length: u32, run: u32, raw: u8*): usize {
+    var start = header.length();
+    var head = header.bytes();
+    var first = start >> 3;
+    copy(raw, head, convert(usize, first));
+    if (start & 7) != 0 { raw[first] |= head[first]; }
+    var tail: Bits = default;
+    bits_open(&tail);
+    if run != 0 { tail.ue(run); }
+    tail.put(1, 1);
+    var bits_end = start + length;
+    var tail_length = tail.length();
+    var tail_bytes = tail.bytes();
+    var total = (bits_end + tail_length + 7) / 8;
+    var end_byte = (bits_end + 7) / 8;
+    for (var i = end_byte; i < total; i++) { raw[i] = 0; }
+    for (var i: u32 = 0; i < tail_length; i++) {
+        var bit = (tail_bytes[i >> 3] >> (7 - (i & 7))) & 1;
+        var at = bits_end + i;
+        raw[at >> 3] |= convert(u8, bit << (7 - (at & 7)));
+    }
+    return convert(usize, total);
+}

@@ -1,0 +1,20 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import library.js_async;
+import helpers;
+import shaders_page;
+
+// The tests' module in the page of test/browser/shaders_test.tower (page_shaders.wasm), which
+// page/tower.mjs loads instead of page.wasm when the page's address asks for it
+// (index.html?module=page_shaders). It is a module of its own because the WebGPU encoder and the
+// container that shaders_page.tower compiles in do not fit into one compilation with the rest of
+// page.tower (Tower's semantic budget).
+
+export fn page_functions(options: u32): u32 {
+    services.load = js_value(options).get("load").keep();
+    var functions = js_object();
+    shaders_page_functions(functions);
+    return functions.handle;
+}

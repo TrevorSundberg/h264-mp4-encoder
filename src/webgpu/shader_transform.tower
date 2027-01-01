@@ -1,0 +1,69 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The transforms of clause 8.5 and the quantizer, on blocks of 4x4 numbers.
+import tower;
+import library.float_vectors;
+import library.vector_lanes;
+import library.vector_bits;
+import library.graphics.shader_modules;
+import shader_common;
+
+struct Block { rows: i32_4[4]; }
+
+fn block_of(a: i32_4, b: i32_4, c: i32_4, d: i32_4): Block { return {rows: {a, b, c, d}}; }
+
+fn transpose4(m: Block): Block {
+    return block_of({m.rows[0].x, m.rows[1].x, m.rows[2].x, m.rows[3].x}, {m.rows[0].y, m.rows[1].y, m.rows[2].y, m.rows[3].y},
+                    {m.rows[0].z, m.rows[1].z, m.rows[2].z, m.rows[3].z}, {m.rows[0].w, m.rows[1].w, m.rows[2].w, m.rows[3].w});
+}
+fn butterfly(m: Block): Block {
+    var a = m.rows[0] + m.rows[3]; var b = m.rows[1] + m.rows[2]; var c = m.rows[1] - m.rows[2]; var d = m.rows[0] - m.rows[3];
+    return block_of(a + b, d + c, a - b, d - c);
+}
+fn hadamard(m: Block): Block { return butterfly(transpose4(butterfly(m))); }
+fn satd(m: Block): i32 {
+    var t = hadamard(m);
+    var s = abs(t.rows[0]) + abs(t.rows[1]) + abs(t.rows[2]) + abs(t.rows[3]);
+    return (s.x + s.y + s.z + s.w) >> 1;
+}
+/// The same for one line
+fn forward_line(v: i32_4): i32_4 {
+    var a = v.x + v.w; var b = v.y + v.z; var c = v.y - v.z; var d = v.x - v.w;
+    return {a + b, 2 * d + c, a - b, d - 2 * c};
+}
+fn inverse_line(v: i32_4): i32_4 {
+    var a = v.x + v.z; var b = v.x - v.z; var c = (v.y >> 1) - v.w; var d = v.y + (v.w >> 1);
+    return {a + d, b + c, b - c, a - d};
+}
+fn forward_half(m: Block): Block {
+    var a = m.rows[0] + m.rows[3]; var b = m.rows[1] + m.rows[2]; var c = m.rows[1] - m.rows[2]; var d = m.rows[0] - m.rows[3];
+    return block_of(a + b, d * 2 + c, a - b, d - c * 2);
+}
+// Rows of pixels in, columns of coefficients out. Clause 8.5.12.2 is the way back, rows first.
+fn forward(m: Block): Block { return forward_half(transpose4(forward_half(m))); }
+fn inverse_half(m: Block): Block {
+    var a = m.rows[0] + m.rows[2]; var b = m.rows[0] - m.rows[2]; var c = (m.rows[1] >> 1) - m.rows[3]; var d = m.rows[1] + (m.rows[3] >> 1);
+    return block_of(a + d, b + c, b - c, a - d);
+}
+fn inverse(m: Block): Block {
+    var t = inverse_half(transpose4(inverse_half(m)));
+    return block_of((t.rows[0] + 32) >> 6, (t.rows[1] + 32) >> 6, (t.rows[2] + 32) >> 6, (t.rows[3] + 32) >> 6);
+}
+// Coefficients come in columns, so factors for even and odd columns differ. x is for even rows
+// and columns, y for odd ones, and z for the others.
+fn quantize_column(c: i32_4, f: i32_4, round: i32, shift: u32): i32_4 {
+    var level = (abs(c) * f + round) >> shift;
+    return select_lanes(level, -level, less_lanes(c, splat4i(0)));
+}
+fn quantize_block(m: Block, f: i32_4, round: i32, shift: u32): Block {
+    return block_of(quantize_column(m.rows[0], f.xzxz, round, shift), quantize_column(m.rows[1], f.zyzy, round, shift),
+                    quantize_column(m.rows[2], f.xzxz, round, shift), quantize_column(m.rows[3], f.zyzy, round, shift));
+}
+fn unquantize(m: Block, f: i32_4): Block {
+    return block_of(m.rows[0] * f.xzxz, m.rows[1] * f.zyzy, m.rows[2] * f.xzxz, m.rows[3] * f.zyzy);
+}
+fn count_block(m: Block): u32 {
+    var one = splat4i(1);
+    var n = min(abs(m.rows[0]), one) + min(abs(m.rows[1]), one) + min(abs(m.rows[2]), one) + min(abs(m.rows[3]), one);
+    return bits(u32, n.x + n.y + n.z + n.w);
+}

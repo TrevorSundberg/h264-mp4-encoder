@@ -1,0 +1,128 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The Tower tests: every test entry is a program that build/test/run.mjs starts in Node with the bridge, compiled and linked
+// by tower itself:
+//   test/run.tower                        -> build/test/run.wasm               (the runner)
+//   test/<suite>/<name>_test.tower        -> build/test/<suite>/<name>_test.wasm
+//   test/browser/page/page.tower          -> build/test/browser/page.wasm      (loaded by the browser harness)
+//   test/bundlers/page/page.tower         -> build/test/bundlers/app.mjs       (self-contained ES module)
+//   test/<suite>/page/page_<name>.tower   -> build/test/<suite>/page_<name>.wasm  (one more for the same suite)
+// The programs that Node runs (the runner and the tests) also get <name>.asyncify.wasm, for Node without JavaScript
+// Promise Integration (wasm_build.tower, wasm_asyncify). The bridge's JavaScript (library/js: bridge.mjs, worker.mjs,
+// fibers.mjs) is copied to build/test/js.
+import tower;
+import library.bytes;
+import library.bytes_types;
+import library.vector;
+import library.libc;
+import system;
+import library.build_text;
+import wasm_build;
+import library.js_launchers;
+import test_pages;
+
+fn test_target(targets: vector(WasmTarget*)*, source: u8*, output: u8*, asyncify: bool): void {
+    var target = alloc(WasmTarget, 1);
+    if target == null { out_of_memory(); }
+    *target = default;
+    var name: ByteBuffer = default;
+    text_set(&name, "test");
+    for (var at: usize = 4; source[at] != 0; at++) {
+        var value = source[at];
+        text_add_byte(&name, value == b'/' || value == b'.' ? b'-' : value);
+    }
+    target.name = name.data;
+    // Only the bundler app needs its own Wasm embedded. Every network
+    // request for Wasm in that test must be from the package under test.
+    if text_equal(source, "test/bundlers/page/page.tower") {
+        target.output = text_copy("build/test/bundlers/app.mjs");
+        target.browser_entry = "app_main";
+    } else {
+        target.output = text_copy(output);
+    }
+    target.entry = text_copy(source);
+    target.kind = WasmKind.Program;
+    target.imports = ImportPolicy.Program;
+    target.cli = true;
+    target.asyncify = asyncify;
+    if !vector_push(targets, target) { out_of_memory(); }
+}
+
+// The test programs that exist, in a stable order.
+fn test_targets(targets: vector(WasmTarget*)*): void {
+    if file_exists("test/run.tower") { test_target(targets, "test/run.tower", "build/test/run.wasm", true); }
+    var suites: vector(u8*) = default;
+    defer names_dispose(&suites);
+    if !directory_list("test", &suites) { return; }
+    var directory: ByteBuffer = default;
+    defer bytes_dispose(&directory);
+    var source: ByteBuffer = default;
+    defer bytes_dispose(&source);
+    var output: ByteBuffer = default;
+    defer bytes_dispose(&output);
+    foreach (var suite in &suites) {
+        path_join(&directory, "test", suite);
+        if !directory_exists(directory.data) { continue; }
+        var files: vector(u8*) = default;
+        defer names_dispose(&files);
+        if !directory_list(directory.data, &files) { continue; }
+        foreach (var file in &files) {
+            if !text_ends(file, "_test.tower") { continue; }
+            path_join(&source, directory.data, file);
+            text_set(&output, "build/test/");
+            text_add(&output, suite);
+            text_add(&output, "/");
+            text_add_bytes(&output, file, strlen(file) - 6);
+            text_add(&output, ".wasm");
+            test_target(targets, source.data, output.data, true);
+        }
+        var page: ByteBuffer = default;
+        defer bytes_dispose(&page);
+        path_join(&page, directory.data, "page");
+        var pages: vector(u8*) = default;
+        defer names_dispose(&pages);
+        if !directory_list(page.data, &pages) { continue; }
+        foreach (var file in &pages) {
+            if !text_ends(file, ".tower") || !(text_equal(file, "page.tower") || text_starts(file, "page_")) { continue; }
+            path_join(&source, page.data, file);
+            text_set(&output, "build/test/");
+            text_add(&output, suite);
+            text_add(&output, "/");
+            text_add_bytes(&output, file, strlen(file) - 6);
+            text_add(&output, ".wasm");
+            test_target(targets, source.data, output.data, false);
+        }
+    }
+}
+
+// The bridge's JavaScript for build/test/run.mjs and the pages of the browser tests.
+fn copy_test_javascript(library: u8*): void {
+    directory_make_or_fail("build/test/js");
+    var names: u8*[3] = {"bridge.mjs", "worker.mjs", "fibers.mjs"};
+    var from: ByteBuffer = default;
+    defer bytes_dispose(&from);
+    var to: ByteBuffer = default;
+    defer bytes_dispose(&to);
+    for (var i: usize = 0; i < 3; i++) {
+        path_join(&from, library, names[i]);
+        path_join(&to, "build/test/js", names[i]);
+        file_copy_or_fail(from.data, to.data);
+    }
+    write_test_pages();
+    var out: ByteBuffer = default;
+    defer bytes_dispose(&out);
+    if !js_node_launcher(&out, "./js/fibers.mjs", "./run.wasm", "test_main", "HME_TEST_ASYNCIFY") {
+        fail("could not write the Node test runner", null);
+    }
+    file_write_or_fail("build/test/run.mjs", out.data, out.length);
+    out.length = 0;
+    if !js_page_launcher(&out, "/tower/fibers.mjs", "/build/", "page", "page_functions", "load") {
+        fail("could not write the browser test loader", null);
+    }
+    write_test_asset("tower.mjs", &out);
+    out.length = 0;
+    if !js_worker_launcher(&out, "/page/tower.mjs", "load", "towerWorker") {
+        fail("could not write the browser worker loader", null);
+    }
+    write_test_asset("tower-worker.js", &out);
+}

@@ -1,0 +1,48 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// finish: adds what is left after the prediction to the blocks of P macroblocks that keep it.
+import tower;
+import library.float_vectors;
+import library.vector_lanes;
+import library.vector_bits;
+import library.graphics.shader_modules;
+import shader_common;
+import shader_transform;
+
+[compute(64, 1, 1)]
+fn finish(invocation: ComputeInvocation): void {
+    var id = invocation.global_id;
+    var mb = id.x / 24;
+    if mb >= COUNT { return; }
+    var i = id.x % 24;
+    if (blocks[mb * BLOCK] & INTRA) != 0 { return; }
+    var pattern = blocks[mb * BLOCK] & 63;
+    var base = mb * LEVELS;
+    var is_luma = i < 16;
+    var chroma_block: u32_2 = {i % 2, i / 2 % 2};
+    var p = is_luma ? block_at(i) : chroma_block;
+    var word = is_luma ? COUNTS + p.y : COUNTS + i / 4;
+    var is_empty = ((blocks[mb * BLOCK + word] >> ((is_luma ? p.x : i % 4) * 8)) & 255) == 0;
+    if is_empty && (is_luma || pattern < 16) { return; }
+
+    var c: Block = default;
+    if !is_empty {
+        var w = base + i * 8;
+        c = block_of(join_lanes(unpack_vector(levels[w]), unpack_vector(levels[w + 1])), join_lanes(unpack_vector(levels[w + 2]), unpack_vector(levels[w + 3])),
+                     join_lanes(unpack_vector(levels[w + 4]), unpack_vector(levels[w + 5])), join_lanes(unpack_vector(levels[w + 6]), unpack_vector(levels[w + 7])));
+        c = unquantize(c, is_luma ? frame.unscale : frame.chroma_unscale);
+    }
+    var at = mb / COLUMNS * 16 * LUMA + mb % COLUMNS * 4 + p.y * 4 * LUMA + p.x;
+    var stride = LUMA;
+    if !is_luma {
+        var origin_at = base + CHROMA_DC + (i - 16) / 4 * 2;
+        var d = join_lanes(unpack_vector(levels[origin_at]), unpack_vector(levels[origin_at + 1]));
+        var s: i32_2 = p.x == 1 ? {-1, 1} : {1, 1};
+        var t: i32 = p.y == 1 ? -1 : 1;
+        c.rows[0].x = ((d.x + s.x * d.y + t * (d.z + s.x * d.w)) * frame.chroma_unscale.x) >> 1;
+        stride = CHROMA;
+        at = (i >= 20 ? V_AT : U_AT) + mb / COLUMNS * 8 * CHROMA + mb % COLUMNS * 2 + p.y * 4 * CHROMA + p.x;
+    }
+    var residual = inverse(c);
+    for (var y: u32 = 0; y < 4; y++) { recon[at + y * stride] = pack(unpack(recon[at + y * stride]) + residual.rows[y]); }
+}

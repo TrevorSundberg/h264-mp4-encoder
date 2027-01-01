@@ -1,0 +1,65 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// RGB to YUV 4:2:0 (BT.601 or BT.709, limited range), from the texture into `picture`.
+import tower;
+import library.float_vectors;
+import library.vector_lanes;
+import library.vector_bits;
+import library.graphics.shader_modules;
+import shader_common;
+import .color.yuv;
+
+// The picture's last column and row, and its size made even.
+[override] var LAST_X: u32;
+[override] var LAST_Y: u32;
+[override] var EVEN_WIDTH: u32;
+[override] var EVEN_HEIGHT: u32;
+/// Whether the texture holds BGRA.
+[override] var SWAPPED: bool;
+/// The color matrix (Matrix.Bt601 or Matrix.Bt709), whose rows src/color/yuv.tower shares with the CPU.
+[override] var MATRIX: u32;
+
+fn rgb(x: u32, y: u32): i32_3 {
+    // The last column or row of an odd size counts twice.
+    var color = texture_load(&image, min(x, LAST_X), min(y, LAST_Y), 0);
+    var chosen = SWAPPED ? color.bgr : color.rgb;
+    return convert_lanes(i32_3, chosen * 255.0 + 0.5);
+}
+fn luma(color: i32_3): u32 { return bits(u32, luma_of(color, color_rows(MATRIX).y)); }
+fn chroma(sum: i32_3, row: i32_3): u32 { return bits(u32, chroma_of(sum, row)); }
+
+[compute(8, 8, 1)]
+fn convert_picture(invocation: ComputeInvocation): void {
+    var id = invocation.global_id;
+    var x = id.x * 8;
+    var y = id.y * 2;
+    if x >= COLUMNS * 16 || y >= ROWS * 16 { return; }
+    var top: u32[2] = {0, 0};
+    var bottom: u32[2] = {0, 0};
+    var u: u32 = 0;
+    var v: u32 = 0;
+    for (var i: u32 = 0; i < 4; i++) {
+        var left = min(x + i * 2, EVEN_WIDTH - 2);
+        var above = min(y, EVEN_HEIGHT - 2);
+        var a = rgb(left, above);
+        var b = rgb(left + 1, above);
+        var c = rgb(left, above + 1);
+        var d = rgb(left + 1, above + 1);
+        var sum = a + b + c + d;
+        // Beyond the picture, its last pixels and its last colors are repeated, as for I420.
+        if x + i * 2 >= EVEN_WIDTH { a = b; c = d; }
+        if y >= EVEN_HEIGHT { a = c; b = d; }
+        var shift = i % 2 * 16;
+        top[i / 2] |= (luma(a) | (luma(b) << 8)) << shift;
+        bottom[i / 2] |= (luma(c) | (luma(d) << 8)) << shift;
+        u |= chroma(sum, color_rows(MATRIX).u) << (i * 8);
+        v |= chroma(sum, color_rows(MATRIX).v) << (i * 8);
+    }
+    var at = y * LUMA + x / 4;
+    picture[at] = top[0];
+    picture[at + 1] = top[1];
+    picture[at + LUMA] = bottom[0];
+    picture[at + LUMA + 1] = bottom[1];
+    picture[U_AT + id.y * CHROMA + id.x] = u;
+    picture[V_AT + id.y * CHROMA + id.x] = v;
+}

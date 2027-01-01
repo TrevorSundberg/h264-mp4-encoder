@@ -1,0 +1,35 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// What the passes about motion share. Vectors are in quarter pixels, one for each 8x8 block.
+import tower;
+import library.float_vectors;
+import library.vector_lanes;
+import library.vector_bits;
+import library.graphics.shader_modules;
+import shader_common;
+
+/// Where nothing has changed since the last frame, not even in the macroblocks around, nothing
+/// has moved either. Passes that run only for the others are dispatched indirectly, with the
+/// numbers of their macroblocks (or squares of four) in `moving`, if LISTED.
+fn group_of(number: u32_3, list: u32, across: u32): u32_2 {
+    if LISTED {
+        var listed = moving[list + number.x];
+        return {listed % across, listed / across};
+    }
+    return number.xy;
+}
+
+/// A vector in full pixels, from one of the lists in `search`.
+fn vector_at(list: u32, p: i32_2): i32_2 {
+    var q = bits_lanes(u32_2, clamp(p, splat2i(0), bits_lanes(i32_2, size()) - 1));
+    return unpack_vector(search[list * COUNT + q.y * COLUMNS + q.x]);
+}
+
+struct Places16 { places: i32_2[16]; }
+
+/// The filter for half pixels (clause 8.4.2.2.1)
+fn tap(a: i32_4, b: i32_4, c: i32_4, d: i32_4, e: i32_4, f: i32_4): i32_4 { return a - (b + e) * 5 + (c + d) * 20 + f; }
+/// What it gives for four pixels in a row, from nine around them.
+fn tap_across(two: i32_2, four: i32_4, three: i32_3): i32_4 {
+    return tap(join_lanes(two, four.xy), prepend_lane(two.y, four.xyz), four, append_lane(four.yzw, three.x), join_lanes(four.zw, three.xy), prepend_lane(four.w, three));
+}

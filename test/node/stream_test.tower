@@ -1,0 +1,132 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// onData: the file in pieces.
+import tower;
+import library.js;
+import library.js_async;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.frames;
+import .support.mp4;
+import .support.ffmpeg;
+import .support.package;
+
+var width = 176;
+var height = 144;
+
+struct StreamTests { frames: JsValue; }
+var stream_tests: StreamTests = default;
+
+fn sync(settings: JsValue): JsValue {
+    var encoder = wait(hme().call0("createH264MP4Encoder"));
+    js_global("Object").call3("assign", encoder, js_object().with("width", js_int(width)).with("height", js_int(height)), settings).must();
+    encoder.call0("initialize").must();
+    var count = stream_tests.frames.length();
+    for (var i: u32 = 0; i < count; i++) { encoder.call1("addFrameRgba", stream_tests.frames.at(i)).must(); }
+    var file = encoder.call0("finalize").must();
+    encoder.call0("delete").must();
+    return file;
+}
+
+fn worker(settings: JsValue): JsValue {
+    var options = js_object().with("width", js_int(width)).with("height", js_int(height)).with("workers", js_int(3)).assign(settings);
+    var encoder = wait(hme().call1("createH264MP4WorkerEncoder", options));
+    var count = stream_tests.frames.length();
+    for (var i: u32 = 0; i < count; i++) {
+        wait(encoder.call1("addFrame", js_object().with("data", stream_tests.frames.at(i)).with("format", js_literal("rgba"))));
+    }
+    var file = wait(encoder.call0("finalize"));
+    encoder.call0("delete").must();
+    return file;
+}
+
+fn encode(use_worker: bool, settings: JsValue): JsValue { return use_worker ? worker(settings) : sync(settings) ; }
+
+fn valid_pieces(t: Test*): void {
+    var use_worker = t.context != 0;
+    var pieces = js_array();
+    var result = encode(use_worker, js_object().with("onData", collector(pieces)));
+    assert_deep_equal(result, js_new1("Uint8Array", js_int(0)), js_undefined());
+    // The header, then one fragment per group: 20, 20 and 10 frames.
+    var types = js_array();
+    var count = pieces.length();
+    for (var i: u32 = 0; i < count; i++) { types.push(js_pluck(boxes(pieces.at(i)), "type")); }
+    assert_deep_equal(types, js_parse('[["ftyp", "moov"], ["moof", "mdat"], ["moof", "mdat"], ["moof", "mdat"]]'), js_undefined());
+
+    var streamed = video_track(js_concat_pieces(pieces));
+    var plain = video_track(encode(use_worker, js_object()));
+    var streamed_samples = streamed.get("samples");
+    var plain_samples = plain.get("samples");
+    assert_equal(streamed_samples.get("length"), js_int(50), js_undefined());
+    for (var i: u32 = 0; i < 50; i++) {
+        var sample = streamed_samples.at(i);
+        var other = plain_samples.at(i);
+        var wanted = js_object().with("data", other.get("data")).with("isKey", other.get("isKey")).with("start", other.get("start"))
+            .with("duration", other.get("duration")).with("offset", js_int(0));
+        assert_deep_equal(sample.spread(js_parse('{ offset: 0 }')), wanted, fmt("frame {}").u(i).js());
+    }
+    if has_ffmpeg() {
+        var path = save_mp4(js_concat_pieces(pieces));
+        assert_equal(decode(path, width, height).get("length"), js_int(50), js_undefined());
+        var last = probe(path).get("packets").call1("at", js_int(-1)).get("pts_time").number();
+        var diff = last - 49.0 / 30.0;
+        assert_ok(diff < 0.0001 && diff > -0.0001, "Math.abs(last pts_time - 49 / 30) < 1e-4");
+    }
+}
+
+fn same_pieces(t: Test*): void {
+    var a = js_array();
+    var b = js_array();
+    sync(js_object().with("onData", collector(a)));
+    worker(js_object().with("onData", collector(b)));
+    assert_deep_equal(a, b, js_undefined());
+}
+
+fn pieces_arrive_early(t: Test*): void {
+    var count: u32 = 0;
+    var encoder = wait(hme().call0("createH264MP4Encoder"));
+    var settings = js_object().with("width", js_int(width)).with("height", js_int(height)).with("groupOfPictures", js_int(5))
+        .with("onData", counter(&count));
+    encoder.assign(settings).must();
+    encoder.call0("initialize").must();
+    var seen: u32[20] = default;
+    for (var i: u32 = 0; i < 20; i++) {
+        encoder.call1("addFrameRgba", stream_tests.frames.at(i)).must();
+        seen[i] = count;
+    }
+    encoder.call0("finalize").must();
+    encoder.call0("delete").must();
+    assert_equal_int(convert(i64, seen[4]), 0, js_undefined());
+    assert_equal_int(convert(i64, seen[5]), 2, js_literal("the header and the first group"));
+    assert_equal_int(convert(i64, seen[19]), 4, js_undefined());
+    assert_equal_int(convert(i64, count), 5, js_undefined());
+}
+
+fn throwing_on_data(t: Test*): void {
+    var encoder = wait(hme().call0("createH264MP4Encoder"));
+    var settings = js_object().with("width", js_int(width)).with("height", js_int(height)).with("groupOfPictures", js_int(2))
+        .with("onData", thrower("disk full"));
+    encoder.assign(settings).must();
+    encoder.call0("initialize").must();
+    encoder.call1("addFrameRgba", stream_tests.frames.at(0)).must();
+    encoder.call1("addFrameRgba", stream_tests.frames.at(1)).must();
+    assert_throws(encoder.call1("addFrameRgba", stream_tests.frames.at(2)), error_message("disk full"), js_undefined());
+    encoder.call0("delete").must();
+}
+
+fn on_data(context: usize): void {
+    test("sync: the pieces form a valid file with the same frames", valid_pieces, 0);
+    test("worker: the pieces form a valid file with the same frames", valid_pieces, 1);
+    test("sync and worker pieces are identical", same_pieces, 0);
+    test("pieces arrive while encoding, not all at the end", pieces_arrive_early, 0);
+    test("a throwing onData reaches the caller of the synchronous encoder", throwing_on_data, 0);
+}
+
+fn register(): void {
+    package_open();
+    stream_tests.frames = patterns(width, height, 50).keep();
+    describe("onData", on_data, 0);
+}
+
+export fn test_main(host: u32): u32 { return run_test_file(host, register); }

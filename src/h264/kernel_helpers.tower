@@ -1,0 +1,21 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Pointer arithmetic in the H.264 motion search.
+import tower;
+import library.link_name;
+import library.simd128;
+
+[link_name("llvm.launder.invariant.group.p0")] extern fn llvm_launder_invariant_group(p: void*): void*;
+
+// p = hme_pointer(p) makes the pointer a value the optimizer cannot
+// follow. In a loop that advances it, loop strength reduction then keeps it as the induction variable, and the loads
+// at constant distances from it keep the distance in their offset; otherwise each address is recomputed from an index
+// (one addition per load). The intrinsic only changes what the optimizer knows: alias analysis still sees the same
+// object, and code generation removes it after loop strength reduction.
+fn hme_pointer(T: type, p: T*): T* {
+    comptime if simd128_enabled() {
+        return bits(T*, llvm_launder_invariant_group(bits(void*, p)));
+    } else {
+        return p;
+    }
+}

@@ -1,0 +1,820 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The program of an encoding worker, part of the core module (worker_unit.tower). It takes frames in as soon as they
+// arrive, so that their large buffers can be reused, and encodes them while no message is waiting.
+//
+// The worker script instantiates the core module of the first message and calls hme_worker_receive with that message
+// and every later one, in order, and with the instance's own exports. The frames, the sounds and the measurements are
+// encoded through those exports, in this one instance.
+import tower;
+import library.js;
+import library.js.timers;
+import library.js.node;
+import library.vector;
+import js_helpers;
+import nullish_errors;
+import native;
+import frames;
+import audio;
+import .browser.webcodecs;
+import .browser.canvas;
+import .browser.blend;
+import .module.hme;
+
+/** What one worker keeps between messages. */
+struct WorkerState {
+    started: bool;
+    /** parentPort in Node, the worker's global scope in a browser. */
+    port: JsValue;
+    settings: JsValue;
+    /** The exports of this instance (kept), which the frames and the sounds are encoded through. */
+    exports: JsValue;
+    /** This instance, as the frames' encoder and as the sounds' encoder use it. */
+    native: Native;
+    sound_native: Native;
+    /** The track of "openSounds" until its encoder is made. */
+    track: JsValue;
+    frames: FrameEncoder*;
+    browser: BrowserEncoder*;
+    /** Whether ours takes over where the browser's encoder fails. */
+    recover: bool;
+    sounds: SoundEncoder*;
+    /** Frames waiting to be encoded, from queue_head on. */
+    queue: vector(StoredFrame);
+    queue_head: usize;
+    /** A message to ourselves runs after the ones already waiting, unlike a microtask, and without a timer's delay. */
+    channel: JsValue;
+    scheduled: bool;
+    /** How long VideoFrame.copyTo took for the last frame, if it was used. */
+    has_copy_time: bool;
+    copy_time: f64;
+    /** Packets of sound that the next "sounds" answer carries. */
+    sound_packets: JsValue;
+    /** Reading a VideoFrame is asynchronous, so requests are chained to keep their order. */
+    last: JsValue;
+    /** Requests in the chain that have not finished: while there are none, a request runs at once. */
+    pending: u32;
+    /** channel.port2, which schedule() posts to. */
+    port2: JsValue;
+    /** The messages "taken" and "packet", reused: postMessage copies a message at once. */
+    taken_message: JsValue;
+    packet_message: JsValue;
+    /** Whether "taken" holds a buffer and a copyTime, and what "packet" holds as isKey and sets. */
+    taken_has_buffer: bool;
+    taken_has_copy_time: bool;
+    packet_is_key: bool;
+    packet_has_sets: bool;
+    /** Transfer lists, reused in the same way: one of a single buffer, and an empty one. */
+    transfer_one: JsValue;
+    no_transfer: JsValue;
+    /** The pixel format of the last raw frame (failed before the first), and its index. */
+    format_name: JsValue;
+    format_index: i32;
+    /** A few rows of raw RGB, reused until the worker ends. */
+    rgb_rows: u8*;
+    /**
+     * The last rate that came (kept), and its numbers: the encoder sends one only when it changed since the last
+     * frame of this worker.
+     */
+    rate: JsValue;
+    speed: f64;
+    quantization: f64;
+    kbps: f64;
+    frame_rate: f64;
+}
+
+fn new_worker_state(): WorkerState* {
+    var state = alloc(WorkerState, 1);
+    *state = default;
+    return state;
+}
+
+fn worker_state(): WorkerState* { return comptime(new_worker_state()); }
+
+fn worker_start(state: WorkerState*, exports: JsValue): void {
+    state.started = true;
+    state.exports = exports.dup().keep();
+    // The core's exports are used from here on: _initialize comes first, as in any reactor module (it does nothing
+    // here).
+    exports.call0("_initialize");
+    js_exception();
+    var threads = js_node_builtin("node:worker_threads");
+    var parent = get_optional(threads, "parentPort");
+    js_exception();
+    state.port = parent.truthy() ? parent.keep() : js_global_this();
+    state.settings = js_undefined();
+    state.track = js_undefined();
+    state.sound_packets = js_undefined();
+    var channel = js_new0("MessageChannel");
+    state.channel = channel.keep();
+    var port1 = channel.get("port1");
+    // In Node, an EventEmitter listener: the first event for an EventTarget one (onmessage) makes Node load its
+    // MessageEvent class, and all of undici with it, which held up the first frame of every worker by 10-35 ms.
+    if (port1.get("on").is_function()) {
+        port1.call2("on", js_literal("message"), js_function(worker_encode_next, 0));
+    } else {
+        port1.set("onmessage", js_function(worker_encode_next, 0));
+    }
+    state.port2 = channel.get("port2").keep();
+    // Only a request waiting on an earlier asynchronous request uses last, which chain sets.
+    state.last = js_undefined();
+    state.format_name = js_failed();
+    state.format_index = -1;
+    state.rate = js_undefined();
+}
+
+// A worker that receives no video need not allocate either message or its transfer list.
+fn frame_messages(state: WorkerState*): void {
+    // Every key once, in the order in which the messages show them.
+    var taken = js_message("taken");
+    taken.set("buffer", js_undefined());
+    taken.set("copyTime", js_undefined());
+    state.taken_message = taken.keep();
+    var packet = js_message("packet");
+    packet.set_number("index", 0.0);
+    packet.set("data", js_undefined());
+    packet.set_bool("isKey", false);
+    packet.set("sets", js_undefined());
+    state.packet_message = packet.keep();
+    var one = js_array();
+    one.push(js_undefined());
+    state.transfer_one = one.keep();
+    state.no_transfer = js_array().keep();
+}
+
+/** port.postMessage(message, transfer) */
+fn post(message: JsValue, transfer: JsValue): JsValue {
+    return worker_state().port.call2("postMessage", message, transfer);
+}
+
+fn post_plain(message: JsValue): JsValue {
+    return worker_state().port.call1("postMessage", message);
+}
+
+fn worker_fail(error: JsValue): void {
+    var message = js_message("error");
+    message.set("error", as_error(error));
+    post_plain(message);
+}
+
+fn queue_count(state: WorkerState*): usize { return state.queue.length - state.queue_head; }
+
+fn queue_push(state: WorkerState*, frame: StoredFrame): void {
+    if state.queue_head != 0 && state.queue_head == state.queue.length {
+        state.queue.length = 0;
+        state.queue_head = 0;
+    }
+    vector_push(&state.queue, frame);
+}
+
+fn queue_shift(state: WorkerState*): StoredFrame {
+    var frame = state.queue.data[state.queue_head];
+    state.queue_head++;
+    if state.queue_head == state.queue.length {
+        state.queue.length = 0;
+        state.queue_head = 0;
+    } else if state.queue_head >= 1024 && state.queue_head * 2 >= state.queue.length {
+        var count = state.queue.length - state.queue_head;
+        copy(bits(u8*, state.queue.data), bits(u8*, &state.queue.data[state.queue_head]), count * sizeof(StoredFrame));
+        state.queue.length = count;
+        state.queue_head = 0;
+    }
+    return frame;
+}
+
+fn schedule(state: WorkerState*): void {
+    if !state.scheduled && queue_count(state) != 0 {
+        state.scheduled = true;
+        state.port2.call1("postMessage", js_int(0));
+    }
+}
+
+/** Encodes the next frame of the queue, as a task of its own. */
+fn worker_encode_next(context: usize, event: JsValue): JsValue {
+    var state = worker_state();
+    state.scheduled = false;
+    if queue_count(state) == 0 { return js_undefined(); }
+    var frame = queue_shift(state);
+    var encoded = encode_stored(state, &frame);
+    frame.rate.release();
+    if encoded.failed() {
+        worker_fail(js_exception());
+        return js_undefined();
+    }
+    schedule(state);
+    return js_undefined();
+}
+
+fn encode_stored(state: WorkerState*, frame: StoredFrame*): JsValue {
+    var frames = state.frames;
+    if frame.has_group && frames.begin_group(js_to_uint32(frame.group)).failed() { return js_failed(); }
+    var rated = frames.set_rate(frame.speed, frame.quantization, frame.kbps, frame.frame_rate);
+    if rated.failed() { return rated; }
+    var is_key = false;
+    var data = frames.encode_stored(frame.stored, &is_key);
+    if data.failed() { return data; }
+    var message = state.packet_message;
+    message.set_number("index", frame.index);
+    message.set("data", data);
+    if is_key != state.packet_is_key {
+        message.set_bool("isKey", is_key);
+        state.packet_is_key = is_key;
+    }
+    if is_key || state.packet_has_sets {
+        message.put("sets", is_key ? frames.parameter_sets() : js_undefined());
+        state.packet_has_sets = is_key;
+    }
+    state.transfer_one.set_at(0, data.get("buffer"));
+    return post(message, state.transfer_one);
+}
+
+// ---------------------------------------------------------------------------------------
+// Taking frames in
+// ---------------------------------------------------------------------------------------
+
+/** The layouts that can be used as they are, or Format.Count. Those with alpha are not among them. */
+fn video_frame_format(name: JsValue): u32 {
+    if name.equals("RGBX") { return Format.Rgba; }
+    if name.equals("BGRX") { return Format.Bgra; }
+    if name.equals("I420") { return Format.I420; }
+    if name.equals("NV12") { return Format.Nv12; }
+    return Format.Count;
+}
+
+/** WebCodecs' names for the two matrices a file can be labeled with: whether it is the one of `color_space`. */
+fn is_matrix_of(matrix: JsValue, color_space: JsValue): bool {
+    if matrix.equals("bt709") { return color_space.equals("bt709"); }
+    if matrix.equals("smpte170m") || matrix.equals("bt470bg") { return color_space.equals("bt601"); }
+    return false;
+}
+
+/** A frame whose VideoFrame is being copied. */
+struct Copying {
+    source: JsValue;
+    format: u32;
+    start: f64;
+}
+
+fn copying_end(copying: Copying*): void {
+    copying.source.call0("close");
+    copying.source.release();
+    free(copying);
+}
+
+fn copy_done(context: usize, value: JsValue): JsValue {
+    var copying = bits(Copying*, context);
+    var state = worker_state();
+    state.copy_time = js_now() - copying.start;
+    state.has_copy_time = true;
+    var format = copying.format;
+    copying_end(copying);
+    return js_int(convert(i32, format));
+}
+
+fn copy_failed(context: usize, error: JsValue): JsValue {
+    // WebKit on Linux cannot copy frames made of a canvas or an image. It can draw them.
+    var copying = bits(Copying*, context);
+    var format = read_drawn(worker_state(), copying.source);
+    copying_end(copying);
+    return format;
+}
+
+/** Draws the picture and reads it back as RGBA into the input. */
+fn read_drawn(state: WorkerState*, source: JsValue): JsValue {
+    var width = state.settings.get_u32("width");
+    var height = state.settings.get_u32("height");
+    var pixels = canvas_read_pixels(source, width, height);
+    if pixels.failed() { return pixels; }
+    if !state.frames.write(Format.Rgba, pixels) { return js_failed(); }
+    return js_int(convert(i32, convert(u32, Format.Rgba)));
+}
+
+/** Takes a VideoFrame: `source` is owned, and closed at the end. */
+fn take_video_frame(state: WorkerState*, source: JsValue): JsValue {
+    var settings = state.settings;
+    if !js_global("VideoFrame").is_undefined() && source.instanceof("VideoFrame") {
+        var format = video_frame_format(source.get("format"));
+        var is_rgb = format == Format.Rgba || format == Format.Bgra;
+        // YUV can be used as it is only if it is already what the file will be labeled as.
+        if format != Format.Count && (is_rgb || (is_matrix_of(get_optional(source.get("colorSpace"), "matrix"), settings.get("colorSpace"))
+            && !source.get("colorSpace").get("fullRange").truthy())) {
+            // copyTo ignores how the picture is to be cropped, scaled, turned or mirrored.
+            var visible = source.get("visibleRect");
+            var input = state.frames.input(format);
+            if input == 0 {
+                source.call0("close");
+                return js_failed();
+            }
+            var size = frame_size(settings.get_u32("width"), settings.get_u32("height"), format);
+            if !visible.is_nullish() && visible.get("width").same(settings.get("width")) && visible.get("height").same(settings.get("height"))
+                && !source.get("rotation").truthy() && !source.get("flip").truthy()
+                && source.call0("allocationSize").same(js_usize(size)) {
+                var copying = alloc(Copying, 1);
+                if copying == null {
+                    source.call0("close");
+                    return out_of_memory();
+                }
+                copying.source = source.dup().keep();
+                copying.format = format;
+                copying.start = js_now();
+                var copied = source.call1("copyTo", state.native.view(input, size));
+                if copied.failed() {
+                    // A synchronous throw is caught in the same way.
+                    return copy_failed(bits(usize, copying), js_exception());
+                }
+                return copied.then(copy_done, copy_failed, bits(usize, copying));
+            }
+        }
+        js_exception();
+    }
+    var format = read_drawn(state, source);
+    var error = js_undefined();
+    if format.failed() { error = js_exception(); }
+    source.call0("close");
+    if format.failed() { return js_throw(error); }
+    return format;
+}
+
+/** The index of a raw frame's format, which the encoder checked: the same as the last one's, mostly. */
+fn raw_format(state: WorkerState*, format: JsValue): i32 {
+    if format.same(state.format_name) { return state.format_index; }
+    var index = format_index(format);
+    state.format_name.release();
+    state.format_name = format.keep();
+    state.format_index = index;
+    return index;
+}
+
+// Linked to the encoder in this same instance (src/module/encoder.tower). The result is an hme_alloc block.
+extern fn hme_encoder_store_rgb_rows(encoder: void*, format: u32, pixels: u8*, first: u32, rows: u32, block: u8*): u8*;
+
+// A full RGBA frame at 1080p needs 8 MiB. Keep just enough rows in the cache to convert them as they arrive.
+// Even at the largest width, 8176, at least one pair of rows fits.
+var RgbBytes: usize = 131072;
+
+fn store_rgb(state: WorkerState*, format: u32, pixels: JsValue, blend: bool, stored: u32*): JsValue {
+    if state.rgb_rows == null {
+        state.rgb_rows = alloc(u8, RgbBytes);
+        if state.rgb_rows == null { return out_of_memory(); }
+    }
+    var frames = state.frames;
+    var stride = convert(usize, frames.width) * pixel_bytes(format);
+    var batch = convert(u32, RgbBytes / stride / 2 * 2);
+    var block: u8* = null;
+    var encoder = bits(void*, convert(usize, frames.encoder));
+    for (var first: u32 = 0; first < frames.height; first += batch) {
+        var left = frames.height - first;
+        var rows = left < batch ? left : batch;
+        var count = stride * rows;
+        if pixels.read_bytes(stride * first, state.rgb_rows, count) != count {
+            if block != null { state.native.free(convert(u32, bits(usize, block))); }
+            return js_pending() ? js_failed() : js_throw_error(JsErrorKind.Error, "Cannot read the frame");
+        }
+        if blend { blend_with_black(state.rgb_rows, count); }
+        block = hme_encoder_store_rgb_rows(encoder, format, state.rgb_rows, first, rows, block);
+        if block == null { return out_of_memory(); }
+    }
+    *stored = convert(u32, bits(usize, block));
+    return js_int(convert(i32, format));
+}
+
+/** Writes the frame into linear memory: its layout, or a promise of it. `*has_data` tells whether it was raw pixels.
+ * For large RGB frames `*stored` receives the converted frame directly. */
+fn take(state: WorkerState*, captured: JsValue, has_data: bool*, data: JsValue*, stored: u32*): JsValue {
+    state.has_copy_time = false;
+    // "data" in captured: what the encoder sends is an object.
+    *has_data = captured.has("data");
+    if *has_data {
+        var index = raw_format(state, captured.get("format"));
+        // The ArrayBuffer that the encoder sends.
+        var pixels = captured.get("data");
+        *data = pixels;
+        var length = convert(usize, pixels.byte_length());
+        var format = bits(u32, index);
+        if length > RgbBytes && format < Format.Count && pixel_bytes(format) != 0
+            && length == frame_size(state.frames.width, state.frames.height, format) {
+            return store_rgb(state, format, pixels, pixel_bytes(format) == 4 && captured.get("blend").truthy(), stored);
+        }
+        var bytes = js_new1("Uint8Array", pixels);
+        if bytes.failed() { return bytes; }
+        if !state.frames.write(format, bytes) { return js_failed(); }
+        // The pixels of a canvas, which the page sends as they are: blended with black where they were copied to, in
+        // this instance's own memory (the input of the frames' encoder).
+        if captured.get("blend").truthy() {
+            var input = state.frames.input(bits(u32, index));
+            if input == 0 { return js_failed(); }
+            blend_with_black(bits(u8*, convert(usize, input)), frame_size(state.frames.width, state.frames.height, bits(u32, index)));
+        }
+        return js_int(index);
+    }
+    var source = captured;
+    if !js_global("VideoFrame").is_undefined() && !source.instanceof("VideoFrame") {
+        // Read back as it is, which is faster than drawing it.
+        var options_init = js_object();
+        options_init.set_number("timestamp", 0.0);
+        options_init.set_literal("alpha", "discard");
+        source = js_new2("VideoFrame", captured, options_init);
+        if source.failed() { return source; }
+        captured.call0("close");
+    }
+    return take_video_frame(state, source);
+}
+
+/** A "frame" request on its way into the queue. */
+struct Taking {
+    frame: StoredFrame;
+    source: JsValue;
+    has_data: bool;
+    /** source.data, which take() read, while the same entry goes on (`is_now`). */
+    data: JsValue;
+    is_now: bool;
+    /** Whether `source` is kept: only once taking it goes on in another entry. */
+    is_kept: bool;
+}
+
+/** Taking the frame goes on in another entry, which needs the source. */
+fn taking_later(taking: Taking*): void {
+    taking.is_now = false;
+    if !taking.is_kept {
+        taking.source = taking.source.keep();
+        taking.is_kept = true;
+    }
+}
+
+fn taking_free(taking: Taking*): void {
+    if taking.is_kept { taking.source.release(); }
+    free(taking);
+}
+
+fn taking_taken(context: usize, format: JsValue): JsValue {
+    var taking = bits(Taking*, context);
+    var state = worker_state();
+    if taking.frame.stored == 0 { taking.frame.stored = state.frames.store(bits(u32, format.i32())); }
+    if taking.frame.stored == 0 {
+        taking.frame.rate.release();
+        taking_free(taking);
+        return js_failed();
+    }
+    // Not taken if the browser is not used, or if it failed before this frame.
+    if state.browser == null { return taking_added(context, js_bool(false)); }
+    taking_later(taking);
+    return state.browser.add(&taking.frame).then(taking_added, taking_add_failed, context);
+}
+
+fn taking_add_failed(context: usize, error: JsValue): JsValue {
+    var taking = bits(Taking*, context);
+    taking.frame.rate.release();
+    taking_free(taking);
+    return js_throw(error);
+}
+
+fn taking_added(context: usize, taken: JsValue): JsValue {
+    var taking = bits(Taking*, context);
+    var state = worker_state();
+    if !taken.truthy() { queue_push(state, taking.frame); }
+    var source = taking.source;
+    var buffer = js_undefined();
+    if taking.has_data && source.get("reuse").truthy() { buffer = taking.is_now ? taking.data : source.get("data"); }
+    var message = state.taken_message;
+    var has_buffer = !buffer.is_undefined();
+    if has_buffer || state.taken_has_buffer {
+        message.set("buffer", buffer);
+        state.taken_has_buffer = has_buffer;
+    }
+    if state.has_copy_time || state.taken_has_copy_time {
+        message.put("copyTime", state.has_copy_time ? js_number(state.copy_time) : js_undefined());
+        state.taken_has_copy_time = state.has_copy_time;
+    }
+    var transfer = state.no_transfer;
+    if has_buffer {
+        transfer = state.transfer_one;
+        transfer.set_at(0, buffer);
+    }
+    taking_free(taking);
+    var posted = post(message, transfer);
+    if posted.failed() { return posted; }
+    schedule(state);
+    return js_undefined();
+}
+
+fn taking_failed(context: usize, error: JsValue): JsValue {
+    var taking = bits(Taking*, context);
+    taking.frame.rate.release();
+    taking_free(taking);
+    return js_throw(error);
+}
+
+fn receive_frame(state: WorkerState*, request: JsValue): JsValue {
+    if state.taken_message.failed() { frame_messages(state); }
+    var taking = alloc(Taking, 1);
+    if taking == null { return out_of_memory(); }
+    taking.frame.index = request.get_number("index");
+    var group = request.get("group");
+    taking.frame.has_group = !group.is_undefined();
+    taking.frame.group = taking.frame.has_group ? group.number() : 0.0;
+    var rate = request.get("rate");
+    if !rate.is_undefined() {
+        // Values of a copy cannot change: these are the numbers that the frame is encoded with.
+        state.speed = rate.get_number("speed");
+        state.quantization = rate.get_number("quantizationParameter");
+        state.kbps = rate.get_number("kbps");
+        state.frame_rate = rate.get_number("frameRate");
+        state.rate.release();
+        state.rate = rate.keep();
+    }
+    taking.frame.speed = state.speed;
+    taking.frame.quantization = state.quantization;
+    taking.frame.kbps = state.kbps;
+    taking.frame.frame_rate = state.frame_rate;
+    // Only the browser's encoder reads the rate's own values.
+    taking.frame.rate = state.browser != null ? state.rate.dup().keep() : js_undefined();
+    taking.frame.stored = 0;
+    taking.source = request.get("source");
+    taking.is_kept = false;
+    taking.has_data = false;
+    taking.data = js_undefined();
+    taking.is_now = false;
+    var context = bits(usize, taking);
+    var format = take(state, taking.source, &taking.has_data, &taking.data, &taking.frame.stored);
+    if format.failed() { return taking_failed(context, js_exception()); }
+    if format.small() {
+        taking.is_now = true;
+        return taking_taken(context, format);
+    }
+    taking_later(taking);
+    return format.then(taking_taken, taking_failed, context);
+}
+
+// ---------------------------------------------------------------------------------------
+// The browser's encoder
+// ---------------------------------------------------------------------------------------
+
+fn browser_packet(context: usize, packet: BrowserPacket*): JsValue {
+    var message = js_message("packet");
+    message.set_number("index", packet.index);
+    message.set("data", packet.data);
+    message.set_bool("isKey", packet.is_key);
+    message.set("sets", packet.sets);
+    var transfer = js_array();
+    transfer.push(packet.data.get("buffer"));
+    return post(message, transfer);
+}
+
+/** Continues with our encoder where the browser's has failed. The first frame begins a group. */
+fn recover(state: WorkerState*, unfinished: StoredFrame*, count: usize): void {
+    state.browser = null;
+    if count != 0 && !unfinished[0].has_group {
+        var group_of_pictures = state.settings.get("groupOfPictures");
+        unfinished[0].has_group = true;
+        unfinished[0].group = group_of_pictures.truthy() ? js_floor(unfinished[0].index / group_of_pictures.number()) : 0.0;
+    }
+    for (var i: usize = 0; i < count; i++) { queue_push(state, unfinished[i]); }
+    post_plain(js_message("recovered"));
+    schedule(state);
+}
+
+fn browser_failure(context: usize, error: JsValue, unfinished: StoredFrame*, count: usize): void {
+    var state = worker_state();
+    if state.recover {
+        recover(state, unfinished, count);
+        return;
+    }
+    for (var i: usize = 0; i < count; i++) { unfinished[i].rate.release(); }
+    worker_fail(error);
+}
+
+// ---------------------------------------------------------------------------------------
+// Measuring our encoder
+// ---------------------------------------------------------------------------------------
+
+/**
+ * Milliseconds that one frame takes our encoder, with an encoder of its own in this instance (`exports`). Frames
+ * that fit into the cache would make several workers look faster than they are, because real ones compete for the
+ * memory.
+ */
+fn measure(state: WorkerState*, exports: JsValue): JsValue {
+    var native: Native = default;
+    native_open(&native, exports);
+    defer native_close(&native);
+    var settings = state.settings;
+    var width = 0.0;
+    var height = 0.0;
+    timed_size(settings, &width, &height);
+    var small_settings = js_global("Object").call2("assign", js_object(), settings);
+    small_settings.set_number("width", width);
+    small_settings.set_number("height", height);
+    small_settings.set_number("kbps", 0.0);
+    small_settings.set_number("groupOfPictures", 0.0);
+    small_settings.set("onData", js_null());
+    var small = frame_encoder_create(&native, small_settings);
+    if small == null { return js_failed(); }
+    defer small.destroy();
+    var rated = small.set_rate(settings.get_number("speed"), settings.get_number("quantizationParameter"), 0.0, settings.get_number("frameRate"));
+    if rated.failed() { return rated; }
+    var frames = test_frames_create(convert(usize, width), convert(usize, height));
+    defer frames.dispose();
+    var frame_bytes = convert(usize, width) * convert(usize, height) * 3 / 2;
+    var frame = alloc(u8, frame_bytes);
+    defer free(frame);
+    if frames.texture == null || frame == null { return out_of_memory(); }
+    // When each frame was done. Engines optimize the code while it runs, so only the second half
+    // counts. It is timed as a whole, as clocks may be coarse: Firefox's has only whole milliseconds.
+    // On a new page, Firefox needs longer than this, so ours seems slower there than it becomes.
+    var times: vector(f64) = default;
+    defer vector_dispose(&times);
+    vector_push(&times, js_now());
+    var half: usize = 0;
+    loop {
+        var input = small.input(Format.I420);
+        if input == 0 { return js_failed(); }
+        frames.write(times.length, frame);
+        if !native.write_local(input, frame, frame_bytes) { return js_failed(); }
+        var is_key = false;
+        var packet = small.encode(Format.I420, &is_key);
+        if packet.failed() { return packet; }
+        packet.release();
+        vector_push(&times, js_now());
+        half = times.length >> 1;
+        if !(times.data[times.length - 1] - times.data[half] < 30.0) { break; }
+    }
+    var milliseconds = (times.data[times.length - 1] - times.data[half]) / convert(f64, times.length - 1 - half);
+    return js_number((milliseconds * settings.get_number("width") * settings.get_number("height")) / (width * height));
+}
+
+// ---------------------------------------------------------------------------------------
+// Sound
+// ---------------------------------------------------------------------------------------
+
+fn sound_sink(context: usize, data: JsValue, duration: f64): void {
+    var packet = js_object();
+    packet.set("data", data);
+    packet.set_number("duration", duration);
+    worker_state().sound_packets.append(packet);
+}
+
+fn answer_sounds(state: WorkerState*, size: f64): JsValue {
+    var packets = state.sound_packets;
+    var transfer = js_array();
+    var count = packets.length();
+    for (var i: u32 = 0; i < count; i++) { transfer.append(packets.at(i).get("data").get("buffer")); }
+    var message = js_message("sounds");
+    message.set("packets", packets);
+    message.set_number("size", size);
+    state.sound_packets = js_array().keep();
+    var posted = post(message, transfer);
+    packets.release();
+    return posted;
+}
+
+// ---------------------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------------------
+
+fn worker_measured(context: usize, exports: JsValue): JsValue {
+    var milliseconds = measure(worker_state(), exports);
+    if milliseconds.failed() { return milliseconds; }
+    var message = js_message("measured");
+    message.set("milliseconds", milliseconds);
+    return post_plain(message);
+}
+
+// Like hme_encoder_store_rgb_rows, this is linked into this worker. A call through JavaScript would copy
+// the same seven numeric arguments out of this Wasm instance and back into it.
+extern fn hme_encoder_create(width: u32, height: u32, group: u32, denoise: u32, matrix: u32, frame_rate: f64, kbps: u32): void*;
+
+/** The frames' encoder, then "ready". */
+fn worker_started(context: usize, exports: JsValue): JsValue {
+    var state = worker_state();
+    native_open(&state.native, exports);
+    // postMessage already cloned the settings, excluding onData.
+    var config: FrameConfig = default;
+    if !frame_config(state.settings, &config) { return js_failed(); }
+    var encoder = hme_encoder_create(config.width, config.height, config.group, config.denoise, config.matrix,
+        config.frame_rate, config.kbps);
+    state.frames = frame_encoder_open(&state.native, state.settings, convert(u32, bits(usize, encoder)),
+        config.width, config.height);
+    if state.frames == null { return js_failed(); }
+    return post_plain(js_message("ready"));
+}
+
+/** The sounds' encoder. */
+fn sounds_opened(context: usize, exports: JsValue): JsValue {
+    var state = worker_state();
+    native_open(&state.sound_native, exports);
+    if state.sound_packets.is_undefined() { state.sound_packets = js_array().keep(); }
+    var track = state.track;
+    state.track = js_undefined();
+    defer track.release();
+    state.sounds = sound_encoder_create(&state.sound_native, track, sound_sink, 0);
+    if state.sounds == null { return js_failed(); }
+    return js_undefined();
+}
+
+fn worker_probed(context: usize, result: JsValue): JsValue {
+    var message = js_message("probed");
+    message.set("result", result);
+    return post_plain(message);
+}
+
+/** One request, in its turn: undefined, a promise that the next one waits for, or failed. */
+fn worker_handle(context: usize, request: JsValue): JsValue {
+    var state = worker_state();
+    var type = request.get("type");
+    if type.equals("frame") { return receive_frame(state, request); }
+    if type.equals("start") {
+        state.settings.release();
+        state.settings = request.get("settings").keep();
+        return worker_started(0, state.exports);
+    }
+    if type.equals("measure") {
+        return worker_measured(0, state.exports);
+    }
+    if type.equals("probe") {
+        var probe_settings = js_global("Object").call2("assign", js_object(), state.settings);
+        probe_settings.set("groupOfPictures", request.get("groupOfPictures"));
+        return find_browser_encoder(probe_settings, request.get("budget")).then(worker_probed, null, 0);
+    }
+    if type.equals("browser") {
+        state.settings.set("groupOfPictures", request.get("groupOfPictures"));
+        state.frames.destroy();
+        state.frames = null;
+        var encoder_settings = js_global("Object").call2("assign", js_object(), state.settings);
+        encoder_settings.set("onData", js_null());
+        state.frames = frame_encoder_create(&state.native, encoder_settings);
+        if state.frames == null { return js_failed(); }
+        state.recover = request.get("recover").truthy();
+        state.browser = browser_encoder_create(request.get("choice"), state.settings, &state.native, browser_packet, browser_failure, 0, state.recover);
+        return js_undefined();
+    }
+    if type.equals("finish") {
+        if state.browser == null { return js_undefined(); }
+        return state.browser.finish();
+    }
+    if type.equals("openSounds") {
+        state.track.release();
+        state.track = request.get("track").keep();
+        return sounds_opened(0, state.exports);
+    }
+    if type.equals("sound") {
+        var object = request.get("sound");
+        var sound: Sound = default;
+        sound_from_object(object, &sound);
+        // openSounds failed: there is no sound encoder.
+        if state.sounds == null { return js_throw(nullish_read_error("sounds", "add", false)); }
+        var added = state.sounds.add(&sound);
+        if added.failed() { return added; }
+        var planes = object.get("planes");
+        var size = 0.0;
+        var count = planes.length();
+        for (var i: u32 = 0; i < count; i++) { size = size + planes.at(i).get_number("length"); }
+        return answer_sounds(state, size);
+    }
+    if type.equals("finishSounds") {
+        if state.sounds == null { return js_throw(nullish_read_error("sounds", "finish", false)); }
+        var finished = state.sounds.finish();
+        if finished.failed() { return finished; }
+        return answer_sounds(state, 0.0);
+    }
+    return receive_frame(state, request);
+}
+
+// Receives every message of the thread, in order, with this instance's exports: the entry that the worker script
+// calls (Tower library/js/worker.mjs).
+export fn hme_worker_receive(request_handle: u32, exports_handle: u32): u32 {
+    var state = worker_state();
+    if !state.started { worker_start(state, js_value(exports_handle)); }
+    var request = js_value(request_handle);
+    if state.pending == 0 {
+        // The chain would run it in this task's microtasks, before anything else can happen: it runs now. One that
+        // goes on asynchronously becomes the chain that the next requests wait for.
+        var result = worker_handle(0, request);
+        if result.failed() {
+            worker_fail(js_exception());
+        } else if !result.is_undefined() && result.instanceof("Promise") {
+            chain(state, result);
+        }
+        return js_undefined().handle;
+    }
+    var handler = js_function(worker_handle, 0).call2("bind", js_null(), request);
+    chain(state, state.last.call1("then", handler));
+    return js_undefined().handle;
+}
+
+/** Makes `step` the end of the chain: the next requests wait for it, and its failure is reported. */
+fn chain(state: WorkerState*, step: JsValue): void {
+    state.pending++;
+    var next = step.then(chain_done, chain_failed, 0);
+    state.last.release();
+    state.last = next.keep();
+}
+
+fn chain_done(context: usize, value: JsValue): JsValue {
+    worker_state().pending--;
+    return js_undefined();
+}
+
+fn chain_failed(context: usize, error: JsValue): JsValue {
+    worker_state().pending--;
+    worker_fail(error);
+    return js_undefined();
+}

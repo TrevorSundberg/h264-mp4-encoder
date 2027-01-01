@@ -1,0 +1,493 @@
+// SIMD kernels of the H.264 encoder: quarter-pel luma and eighth-pel chroma interpolation, and averaging.
+//
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md). Based on minih264, see THIRD_PARTY_LICENSES.md.
+//
+// Each tap of the six-tap filters is one widening load of 8 pixels, at src - 2 + k for tap k. That is faster than
+// one load of 16 bytes with a shift and an interleave for every tap.
+import tower;
+import library.simd128;
+import library.sse2;
+import library.optimization;
+import .types;
+
+// 8 pixels widened to 16 bits
+[optimize(OptimizeAlwaysInline)]
+fn load_8to16(p: u8*): m128i {
+    return u16x8_load8x8(p);
+}
+
+// Copies a block of 16 or 8 pixels per row, whose height is a multiple of 4
+fn copy_wh(src: u8*, src_stride: i32, dst: u8*, w: i32, h: i32): void {
+    if w == 16 {
+        loop {
+            mm_store_si128(bits(m128i*, dst), mm_loadu_si128(bits(m128i*, src))); src += src_stride; dst += 16;
+            mm_store_si128(bits(m128i*, dst), mm_loadu_si128(bits(m128i*, src))); src += src_stride; dst += 16;
+            mm_store_si128(bits(m128i*, dst), mm_loadu_si128(bits(m128i*, src))); src += src_stride; dst += 16;
+            mm_store_si128(bits(m128i*, dst), mm_loadu_si128(bits(m128i*, src))); src += src_stride; dst += 16;
+            mm_store_si128(bits(m128i*, dst), mm_loadu_si128(bits(m128i*, src))); src += src_stride; dst += 16;
+            mm_store_si128(bits(m128i*, dst), mm_loadu_si128(bits(m128i*, src))); src += src_stride; dst += 16;
+            mm_store_si128(bits(m128i*, dst), mm_loadu_si128(bits(m128i*, src))); src += src_stride; dst += 16;
+            mm_store_si128(bits(m128i*, dst), mm_loadu_si128(bits(m128i*, src))); src += src_stride; dst += 16;
+            h -= 8;
+            if h == 0 { break; }
+        }
+    } else {  // 8 pixels per row
+        loop {
+            mm_storel_epi64(bits(m128i*, dst), mm_loadl_epi64(bits(m128i*, src))); src += src_stride; dst += 16;
+            mm_storel_epi64(bits(m128i*, dst), mm_loadl_epi64(bits(m128i*, src))); src += src_stride; dst += 16;
+            mm_storel_epi64(bits(m128i*, dst), mm_loadl_epi64(bits(m128i*, src))); src += src_stride; dst += 16;
+            mm_storel_epi64(bits(m128i*, dst), mm_loadl_epi64(bits(m128i*, src))); src += src_stride; dst += 16;
+            h -= 4;
+            if h == 0 { break; }
+        }
+    }
+}
+
+fn half_pel_diagonal(src: u8*, src_stride: i32, dst: u8*, w: i32, h: i32): void {
+    var scratch: i16[21 * 16];  // 21 rows of 16 pixels
+
+    // Unrounded sums at half pixels in the horizontal direction, from two rows above the block to three rows below:
+    // an array of w x (h + 5)
+    var zero = mm_setzero_si128();
+    var c32: m128i;
+    var c5 = mm_set1_epi16(5);
+    var cloop = h + 5;
+    var dst16: i16* = &scratch[0];
+    var src16: i16* = &scratch[2 * 16];
+    src -= 2 * src_stride;
+    if w == 8 {
+        src16 = &scratch[2 * 8];
+        loop {
+            mm_store_si128(bits(m128i*, dst16), mm_add_epi16(
+                mm_mullo_epi16(
+                    mm_sub_epi16(
+                        mm_slli_epi16(
+                            mm_add_epi16(load_8to16(src - 2 + 2), load_8to16(src - 2 + 3)),
+                            2),
+                        mm_add_epi16(load_8to16(src - 2 + 1), load_8to16(src - 2 + 4))),
+                    c5),
+                mm_add_epi16(load_8to16(src - 2), load_8to16(src - 2 + 5))
+            ));
+            src += src_stride;
+            dst16 += 8;
+            cloop--;
+            if cloop == 0 { break; }
+        }
+
+        c32 = mm_set1_epi16(32);
+        cloop = h;
+        loop {
+            // (20*x2 - 5*x1 + x0 + 512) >> 10 =>
+            // (16*x2 + 4*x2 - 4*x1 - x1 + x0 + 512) >> 10 =>
+            // ((((x0 - x1) >> 2) + (x2 - x1)) >> 2) + x2 + 32 >> 6
+            var x1 = mm_add_epi16(mm_load_si128(bits(m128i*, src16 - 1 * 8)), mm_load_si128(bits(m128i*, src16 + 2 * 8)));
+            var x2 = mm_add_epi16(mm_load_si128(bits(m128i*, src16 - 0 * 8)), mm_load_si128(bits(m128i*, src16 + 1 * 8)));
+            mm_storel_epi64(bits(m128i*, dst),
+                mm_packus_epi16(
+                    mm_srai_epi16(
+                        mm_add_epi16(
+                            mm_srai_epi16(
+                                mm_sub_epi16(
+                                    mm_srai_epi16(
+                                        mm_sub_epi16(
+                                            mm_add_epi16(mm_load_si128(bits(m128i*, src16 - 2 * 8)), mm_load_si128(bits(m128i*, src16 + 3 * 8))),
+                                            x1),
+                                        2),
+                                    mm_sub_epi16(x1, x2)),
+                                2),
+                            mm_add_epi16(x2, c32)),
+                        6),
+                    zero));
+            src16 += 8;
+            dst += 16;
+            cloop--;
+            if cloop == 0 { break; }
+        }
+    } else {
+        loop {
+            mm_store_si128(bits(m128i*, dst16), mm_add_epi16(
+                mm_mullo_epi16(
+                    mm_sub_epi16(
+                        mm_slli_epi16(
+                            mm_add_epi16(load_8to16(src - 0), load_8to16(src + 1)),
+                            2),
+                        mm_add_epi16(load_8to16(src - 1), load_8to16(src + 2))),
+                    c5),
+                mm_add_epi16(load_8to16(src - 2), load_8to16(src + 3))
+            ));
+            mm_store_si128(bits(m128i*, dst16 + 8), mm_add_epi16(
+                mm_mullo_epi16(
+                    mm_sub_epi16(
+                        mm_slli_epi16(
+                            mm_add_epi16(load_8to16(src + 8 - 0), load_8to16(src + 8 + 1)),
+                            2),
+                        mm_add_epi16(load_8to16(src + 8 - 1), load_8to16(src + 8 + 2))),
+                    c5),
+                mm_add_epi16(load_8to16(src + 8 - 2), load_8to16(src + 8 + 3))
+            ));
+            src += src_stride;
+            dst16 += 8 * 2;
+            cloop--;
+            if cloop == 0 { break; }
+        }
+
+        c32 = mm_set1_epi16(32);
+        cloop = 2 * h;
+        loop {
+            // (20*x2 - 5*x1 + x0 + 512) >> 10 =>
+            // (16*x2 + 4*x2 - 4*x1 - x1 + x0 + 512) >> 10 =>
+            // ((((x0 - x1) >> 2) + (x2 - x1)) >> 2) + x2 + 32 >> 6
+            var x1 = mm_add_epi16(mm_load_si128(bits(m128i*, src16 - 1 * 16)), mm_load_si128(bits(m128i*, src16 + 2 * 16)));
+            var x2 = mm_add_epi16(mm_load_si128(bits(m128i*, src16 - 0 * 16)), mm_load_si128(bits(m128i*, src16 + 1 * 16)));
+            mm_storel_epi64(bits(m128i*, dst),
+                mm_packus_epi16(
+                    mm_srai_epi16(
+                        mm_add_epi16(
+                            mm_srai_epi16(
+                                mm_sub_epi16(
+                                    mm_srai_epi16(
+                                        mm_sub_epi16(
+                                            mm_add_epi16(mm_load_si128(bits(m128i*, src16 - 2 * 16)), mm_load_si128(bits(m128i*, src16 + 3 * 16))),
+                                            x1),
+                                        2),
+                                    mm_sub_epi16(x1, x2)),
+                                2),
+                            mm_add_epi16(x2, c32)),
+                        6),
+                    zero));
+            src16 += 8;
+            dst += 8;
+            cloop--;
+            if cloop == 0 { break; }
+        }
+    }
+}
+
+fn half_pel_horizontal(src: u8*, src_stride: i32, dst: u8*, w: i32, h: i32): void {
+    var zero = mm_setzero_si128();
+    var five = mm_set1_epi16(5);
+    if w == 8 {
+        loop {
+            mm_storel_epi64(bits(m128i*, dst), mm_packus_epi16(
+                mm_srai_epi16(
+                    mm_add_epi16(
+                        mm_add_epi16(
+                            mm_mullo_epi16(
+                                mm_sub_epi16(
+                                    mm_slli_epi16(mm_add_epi16(load_8to16(src - 2 + 2), load_8to16(src - 2 + 3)), 2),
+                                    mm_add_epi16(load_8to16(src - 2 + 1), load_8to16(src - 2 + 4))),
+                                 five),
+                            mm_add_epi16(load_8to16(src - 2), load_8to16(src - 2 + 5))),
+                        mm_set1_epi16(16)),
+                    5),
+                zero));
+            src += src_stride;
+            dst += 16;
+            h--;
+            if h == 0 { break; }
+        }
+    } else {
+        loop {
+            mm_storel_epi64(bits(m128i*, dst), mm_packus_epi16(
+                mm_srai_epi16(
+                    mm_add_epi16(
+                        mm_add_epi16(
+                            mm_mullo_epi16(
+                                mm_sub_epi16(
+                                    mm_slli_epi16(mm_add_epi16(load_8to16(src - 2 + 2), load_8to16(src - 2 + 3)), 2),
+                                    mm_add_epi16(load_8to16(src - 2 + 1), load_8to16(src - 2 + 4))),
+                                 five),
+                            mm_add_epi16(load_8to16(src - 2), load_8to16(src - 2 + 5))),
+                        mm_set1_epi16(16)),
+                    5),
+                zero));
+            mm_storel_epi64(bits(m128i*, dst + 8), mm_packus_epi16(
+                mm_srai_epi16(
+                    mm_add_epi16(
+                        mm_add_epi16(
+                            mm_mullo_epi16(
+                                mm_sub_epi16(
+                                    mm_slli_epi16(mm_add_epi16(load_8to16(src + 8 - 2 + 2), load_8to16(src + 8 - 2 + 3)), 2),
+                                    mm_add_epi16(load_8to16(src + 8 - 2 + 1), load_8to16(src + 8 - 2 + 4))),
+                                 five),
+                            mm_add_epi16(load_8to16(src + 8 - 2), load_8to16(src + 8 - 2 + 5))),
+                        mm_set1_epi16(16)),
+                    5),
+                zero));
+            src += src_stride;
+            dst += 16;
+            h--;
+            if h == 0 { break; }
+        }
+    }
+}
+
+fn half_pel_vertical(src: u8*, src_stride: i32, dst: u8*, w: i32, h: i32): void {
+    var zero = mm_setzero_si128();
+    var five = mm_set1_epi16(5);
+    var const16 = mm_set1_epi16(16);
+
+    loop {
+        var cloop = h;
+        loop {
+            mm_storel_epi64(bits(m128i*, dst), mm_packus_epi16(
+                mm_srai_epi16(
+                    mm_add_epi16(
+                        mm_add_epi16(
+                            mm_mullo_epi16(
+                                mm_sub_epi16(
+                                     mm_slli_epi16(mm_add_epi16(load_8to16(src - 0 * src_stride), load_8to16(src + 1 * src_stride)), 2),
+                                    mm_add_epi16(load_8to16(src - 1 * src_stride), load_8to16(src + 2 * src_stride))),
+                                five),
+                            mm_add_epi16(load_8to16(src - 2 * src_stride), load_8to16(src + 3 * src_stride))),
+                        const16),
+                    5),
+                zero));
+            src += src_stride;
+            dst += 16;
+            cloop--;
+            if cloop == 0 { break; }
+        }
+        src += 8 - src_stride * h;
+        dst += 8 - 16 * h;
+        w -= 8;
+        if w <= 0 { break; }
+    }
+}
+
+fn average_16x16(dst: u8*, src: u8*, src_stride: i32): void {
+    var d = bits(m128i*, dst);
+    mm_store_si128(d, mm_avg_epu8(mm_load_si128(d), mm_loadu_si128(bits(m128i*, src)))); src += src_stride; d++;
+    mm_store_si128(d, mm_avg_epu8(mm_load_si128(d), mm_loadu_si128(bits(m128i*, src)))); src += src_stride; d++;
+    mm_store_si128(d, mm_avg_epu8(mm_load_si128(d), mm_loadu_si128(bits(m128i*, src)))); src += src_stride; d++;
+    mm_store_si128(d, mm_avg_epu8(mm_load_si128(d), mm_loadu_si128(bits(m128i*, src)))); src += src_stride; d++;
+    mm_store_si128(d, mm_avg_epu8(mm_load_si128(d), mm_loadu_si128(bits(m128i*, src)))); src += src_stride; d++;
+    mm_store_si128(d, mm_avg_epu8(mm_load_si128(d), mm_loadu_si128(bits(m128i*, src)))); src += src_stride; d++;
+    mm_store_si128(d, mm_avg_epu8(mm_load_si128(d), mm_loadu_si128(bits(m128i*, src)))); src += src_stride; d++;
+    mm_store_si128(d, mm_avg_epu8(mm_load_si128(d), mm_loadu_si128(bits(m128i*, src)))); src += src_stride; d++;
+    mm_store_si128(d, mm_avg_epu8(mm_load_si128(d), mm_loadu_si128(bits(m128i*, src)))); src += src_stride; d++;
+    mm_store_si128(d, mm_avg_epu8(mm_load_si128(d), mm_loadu_si128(bits(m128i*, src)))); src += src_stride; d++;
+    mm_store_si128(d, mm_avg_epu8(mm_load_si128(d), mm_loadu_si128(bits(m128i*, src)))); src += src_stride; d++;
+    mm_store_si128(d, mm_avg_epu8(mm_load_si128(d), mm_loadu_si128(bits(m128i*, src)))); src += src_stride; d++;
+    mm_store_si128(d, mm_avg_epu8(mm_load_si128(d), mm_loadu_si128(bits(m128i*, src)))); src += src_stride; d++;
+    mm_store_si128(d, mm_avg_epu8(mm_load_si128(d), mm_loadu_si128(bits(m128i*, src)))); src += src_stride; d++;
+    mm_store_si128(d, mm_avg_epu8(mm_load_si128(d), mm_loadu_si128(bits(m128i*, src)))); src += src_stride; d++;
+    mm_store_si128(d, mm_avg_epu8(mm_load_si128(d), mm_loadu_si128(bits(m128i*, src)))); src += src_stride; d++;
+}
+
+fn qpel_average_wh_align(src0: u8*, src1: u8*, dst: u8*, wh: Point): void {
+    var w = convert(i32, wh.x);
+    var h = convert(i32, wh.y);
+    var d = bits(m128i*, dst);
+    var s0 = bits(m128i*, src0);
+    var s1 = bits(m128i*, src1);
+    if w == 16 {
+        loop {
+            mm_store_si128(d, mm_avg_epu8(mm_load_si128(s0), mm_load_si128(s1))); d++; s0++; s1++;
+            mm_store_si128(d, mm_avg_epu8(mm_load_si128(s0), mm_load_si128(s1))); d++; s0++; s1++;
+            mm_store_si128(d, mm_avg_epu8(mm_load_si128(s0), mm_load_si128(s1))); d++; s0++; s1++;
+            mm_store_si128(d, mm_avg_epu8(mm_load_si128(s0), mm_load_si128(s1))); d++; s0++; s1++;
+            mm_store_si128(d, mm_avg_epu8(mm_load_si128(s0), mm_load_si128(s1))); d++; s0++; s1++;
+            mm_store_si128(d, mm_avg_epu8(mm_load_si128(s0), mm_load_si128(s1))); d++; s0++; s1++;
+            mm_store_si128(d, mm_avg_epu8(mm_load_si128(s0), mm_load_si128(s1))); d++; s0++; s1++;
+            mm_store_si128(d, mm_avg_epu8(mm_load_si128(s0), mm_load_si128(s1))); d++; s0++; s1++;
+            h -= 8;
+            if h <= 0 { break; }
+        }
+    } else {
+        loop {
+            mm_storel_epi64(d, mm_avg_epu8(mm_loadl_epi64(s0), mm_loadl_epi64(s1))); d++; s0++; s1++;
+            mm_storel_epi64(d, mm_avg_epu8(mm_loadl_epi64(s0), mm_loadl_epi64(s1))); d++; s0++; s1++;
+            mm_storel_epi64(d, mm_avg_epu8(mm_loadl_epi64(s0), mm_loadl_epi64(s1))); d++; s0++; s1++;
+            mm_storel_epi64(d, mm_avg_epu8(mm_loadl_epi64(s0), mm_loadl_epi64(s1))); d++; s0++; s1++;
+            mm_storel_epi64(d, mm_avg_epu8(mm_loadl_epi64(s0), mm_loadl_epi64(s1))); d++; s0++; s1++;
+            mm_storel_epi64(d, mm_avg_epu8(mm_loadl_epi64(s0), mm_loadl_epi64(s1))); d++; s0++; s1++;
+            mm_storel_epi64(d, mm_avg_epu8(mm_loadl_epi64(s0), mm_loadl_epi64(s1))); d++; s0++; s1++;
+            mm_storel_epi64(d, mm_avg_epu8(mm_loadl_epi64(s0), mm_loadl_epi64(s1))); d++; s0++; s1++;
+            h -= 8;
+            if h <= 0 { break; }
+        }
+    }
+}
+
+fn qpel_interpolate_luma(src: u8*, src_stride: i32, dst: u8*, wh: Point, dxdy: Point): void {
+    var scratch: u8[16 * 16];
+    // Which of the three half-pel filters (horizontal, vertical, diagonal) each fraction needs; + means that the source
+    // is one pixel further (dx == 3: next column, dy == 3: next row), a that two samples are averaged.
+    //  dxdy
+    //  0 1 2 3 +1        -   ha    h    ha+
+    //  1                 va  hva   hda  hv+a
+    //  2                 v   vda   d    v+da
+    //  3                 va+ h+va h+da  h+v+a
+    //  +stride
+    var pos: i32 = 1 << bits(u32, convert(i32, dxdy.x) + 4 * convert(i32, dxdy.y));
+    var dst0 = dst;
+
+    if pos == 1 {
+        copy_wh(src, src_stride, dst, wh.x, wh.y);
+        return;
+    }
+    if (pos & 0xe0ee) != 0 { // 1110 0000 1110 1110
+        half_pel_horizontal(src + ((convert(i32, dxdy.y) + 1) >> 2) * src_stride, src_stride, dst, wh.x, wh.y);
+        dst = &scratch[0];
+    }
+    if (pos & 0xbbb0) != 0 { // 1011 1011 1011 0000
+        half_pel_vertical(src + ((convert(i32, dxdy.x) + 1) >> 2), src_stride, dst, wh.x, wh.y);
+        dst = &scratch[0];
+    }
+    if (pos & 0x4e40) != 0 { // 0100 1110 0100 0000
+        half_pel_diagonal(src, src_stride, dst, wh.x, wh.y);
+        dst = &scratch[0];
+    }
+    if (pos & 0xfafa) != 0 { // 1111 1010 1111 1010
+        // Only whole macroblocks (16x16) are averaged
+        if (pos & 0xeae0) != 0 { // 1110 1010 1110 0000
+            var p = point_from_u32(16 + (16 << 16));
+            qpel_average_wh_align(&scratch[0], dst0, dst0, p);
+        } else {
+            src += ((convert(i32, dxdy.x) + 1) >> 2) + ((convert(i32, dxdy.y) + 1) >> 2) * src_stride;
+            average_16x16(dst0, src, src_stride);
+        }
+    }
+}
+
+fn qpel_interpolate_chroma(src: u8*, src_stride: i32, dst: u8*, wh: Point, dxdy: Point): void {
+    var zero = mm_setzero_si128();
+    var w = convert(i32, wh.x);
+    var h = convert(i32, wh.y);
+    var a: m128i;
+    var b: m128i;
+    var c: m128i;
+    var d: m128i;
+
+    // The weights: a = (8-dx)*(8-dy), b = dx*(8-dy), c = (8-dx)*dy, d = dx*dy
+    var c8 = mm_set1_epi16(8);
+    var y: m128i;
+    var x = mm_cvtsi32_si128(bits(i32, Point_u32(dxdy)));
+    x = mm_unpacklo_epi16(x, x);
+    x = mm_unpacklo_epi32(x, x);
+    y = mm_unpackhi_epi64(x, x);
+    x = mm_unpacklo_epi64(x, x);
+    a = mm_mullo_epi16(mm_sub_epi16(c8, x), mm_sub_epi16(c8, y));
+    b = mm_mullo_epi16(x, mm_sub_epi16(c8, y));
+    c = mm_mullo_epi16(mm_sub_epi16(c8, x), y);
+    d = mm_mullo_epi16(x, y);
+
+    if Point_u32(dxdy) == 0 {
+        // Whole pixels
+        if w == 8 {
+            loop {
+                mm_storel_epi64(bits(m128i*, dst), mm_loadl_epi64(bits(m128i*, src))); src += src_stride; dst += 16;
+                mm_storel_epi64(bits(m128i*, dst), mm_loadl_epi64(bits(m128i*, src))); src += src_stride; dst += 16;
+                mm_storel_epi64(bits(m128i*, dst), mm_loadl_epi64(bits(m128i*, src))); src += src_stride; dst += 16;
+                mm_storel_epi64(bits(m128i*, dst), mm_loadl_epi64(bits(m128i*, src))); src += src_stride; dst += 16;
+                h -= 4;
+                if h == 0 { break; }
+            }
+        } else {
+            loop {
+                *bits(i32*, dst) = *bits(i32*, src); src += src_stride; dst += 16;
+                *bits(i32*, dst) = *bits(i32*, src); src += src_stride; dst += 16;
+                *bits(i32*, dst) = *bits(i32*, src); src += src_stride; dst += 16;
+                *bits(i32*, dst) = *bits(i32*, src); src += src_stride; dst += 16;
+                h -= 4;
+                if h == 0 { break; }
+            }
+        }
+    } else if dxdy.x == 0 || dxdy.y == 0 {
+        // A fraction in one direction only
+        var dsrc = dxdy.x != 0 ? 1 : src_stride;
+        c = mm_or_si128(c, b);
+
+        if w == 8 {
+            loop {
+                mm_storel_epi64(bits(m128i*, dst),
+                mm_packus_epi16(
+                    mm_srai_epi16(
+                        mm_add_epi16(
+                            mm_add_epi16(
+                                    mm_mullo_epi16(a, load_8to16(src)),
+                                    mm_mullo_epi16(c, load_8to16(src + dsrc))),
+                            mm_set1_epi16(32)),
+                        6),
+                    zero));
+                dst += 16;
+                src += src_stride;
+                h--;
+                if h == 0 { break; }
+            }
+        } else {
+            loop {
+                *bits(i32*, dst) = mm_cvtsi128_si32(
+                mm_packus_epi16(
+                    mm_srai_epi16(
+                        mm_add_epi16(
+                            mm_add_epi16(
+                                    mm_mullo_epi16(a, load_8to16(src)),
+                                    mm_mullo_epi16(c, load_8to16(src + dsrc))),
+                            mm_set1_epi16(32)),
+                        6),
+                    zero));
+                dst += 16;
+                src += src_stride;
+                h--;
+                if h == 0 { break; }
+            }
+        }
+    } else {
+        // A fraction in both directions
+        if w == 8 {
+            var x0 = load_8to16(src);
+            var x1 = load_8to16(src + 1);
+            loop {
+                src += src_stride;
+                var y0 = load_8to16(src);
+                var y1 = load_8to16(src + 1);
+                mm_storel_epi64(bits(m128i*, dst),
+                    mm_packus_epi16(
+                        mm_srai_epi16(
+                            mm_add_epi16(
+                                mm_add_epi16(
+                                    mm_add_epi16(
+                                        mm_mullo_epi16(x0, a),
+                                        mm_mullo_epi16(x1, b)),
+                                    mm_add_epi16(
+                                        mm_mullo_epi16(y0, c),
+                                        mm_mullo_epi16(y1, d))),
+                                mm_set1_epi16(32)),
+                            6),
+                        zero));
+                x0 = y0;
+                x1 = y1;
+                dst += 16;
+                h--;
+                if h == 0 { break; }
+            }
+        } else {
+            var x1: m128i;
+            var x0 = load_8to16(src);
+            loop {
+                src += src_stride;
+                x1 = load_8to16(src);
+                *bits(i32*, dst) = mm_cvtsi128_si32(
+                    mm_packus_epi16(
+                        mm_srai_epi16(
+                            mm_add_epi16(
+                                mm_add_epi16(
+                                    mm_add_epi16(
+                                        mm_mullo_epi16(x0, a),
+                                        mm_mullo_epi16(mm_srli_si128(x0, 2), b)),
+                                    mm_add_epi16(
+                                        mm_mullo_epi16(x1, c),
+                                        mm_mullo_epi16(mm_srli_si128(x1, 2), d))),
+                                mm_set1_epi16(32)),
+                            6),
+                        zero));
+                x0 = x1;
+                dst += 16;
+                h--;
+                if h == 0 { break; }
+            }
+        }
+    }
+}

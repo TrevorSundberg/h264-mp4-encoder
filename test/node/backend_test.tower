@@ -1,0 +1,103 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The backend option where there is neither a WebCodecs encoder nor WebGPU. The browser tests cover the rest.
+import tower;
+import library.js;
+import library.js_async;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.frames;
+import .support.package;
+
+var width = 128;
+var height = 96;
+
+struct BackendTests { frames: JsValue; }
+var backend_tests: BackendTests = default;
+
+// { backend, file } of the frames encoded with `options`.
+fn encode(options: JsValue): JsValue {
+    var settings = js_object().with("width", js_int(width)).with("height", js_int(height)).with("workers", js_int(2))
+        .with("groupOfPictures", js_int(5)).assign(options);
+    var encoder = wait(hme().call1("createH264MP4WorkerEncoder", settings));
+    var backend = encoder.get("backend");
+    var count = backend_tests.frames.length();
+    for (var i: u32 = 0; i < count; i++) {
+        wait(encoder.call1("addFrame", js_object().with("data", backend_tests.frames.at(i)).with("format", js_literal("rgba"))));
+    }
+    var file = wait(encoder.call0("finalize"));
+    encoder.call0("delete").must();
+    return js_object().with("backend", backend).with("file", file);
+}
+
+// encode(options) as an async function: a promise, which rejects if it throws.
+fn encoding(options: JsValue): JsValue { return spawn(encode_fiber, convert(usize, options.handle)); }
+fn encode_fiber(context: usize, unused: JsValue): JsValue { return encode(js_value(convert(u32, context))); }
+
+fn webcodecs_refused(t: Test*): void {
+    assert_rejects(encoding(js_parse('{ backend: "webcodecs" }')), error_named("Error",
+        'There is no WebCodecs VideoEncoder here. It needs a recent browser and a page from https or localhost. Use the backend "auto" or "wasm" instead.'),
+        js_undefined());
+}
+
+fn webgpu_refused(t: Test*): void {
+    var message = 'There is no WebGPU here. It needs a recent browser and a page from https or localhost. Use the backend "wasm" instead.';
+    assert_rejects(encoding(js_parse('{ backend: "webgpu" }')), error_named("Error", message), js_undefined());
+    wait(package_load(js_literal("h264-mp4-encoder/webgpu")));
+    package_require(js_literal("h264-mp4-encoder/webgpu")).must();
+    assert_rejects(encoding(js_parse('{ backend: "webgpu" }')), error_named("Error", message), js_undefined());
+}
+
+fn auto_uses_wasm(t: Test*): void {
+    var wanted = encode(js_object());
+    assert_equal(wanted.get("backend"), js_literal("wasm"), js_undefined());
+    var backends = js_parse('["wasm", "auto"]');
+    for (var i: u32 = 0; i < 2; i++) {
+        assert_deep_equal(encode(js_object().with("backend", backends.at(i))), wanted, js_undefined());
+    }
+}
+
+fn unknown_backend(t: Test*): void {
+    var backends = js_parse('["gpu", "", 1]');
+    for (var i: u32 = 0; i < 3; i++) {
+        var backend = backends.at(i);
+        var message = fmt('backend must be "wasm", "webcodecs", "webgpu" or "auto", not {}').v(backend).js();
+        assert_rejects(encoding(js_object().with("backend", backend)), error_like("RangeError", message), js_undefined());
+    }
+}
+
+// toString() { return calls++ === 0 ? "short" : "long".repeat(50000); }
+var changing_calls: u32 = 0;
+fn changing_text(context: usize, unused: JsValue): JsValue {
+    changing_calls++;
+    return changing_calls == 1 ? js_literal("short") : js_literal("long").call1("repeat", js_int(50000));
+}
+
+fn backend_text_once(t: Test*): void {
+    var backend = js_object().with("toString", js_function(changing_text, 0));
+    assert_rejects(encoding(js_object().with("backend", backend)),
+        error_named("RangeError", 'backend must be "wasm", "webcodecs", "webgpu" or "auto", not short'), js_undefined());
+    assert_equal_int(convert(i64, changing_calls), 1, js_literal("calls of toString"));
+}
+
+fn backend_read_only(t: Test*): void {
+    var settings = js_object().with("width", js_int(width)).with("height", js_int(height)).with("workers", js_int(1));
+    var encoder = wait(hme().call1("createH264MP4WorkerEncoder", settings));
+    assert_throws(encoder.store("backend", js_literal("webcodecs")), error_class("TypeError"), js_undefined());
+    assert_equal(encoder.get("backend"), js_literal("wasm"), js_undefined());
+    encoder.call0("delete").must();
+}
+
+fn register(): void {
+    package_open();
+    backend_tests.frames = patterns(width, height, 12).keep();
+    test('"webcodecs" is refused in Node, with advice', webcodecs_refused, 0);
+    test('"webgpu" is refused in Node, with advice, also if its file is loaded', webgpu_refused, 0);
+    test('"auto" uses our encoder in Node, and changes nothing', auto_uses_wasm, 0);
+    test("an unknown backend is refused", unknown_backend, 0);
+    test("an error message converts the caller's value once", backend_text_once, 0);
+    test("the backend cannot be set", backend_read_only, 0);
+}
+
+export fn test_main(host: u32): u32 { return run_test_file(host, register); }

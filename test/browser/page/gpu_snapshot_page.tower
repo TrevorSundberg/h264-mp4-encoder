@@ -1,0 +1,205 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import {wait} from library.js.testing;
+import library.js_async;
+import library.bytes;
+import library.bytes_types;
+import library.js.values;
+import helpers;
+import gpu_helpers;
+
+// Runs in the page: canvases of any type in Firefox, as an ImageBitmap that the worker reads; the
+// bodies of the snapshot tests of test/browser/gpu.tower.
+
+// A canvas drawn with the scene, of a kind and a type.
+struct Drawn { canvas: JsValue; context2: JsValue; type: JsValue; }
+fn drawn_add(context: usize, encoder: JsValue, i: i32): JsValue {
+    var drawn = bits(Drawn*, context);
+    paint(drawn.type, drawn.context2, i);
+    return encoder.call1("addFrame", drawn.canvas).must();
+}
+
+// window.VideoFrame = class extends Real { constructor(...parameters) { super(...parameters); ++made; } }
+struct Made { count: i32; }
+var made: Made = default;
+fn counted_frame(context: usize, trap: JsValue): JsValue {
+    made.count++;
+    var parts: JsValue[3] = {trap.at(0), trap.at(1), trap.at(2)};
+    return js_global("Reflect").call("construct", &parts[0], 3);
+}
+
+// no canvas becomes a VideoFrame on the page, unless with gpu: false
+fn gpu_snapshot_frames(context: usize, argument: JsValue): JsValue {
+    var result = js_object();
+    var kinds: u8*[2] = {"dom", "offscreen"};
+    var types: u8*[3] = {"2d", "webgl", "webgl2"};
+    for (var k = 0; k < 2; k++) {
+        for (var y = 0; y < 3; y++) {
+            var round = js_scope_open();
+            var canvas = create_scene_canvas(kinds[k]);
+            var context2 = canvas.call1("getContext", js_text(types[y])).must();
+            // No WebGL on this machine.
+            if !context2.truthy() {
+                round.close();
+                continue;
+            }
+            var drawn: Drawn = {canvas: canvas, context2: context2, type: js_text(types[y])};
+            var wanted = reference();
+            var real = js_global("VideoFrame");
+            made.count = 0;
+            var traps = js_object().with("construct", js_function_arguments(counted_frame, 0));
+            js_global_this().set("VideoFrame", js_new2("Proxy", real, traps).must());
+            var is_same = same(encode_worker(drawn_add, bits(usize, &drawn), js_undefined()), wanted);
+            result.set_key(fmt("{} {}").s(kinds[k]).s(types[y]).js(), js_bool(is_same && made.count == 0));
+            var without = same(encode_worker(drawn_add, bits(usize, &drawn), js_parse('{ gpu: false }')), wanted);
+            result.set_key(fmt("{} {}, gpu: false").s(kinds[k]).s(types[y]).js(), js_bool(without && made.count == scene.frames));
+            js_global_this().set("VideoFrame", real);
+            round.close();
+        }
+    }
+    return result;
+}
+
+// In the worker that draws: what it receives is [canvas, type], and it draws that canvas in one
+// color at every animation frame.
+struct Drawer { canvas: JsValue; context2: JsValue; is_2d: bool; }
+var drawer: Drawer = default;
+
+fn drawer_draw(context: usize, time: JsValue): JsValue {
+    var context2 = drawer.context2;
+    if drawer.is_2d {
+        context2.set_literal("fillStyle", "rgb(200, 50, 100)");
+        var all: JsValue[4] = {js_int(0), js_int(0), drawer.canvas.get("width"), drawer.canvas.get("height")};
+        context2.call("fillRect", &all[0], 4).must();
+    } else {
+        var clear: JsValue[4] = {js_number(200.0 / 255.0), js_number(50.0 / 255.0), js_number(100.0 / 255.0), js_int(1)};
+        context2.call("clearColor", &clear[0], 4).must();
+        context2.call1("clear", context2.get("COLOR_BUFFER_BIT")).must();
+    }
+    js_global_this().call1("requestAnimationFrame", js_function(drawer_draw, 0)).must();
+    return js_undefined();
+}
+fn drawer_message(context: usize, event: JsValue): JsValue {
+    var data = event.get("data");
+    var type = data.at(1);
+    drawer.canvas = data.at(0).dup().keep();
+    drawer.context2 = drawer.canvas.call1("getContext", type).must().keep();
+    drawer.is_2d = type.equals("2d");
+    drawer_draw(0, js_undefined());
+    return js_undefined();
+}
+fn gpu_snapshot_drawer(context: usize, argument: JsValue): JsValue {
+    js_global_this().set("onmessage", js_function(drawer_message, 0));
+    return js_undefined();
+}
+
+fn snapshot_add(context: usize, encoder: JsValue, i: i32): JsValue {
+    return encoder.call1("addFrame", js_value(convert(u32, context))).must();
+}
+
+// a canvas that a worker draws on
+fn gpu_snapshot_worker(context: usize, argument: JsValue): JsValue {
+    var result = js_object();
+    var types: u8*[3] = {"2d", "webgl", "webgl2"};
+    for (var y = 0; y < 3; y++) {
+        var round = js_scope_open();
+        var type = js_text(types[y]);
+        // No WebGL on this machine.
+        if !create_scene_canvas("offscreen").call1("getContext", type).truthy() {
+            round.close();
+            continue;
+        }
+        var canvas = create_scene_canvas("dom");
+        js_global("document").get("body").call1("append", canvas).must();
+        var script = page_worker_source("gpu_snapshot_drawer", js_undefined(), js_undefined());
+        var parts = js_array();
+        parts.push(script);
+        var url = js_global("URL").call1("createObjectURL", js_new1("Blob", parts).must());
+        var worker = js_new1("Worker", url).must();
+        var control = canvas.call0("transferControlToOffscreen").must();
+        var transfer = js_array();
+        transfer.push(control);
+        worker.call2("postMessage", js_array2(control, type), transfer).must();
+        var probe = js_new2("OffscreenCanvas", js_int(1), js_int(1)).must().call2("getContext", js_literal("2d"), js_parse('{ willReadFrequently: true }')).must();
+        var start = js_global("performance").call_number0("now");
+        loop {
+            if js_global("performance").call_number0("now") - start > 30000.0 {
+                js_throw(js_new1("Error", fmt("Nothing was drawn with {}").v(type).js())).must();
+            }
+            var resolve = js_undefined();
+            var reject = js_undefined();
+            var frame = js_promise(&resolve, &reject);
+            js_global_this().call1("requestAnimationFrame", resolve).must();
+            wait(frame);
+            probe.call3("drawImage", canvas, js_int(0), js_int(0)).must();
+            var corner: JsValue[4] = {js_int(0), js_int(0), js_int(1), js_int(1)};
+            if probe.call("getImageData", &corner[0], 4).must().get("data").at(0).same(js_int(200)) { break; }
+        }
+        // Once per page, however it is read, such a canvas takes Firefox 10 seconds and is black.
+        for (var attempt = 0; attempt < 3 && !result.get_key(type).truthy(); attempt++) {
+            var ctx = convert(usize, canvas.handle);
+            var with_gpu = encode_worker(snapshot_add, ctx, js_undefined());
+            var without = encode_worker(snapshot_add, ctx, js_parse('{ gpu: false }'));
+            result.set_key(type, js_bool(same(with_gpu, without)));
+        }
+        worker.call0("terminate").must();
+        js_global("URL").call1("revokeObjectURL", url).must();
+        canvas.call0("remove");
+        round.close();
+    }
+    return result;
+}
+
+// a canvas with an image of another origin is refused, and the video goes on without it
+struct Refused { image: JsValue; canvas: JsValue; other: JsValue; fresh: JsValue; errors: JsValue; }
+fn none_text(context: usize, value: JsValue): JsValue { return js_literal("none"); }
+fn error_name(context: usize, error: JsValue): JsValue { return error.get("name"); }
+fn taint(run: Refused*, encoder: JsValue, canvas: JsValue): void {
+    canvas.call1("getContext", js_literal("2d")).call3("drawImage", run.image, js_int(0), js_int(0)).must();
+    run.errors.push(wait(encoder.call1("addFrame", canvas).must().then(none_text, error_name, 0)));
+}
+fn refused_frame(context: usize, encoder: JsValue, i: i32): JsValue {
+    var run = bits(Refused*, context);
+    if i == 2 { taint(run, encoder, run.fresh); }
+    var source = i == 3 ? run.other : run.canvas;
+    paint_2d(source.call1("getContext", js_literal("2d")).must(), i);
+    wait(encoder.call1("addFrame", source));
+    if i == 5 { taint(run, encoder, run.other); }
+    return js_undefined();
+}
+
+fn gpu_snapshot_refused(context: usize, argument: JsValue): JsValue {
+    // The same server under another name.
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var loaded = js_promise(&resolve, &reject);
+    var element = js_new0("Image").must();
+    element.set("onload", resolve.call2("bind", js_undefined(), element));
+    element.set("onerror", reject.call2("bind", js_undefined(), js_error(JsErrorKind.Error, "The image did not load")));
+    element.set("src", fmt("http://127.0.0.1:{}/page/dot.svg").v(js_global("location").get("port")).js());
+    var image = wait(loaded);
+    var wanted = reference();
+    var result = js_object();
+    var gpus: bool[2] = {true, false};
+    for (var g = 0; g < 2; g++) {
+        var round = js_scope_open();
+        var run: Refused = {image: image, canvas: create_scene_canvas("dom"), other: create_scene_canvas("dom"), fresh: create_scene_canvas("dom"), errors: js_array()};
+        var file = encode_worker(refused_frame, bits(usize, &run), js_object().with("gpu", js_bool(gpus[g])));
+        result.set_key(fmt("gpu: {}").s(gpus[g] ? "true" : "false").js(), js_object().with("same", js_bool(same(file, wanted))).with("errors", run.errors));
+        round.close();
+    }
+    return result;
+}
+
+fn gpu_snapshot_add(functions: JsValue, name: u8*, body: function(JsValue, usize, JsValue)): void {
+    functions.set_key(js_text(name), js_async_function(body, 0));
+}
+
+fn gpu_snapshot_functions(functions: JsValue): void {
+    gpu_snapshot_add(functions, "gpu_snapshot_frames", gpu_snapshot_frames);
+    gpu_snapshot_add(functions, "gpu_snapshot_drawer", gpu_snapshot_drawer);
+    gpu_snapshot_add(functions, "gpu_snapshot_worker", gpu_snapshot_worker);
+    gpu_snapshot_add(functions, "gpu_snapshot_refused", gpu_snapshot_refused);
+}

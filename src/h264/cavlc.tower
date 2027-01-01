@@ -1,0 +1,383 @@
+// Macroblock layer: transform and quantization of the chosen prediction, reconstruction, and the CAVLC syntax of
+// one macroblock. The coder of a block of coefficients is a kernel (simd/cavlc.tower, plain/bitstream.tower).
+//
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md). Based on minih264, see THIRD_PARTY_LICENSES.md.
+import tower;
+import types;
+import .module.hme;
+import tables;
+import kernels;
+import motion;
+import nal;
+import simd.transform as simd_transform;
+import simd.cavlc as simd_cavlc;
+import library.c_integers;
+import library.optimization;
+
+// Coded block pattern to code number, for inter and intra macroblocks (Table 9-4)
+var cbp2code: u8[48][2] = {
+    {3, 29, 30, 17, 31, 18, 37,  8, 32, 38, 19,  9, 20, 10, 11,  2, 16, 33, 34, 21, 35, 22, 39,  4,
+    36, 40, 23,  5, 24,  6,  7,  1, 41, 42, 43, 25, 44, 26, 46, 12, 45, 47, 27, 13, 28, 14, 15,  0},
+    {0,  2,  3,  7,  4,  8, 17, 13,  5, 18,  9, 14, 10, 15, 16, 11,  1, 32, 33, 36, 34, 37, 44, 40,
+    35, 45, 38, 41, 39, 42, 43, 19,  6, 24, 25, 20, 26, 21, 46, 28, 27, 47, 22, 29, 23, 30, 31, 12}
+};
+
+// Records the motion vector of a macroblock that has only one
+fn mb_put_mv(enc: Encoder*, mv: Point): void {
+    me_mv_medianpredictor_put(enc, 0, 0, 4, 4, mv);
+    comptime if HME_SIMD {
+        enc.df.df_mv[5] = mv;  // simple_strength reads no other
+    } else {
+        me_mv_dfmatrix_put(&enc.df.df_mv[0], 0, 0, 4, 4, mv);
+    }
+}
+
+// Codes one block, through the writer of the SIMD build or straight to the bitstream
+[optimize(OptimizeAlwaysInline)]
+fn mb_vlc(enc: Encoder*, writer: simd_cavlc.BlockWriter*, quant: i16*, count: i32, nz_ctx: u8*): void {
+    comptime if HME_SIMD {
+        simd_cavlc.encode_block(writer, quant, count, nz_ctx);
+    } else {
+        vlc_encode(&enc.bs, quant, count, nz_ctx);
+    }
+}
+
+// Four zero bytes at p
+fn store_zero_u32(p: u8*): void {
+    *bits(u32*, p) = 0;
+}
+
+// The right column and the bottom row of plane uv of the macroblock, which the intra prediction of the next
+// macroblocks reads; top_line[32 + uv] keeps the corner above, before the bottom row replaces it
+[optimize(OptimizeAlwaysInline)]
+fn mb_save_lines(top_line: Pixel*, uv: i32, off: i32, top: Pixel*, mb: Pixel*, stride: i32, n: i32): void {
+    var row = top + off;
+    var left = top_line + off;
+    top_line[32 + uv] = row[n - 1];
+    var column = mb + n - 1;
+    for (var i = 0; i < n; i += 4) {
+        left[i] = column[0];
+        left[i + 1] = column[stride];
+        left[i + 2] = column[2*stride];
+        left[i + 3] = column[3*stride];
+        column += 4*stride;
+    }
+    copy(row, mb + (n - 1)*stride, convert(usize, n));
+}
+
+// Transforms, reconstructs and writes the macroblock. Never inlined: together with the mode decision in one function,
+// they compete for registers.
+// base_mode is always 0: other values are for scalable video, which this encoder does not write.
+[optimize(OptimizeNoInline)]
+fn mb_write(enc: Encoder*, base_mode: i32): void {
+    var rollback = 0;
+    var inp_uv: Pixel*[2];
+    var inp_stride_uv: i32[2];
+    var writer: simd_cavlc.BlockWriter;
+    var qv = enc.scratch;
+    var coded_type = enc.mb.type;
+    var intra16x16_flag = coded_type >= 6;
+    var nz: u8[9];
+    var nnz_above: u8[4];
+    var nnz_before: u8[4];
+    var nnz_top = enc.nnz + 8 + enc.mb.x*8;
+    var nnz_left = enc.nnz;
+
+    if enc.mb.type != 5 {
+        enc.i4x4mode[0] = 33686018;     // 0x02020202
+        enc.i4x4mode[enc.mb.x + 1] = 33686018;
+    }
+
+    enc.df.nzflag = ((enc.df.nzflag >> 4) & 541200) | enc.df.df_nzflag[enc.mb.x];     // 0x84210
+    // Sorted into nz only if there are luma coefficients
+    copy(&nnz_above[0], nnz_top, 4);
+    copy(&nnz_before[0], nnz_left, 4);
+    fill(nnz_top, 0, 4);
+    fill(nnz_left, 0, 4);
+
+    // A macroblock that turns out to be a skip after all starts over (see "Rollback to skip")
+    for (;;) {
+        if enc.mb.type == -1 {
+            // A skipped macroblock is only counted
+            enc.mb.skip_run++;
+
+            // Update predictors
+            store_zero_u32(nnz_top + 4);    // set chroma NNZ to 0
+            store_zero_u32(nnz_left + 4);
+            mb_put_mv(enc, enc.mb.mv[0]);
+
+            // Reconstruct, unless this is a rollback, which has just done that
+            if rollback == 0 {
+                copy_16x16(enc.dec.yuv[0], enc.dec.stride[0], enc.pbest, 16);
+                comptime if HME_SIMD {
+                    simd_transform.copy_chroma(&enc.dec, enc.ptest);
+                } else {
+                    copy_8x8(enc.dec.yuv[1], enc.dec.stride[1], enc.ptest);
+                    copy_8x8(enc.dec.yuv[2], enc.dec.stride[2], enc.ptest + 8);
+                }
+            }
+            break;
+        }
+
+        if enc.mb.type != 5 {
+            var nz_mask: u32;
+            var transformed = false;
+            comptime if HME_SIMD {
+                if !intra16x16_flag {
+                    nz_mask = bits(u32, simd_transform.transform_inter(&qv.mb_pix_inp[0], enc.pbest, 16, &qv.qy[0], &enc.rc.qdat[0][0], enc.mb.cost));
+                    transformed = true;
+                }
+            }
+            if !transformed {
+                nz_mask = bits(u32, transform_sub_quant_dequant(&qv.mb_pix_inp[0], enc.pbest, 16, intra16x16_flag ? QDQ_MODE_INTRA_16 : QDQ_MODE_INTER, &qv.qy[0], &enc.rc.qdat[0][0]));
+            }
+            enc.scratch.nz_mask = convert(u16, nz_mask & 65535);
+            if intra16x16_flag {
+                quant_luma_dc(&qv.qy[0], &qv.quant_dc[0], &enc.rc.qdat[0][0]);
+                nz_mask = 65535;    // 0xFFFF
+            }
+            if nz_mask != 0 {
+                transform_add(enc.dec.yuv[0], enc.dec.stride[0], enc.pbest, &qv.qy[0], 4, bits(i32, nz_mask << 16));
+            } else {
+                copy_16x16(enc.dec.yuv[0], enc.dec.stride[0], enc.pbest, 16);
+            }
+        }
+
+        // Coded Block Pattern for luma
+        var cbpl = 0;
+        if (enc.scratch.nz_mask & 52224) != 0 { cbpl |= 1; }    // 0xCC00
+        if (enc.scratch.nz_mask & 13056) != 0 { cbpl |= 2; }    // 0x3300
+        if (enc.scratch.nz_mask & 204) != 0 { cbpl |= 4; }      // 0x00CC
+        if (enc.scratch.nz_mask & 51) != 0 { cbpl |= 8; }       // 0x0033
+
+        // Coded Block Pattern for chroma
+        var cbpc = 0;
+        for (var uv = 1; uv < 3; uv++) {
+            inp_uv[uv - 1] = mb_input_chroma(enc, uv);
+            inp_stride_uv[uv - 1] = enc.inp.stride[uv];
+            if enc.frame.cropping_flag != 0 && ((enc.mb.x + 1)*16 > enc.param.width || (enc.mb.y + 1)*16 > enc.param.height) {
+                var local = &enc.scratch.mb_pix_inp[(uv - 1)*64];
+                pix_copy_cropped_mb(local, 8, inp_uv[uv - 1], enc.inp.stride[uv],
+                    min(8, enc.param.width/2 - enc.mb.x*8),
+                    min(8, enc.param.height/2 - enc.mb.y*8)
+                    );
+                inp_uv[uv - 1] = local;
+                inp_stride_uv[uv - 1] = 8;
+            }
+        }
+        var busy = true;
+        comptime if HME_SIMD {
+            // Most residuals quantize to zero, which their size tells without a transform
+            busy = simd_transform.chroma_busy(&inp_uv[0], inp_stride_uv[0], inp_stride_uv[1], enc.ptest, &enc.rc.qdat[1][0]) != 0;
+            if !busy {
+                simd_transform.copy_chroma(&enc.dec, enc.ptest);
+            }
+        }
+        if busy {
+            for (var uv = 1; uv < 3; uv++) {
+                var pred = enc.ptest + (uv - 1)*8;
+                var pquv = uv == 1 ? &qv.qu[0] : &qv.qv[0];
+
+                var nz_mask = bits(u32, transform_sub_quant_dequant(inp_uv[uv - 1], pred, inp_stride_uv[uv - 1], QDQ_MODE_CHROMA, pquv, &enc.rc.qdat[1][0]));
+
+                if nz_mask != 0 {
+                    cbpc = 2;
+                }
+
+                var dc_flag = quant_chroma_dc(pquv, uv == 1 ? &qv.quant_dc_u[0] : &qv.quant_dc_v[0], &enc.rc.qdat[1][0]);
+                cbpc |= dc_flag;
+
+                if (bits(u32, dc_flag) | nz_mask) == 0 {
+                    copy_8x8(enc.dec.yuv[uv], enc.dec.stride[uv], pred);
+                } else if HME_SIMD && nz_mask == 0 {
+                    simd_transform.add_dc_8x8(enc.dec.yuv[uv], enc.dec.stride[uv], pred, pquv);
+                } else {
+                    if dc_flag != 0 {
+                        for (var i = 0; i < 4; i++) {
+                            if (~nz_mask & (8 >> bits(u32, i))) != 0 {
+                                fill(&pquv[i].dq[1], 0, (16 - 1)*sizeof(i16));
+                            }
+                        }
+                        nz_mask = 15;
+                    }
+                    transform_add(enc.dec.yuv[uv], enc.dec.stride[uv], pred, pquv, 2, bits(i32, nz_mask << 28));
+                }
+            }
+        }
+        cbpc = min(cbpc, 2);
+
+        // Rollback to skip
+        if (enc.mb.type | cbpl | cbpc) == 0 && // inter prediction without a residual
+            mv_equal(enc.mb.mv[0], enc.mb.mv_skip_pred) { // and the vector is that of a skip
+            enc.mb.type = -1;
+            rollback = 1;
+            continue;
+        }
+
+        var mb_type = enc.mb.type;
+        if coded_type >= 6 {   // intra 16x16
+            if cbpl != 0 {
+                cbpl = 15;
+            }
+            mb_type += enc.mb.i16.pred_mode_luma + cbpc*4 + (cbpl != 0 ? 12 : 0);
+        }
+        if mb_type >= 5 && enc.slice.type == SLICE_TYPE_I {    // Intra in I slice
+            mb_type -= 5;
+        }
+
+        if enc.slice.type != SLICE_TYPE_I {
+            put_ue(enc, enc.mb.skip_run);
+            enc.mb.skip_run = 0;
+        }
+
+        put_ue(enc, mb_type);
+
+        if enc.mb.type == 3 { // 8x8
+            for (var i = 0; i < 4; i++) {
+                put_ue(enc, 0);
+            }
+            // sub_mb_type: 0 = 8x8, 1 = 8x4, 2 = 4x8, 3 = 4x4
+        }
+
+        if base_mode == 0 {
+            if enc.mb.type >= 5 {   // intra
+                if enc.mb.type == 5 {  // intra 4x4
+                    for (var i = 0; i < 16; i++) {
+                        var m: i32 = enc.mb.i4x4_mode[decode_block_scan[i]];
+                        var nbits = 4;
+                        if m < 0 {
+                            m = 1;
+                            nbits = 1;
+                        }
+                        put_u(enc, nbits, m);
+                    }
+                }
+                var pred_mode_chroma = enc.mb.i16.pred_mode_luma;
+                if (pred_mode_chroma & 1) == 0 {
+                    pred_mode_chroma ^= 2;
+                }
+                put_ue(enc, pred_mode_chroma);
+                me_mv_medianpredictor_put(enc, 0, 0, 4, 4, point(MV_NA, 0));
+            } else if enc.mb.type == 0 {
+                put_se(enc, enc.mb.mvd[0].x);
+                put_se(enc, enc.mb.mvd[0].y);
+                mb_put_mv(enc, enc.mb.mv[0]);
+            } else {
+                var x = 0;
+                var y = 0;
+                var dx = (enc.mb.type & 2) != 0 ? 2 : 4;
+                var dy = (enc.mb.type & 1) != 0 ? 2 : 4;
+                for (var part = 0;; part++) {
+                    put_se(enc, enc.mb.mvd[part].x);
+                    put_se(enc, enc.mb.mvd[part].y);
+                    me_mv_medianpredictor_put(enc, x, y, dx, dy, enc.mb.mv[part]);
+                    me_mv_dfmatrix_put(&enc.df.df_mv[0], x, y, dx, dy, enc.mb.mv[part]);
+                    x = (x + dx) & 3;
+                    if x == 0 {
+                        y = (y + dy) & 3;
+                        if y == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        var cbp = cbpl + (cbpc << 4);
+        if coded_type < 6 {
+            // coded_block_pattern
+            put_ue(enc, cbp2code[coded_type < 5 ? 1 : 0][cbp]);
+        }
+
+        if cbp != 0 || coded_type >= 6 {
+            put_se(enc, enc.rc.qp - enc.rc.prev_qp);
+            enc.rc.prev_qp = enc.rc.qp;
+        }
+
+        // Residual
+
+        if cbpl != 0 || intra16x16_flag {
+            for (var i = 0; i < 4; i++) {
+                nz[5 + i] = nnz_above[i];
+                nz[3 - i] = nnz_before[i];
+            }
+        }
+
+        comptime if HME_SIMD {
+            writer = simd_cavlc.open_writer(&enc.bs);
+        }
+
+        // 1. Luma DC (intra 16x16 only)
+        if intra16x16_flag {
+            mb_vlc(enc, &writer, &qv.quant_dc[0], 16, &nz[4]);
+        }
+
+        // 2. Luma, if any block is coded
+        if cbpl != 0 {
+            for (var i = 0; i < 16; i++) {
+                var j: i32 = decode_block_scan[i];
+                if (cbp & (1 << (i >> 2))) != 0 {
+                    var pnz = &nz[4 + (j & 3) - (j >> 2)];
+                    mb_vlc(enc, &writer, &qv.qy[j].qv[0], intra16x16_flag ? 15 : 16, pnz);
+                    if *pnz != 0 {
+                        enc.df.nzflag |= bits(u32, 1 << (5 + (j & 3) + 5*(j >> 2)));
+                    }
+                } else {
+                    nz[4 + (j & 3) - (j >> 2)] = 0;
+                }
+            }
+            for (var i = 0; i < 4; i++) {
+                nnz_top[i] = nz[1 + i];
+                nnz_left[i] = nz[7 - i];
+            }
+        }
+
+        // 3. Chroma
+        if cbpc != 0 {
+            var nzcdc: u8[3];
+            nzcdc[0] = 17;  // dummy neighbors, indicating chroma DC
+            nzcdc[2] = 17;
+        // 3.1. Chroma DC
+            for (var uv = 1; uv < 3; uv++) {
+                mb_vlc(enc, &writer, uv == 1 ? &qv.quant_dc_u[0] : &qv.quant_dc_v[0], 4, &nzcdc[1]);
+            }
+
+            // 3.2. Chroma AC
+            if cbpc > 1 {
+                for (var uv = 1; uv < 3; uv++) {
+                    var nzc: u8[5];
+                    var nnz_off = uv == 1 ? 4 : 6;
+                    var pquv = uv == 1 ? &qv.qu[0] : &qv.qv[0];
+                    for (var i = 0; i < 2; i++) {
+                        nzc[3 + i] = nnz_top[nnz_off + i];
+                        nzc[1 - i] = nnz_left[nnz_off + i];
+                    }
+                    for (var i = 0; i < 4; i++) {
+                        var k = 2 + (i & 1) - (i >> 1);
+                        mb_vlc(enc, &writer, &pquv[i].qv[0], 15, &nzc[k]);
+                    }
+                    for (var i = 0; i < 2; i++) {
+                        nnz_top[nnz_off + i] = nzc[1 + i];
+                        nnz_left[nnz_off + i] = nzc[3 - i];
+                    }
+                }
+            }
+        }
+        comptime if HME_SIMD {
+            simd_cavlc.close_writer(&writer, &enc.bs);
+        }
+        if cbpc != 2 {
+            store_zero_u32(nnz_top + 4);    // set chroma NNZ to 0
+            store_zero_u32(nnz_left + 4);
+        }
+        break;
+    }
+
+    // Keep the bottom row and the right column for the prediction of the next macroblocks. The planes are read before
+    // the first store: pixel stores can alias everything, so they would be read again after each.
+    var top_line = enc.top_line;
+    var top = top_line + 48 + enc.mb.x*32;
+    var dec = enc.dec;
+    mb_save_lines(top_line, 0, 0, top, dec.yuv[0], dec.stride[0], 16);
+    mb_save_lines(top_line, 1, 16, top, dec.yuv[1], dec.stride[1], 8);
+    mb_save_lines(top_line, 2, 24, top, dec.yuv[2], dec.stride[2], 8);
+}

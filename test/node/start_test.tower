@@ -1,0 +1,200 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Starting the package. Its two functions are like async functions: a failure to start rejects instead of
+// throwing, even when a global that unpacking needs (atob) is missing, and allows another attempt.
+// Each test loads a new instance of the package's ES module, whose glue has not started yet.
+import tower;
+import library.js;
+import library.js_async;
+import library.js.testing;
+import library.js.assertions;
+import .support.frames;
+import library.js.values;
+import .support.package;
+
+struct StartTests {
+    instances: u32;
+    // WebAssembly.instantiate while a test replaces it, and how many calls still fail.
+    instantiate: JsValue;
+    failures: u32;
+    // The instances of the core that this thread made while counting_instantiate was in place.
+    cores: u32;
+    // The encoder and calls of the WeakRef constructor in delete_during_cleanup.
+    encoder: JsValue;
+    reentries: u32;
+    fail_output: bool;
+}
+
+var start_tests: StartTests = default;
+
+// A new instance of the package's ES module.
+fn fresh_module(): JsValue {
+    start_tests.instances++;
+    var url = fmt("{}?instance={}").v(package_resolve(js_literal("h264-mp4-encoder"))).u(convert(u64, start_tests.instances)).js();
+    return wait(test_import(url));
+}
+
+// The error of a call that threw, or undefined when it returned (taken right away, so that nothing is pending
+// while a test puts a global back).
+fn thrown(result: JsValue): JsValue {
+    if result.failed() { return js_exception(); }
+    return js_undefined();
+}
+
+fn assert_not_thrown(error: JsValue, what: u8*): void {
+    if !error.is_undefined() { assert_fail(fmt("{} threw {} instead of rejecting").s(what).v(error).js()); }
+}
+
+fn without_atob(t: Test*): void {
+    var global = js_global("globalThis");
+    var saved = global.get("atob");
+    var module = fresh_module();
+    js_global("Reflect").call2("deleteProperty", global, js_literal("atob")).must();
+    var sync = module.call0("createH264MP4Encoder");
+    var sync_thrown = thrown(sync);
+    var worker = module.call1("createH264MP4WorkerEncoder", js_object().with("width", js_int(64)).with("height", js_int(48)));
+    var worker_thrown = thrown(worker);
+    global.set("atob", saved);
+    assert_not_thrown(sync_thrown, "createH264MP4Encoder()");
+    assert_not_thrown(worker_thrown, "createH264MP4WorkerEncoder()");
+    var missing = error_named("ReferenceError", "atob is not defined");
+    assert_rejects(sync, missing, js_undefined());
+    assert_rejects(worker, missing, js_undefined());
+    // Once it is back, the next call starts.
+    wait(module.call0("createH264MP4Encoder")).call0("delete").must();
+}
+
+// WebAssembly.instantiate, failing as often as start_tests.failures says, as when memory runs out for a moment.
+fn failing_instantiate(context: usize, arguments: JsValue): JsValue {
+    if start_tests.failures > 0 {
+        start_tests.failures--;
+        var error = js_new1("RangeError", js_literal("WebAssembly.instantiate(): Out of memory: Cannot allocate Wasm memory for new instance"));
+        return js_global("Promise").call1("reject", error);
+    }
+    return start_tests.instantiate.call2("apply", js_global("WebAssembly"), arguments);
+}
+
+fn attempt_after_failure(t: Test*): void {
+    var module = fresh_module();
+    var webassembly = js_global("WebAssembly");
+    start_tests.instantiate = webassembly.get("instantiate").keep();
+    start_tests.failures = 1;
+    // Put back at the end of the test, if it fails before that.
+    t.mock_method(webassembly, js_literal("instantiate"), js_function_arguments(failing_instantiate, 0));
+    var first = settle(module.call0("createH264MP4Encoder"));
+    var first_error = thrown(first);
+    var second = settle(module.call0("createH264MP4Encoder"));
+    var second_error = thrown(second);
+    webassembly.set("instantiate", start_tests.instantiate);
+    start_tests.instantiate.release();
+    if !second_error.is_undefined() { assert_fail(fmt("the second attempt failed: {}").v(second_error).js()); }
+    second.call0("delete").must();
+    if first_error.is_undefined() {
+        first.call0("delete").must();
+        assert_fail(js_literal("the first attempt did not fail"));
+    }
+    assert_equal(first_error.get("name"), js_literal("RangeError"), js_literal("the first attempt's error"));
+}
+
+// WebAssembly.instantiate, counting the instances of the core: the module that exports the H.264 encoder.
+fn counting_instantiate(context: usize, arguments: JsValue): JsValue {
+    var type = js_global("WebAssembly").get("Module");
+    var module = arguments.at(0);
+    if module.instanceof_value(type) {
+        var exports = type.call1("exports", module);
+        for (var i: u32 = 0; i < exports.length(); i++) {
+            if exports.at(i).get("name").equals("hme_encoder_create") { start_tests.cores++; }
+        }
+    }
+    return start_tests.instantiate.call2("apply", js_global("WebAssembly"), arguments);
+}
+
+// WebKit makes only the first few memories of a process fast. A worker encoder leaves them to its workers: it makes no
+// instance of the core on this thread. An unused synchronous encoder leaves no frame storage to reuse.
+fn no_core_beside_workers(t: Test*): void {
+    var module = fresh_module();
+    var webassembly = js_global("WebAssembly");
+    start_tests.instantiate = webassembly.get("instantiate").keep();
+    start_tests.cores = 0;
+    t.mock_method(webassembly, js_literal("instantiate"), js_function_arguments(counting_instantiate, 0));
+    wait(module.call0("createH264MP4Encoder")).call0("delete").must();
+    var before = start_tests.cores;
+    var options = js_object().with("width", js_int(64)).with("height", js_int(48)).with("workers", js_int(1));
+    var worker = wait(module.call1("createH264MP4WorkerEncoder", options));
+    wait(worker.call1("addFrame", js_object().with("data", pattern(64, 48, 0)).with("format", js_literal("rgba"))));
+    wait(worker.call0("finalize"));
+    worker.call0("delete").must();
+    var beside = start_tests.cores - before;
+    var sync = wait(module.call0("createH264MP4Encoder"));
+    var made = start_tests.cores - before - beside;
+    webassembly.set("instantiate", start_tests.instantiate);
+    start_tests.instantiate.release();
+    sync.call0("delete").must();
+    assert_equal_int(convert(i64, before), 1, js_literal("instances of the core made for the first sync encoder"));
+    assert_equal_int(convert(i64, beside), 0, js_literal("instances of the core made for the worker encoder"));
+    assert_equal_int(convert(i64, made), 1, js_literal("instances of the core made for the sync encoder after it"));
+}
+
+fn delete_from_data(context: usize, unused: JsValue): JsValue {
+    start_tests.encoder.call0("delete").must();
+    if start_tests.fail_output { return js_throw_error(JsErrorKind.Error, "output failed"); }
+    return js_undefined();
+}
+
+fn delete_from_weak_ref(context: usize, unused: JsValue): JsValue {
+    start_tests.reentries++;
+    start_tests.encoder.call0("delete").must();
+    return js_throw_error(JsErrorKind.Error, "weak reference failed");
+}
+
+// A call of delete from onData leaves cleanup to the end of finalize. Even a second delete from a replaced
+// WeakRef constructor there must be harmless. Its exception must not hide the original error from onData.
+fn cleanup_attempt(fail_output: bool): void {
+    start_tests.fail_output = fail_output;
+    var encoder = wait(fresh_module().call0("createH264MP4Encoder"));
+    start_tests.encoder = encoder;
+    start_tests.reentries = 0;
+    encoder.set("width", js_int(16));
+    encoder.set("height", js_int(16));
+    encoder.set("onData", js_function(delete_from_data, 0));
+    encoder.call0("initialize").must();
+    var global = js_global("globalThis");
+    var saved = global.get("WeakRef");
+    var traps = js_object().with("construct", js_function(delete_from_weak_ref, 0));
+    var replacement = js_new2("Proxy", saved, traps).must();
+    encoder.call1("addFrameRgba", pattern(16, 16, 0)).must();
+    global.set("WeakRef", replacement);
+    var error = thrown(encoder.call0("finalize"));
+    global.set("WeakRef", saved);
+    if fail_output {
+        assert_equal(error.get("message"), js_literal("output failed"), js_undefined());
+    } else {
+        assert_not_thrown(error, "finalize()");
+        assert_ok(start_tests.reentries > 0, "cleanup tried to save a weak reference");
+    }
+    encoder.call0("delete").must();
+    assert_throws(encoder.call0("initialize"), error_message("The encoder was deleted"), js_undefined());
+}
+
+fn delete_during_cleanup(t: Test*): void {
+    cleanup_attempt(false);
+    cleanup_attempt(true);
+}
+
+fn the_functions_are_async(t: Test*): void {
+    var to_string = js_global("Object").get("prototype").get("toString");
+    var tag = js_literal("[object AsyncFunction]");
+    assert_equal(to_string.call1("call", hme().get("createH264MP4Encoder")), tag, js_undefined());
+    assert_equal(to_string.call1("call", hme().get("createH264MP4WorkerEncoder")), tag, js_undefined());
+}
+
+fn register(): void {
+    package_open();
+    test("without atob, both functions reject, and the next call starts", without_atob, 0);
+    test("a failed start allows another attempt", attempt_after_failure, 0);
+    test("deleting again during cleanup preserves the output error", delete_during_cleanup, 0);
+    test("both functions are async functions", the_functions_are_async, 0);
+    test("a worker encoder leaves no core instance beside its workers", no_core_beside_workers, 0);
+}
+
+export fn test_main(host: u32): u32 { return run_test_file(host, register); }

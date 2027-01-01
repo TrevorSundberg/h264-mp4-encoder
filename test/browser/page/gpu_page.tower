@@ -1,0 +1,783 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import {wait, settle, spawn} from library.js.testing;
+import library.js_async;
+import library.bytes;
+import library.bytes_types;
+import library.js.values;
+import helpers;
+import gpu_helpers;
+import gpu_worker;
+import gpu_context_page;
+import gpu_snapshot_page;
+
+// Runs in the page. Makes the library convert canvases on the GPU early, watches it, and breaks it:
+// the helpers and bodies of the converting worker tests of test/browser/gpu.tower.
+
+// The text that sets the patience of the converter in dist/worker.js.
+var Patience: u8* = "60*1920*1080";
+// The converting worker outlives its last encoder by this. Except for the test of that, stop it at
+// once, so that every video gets a new one, from its own script.
+var Linger: i32 = 2000;
+// Frames before this one are always read back by the encoding workers.
+var First: i32 = 3;
+
+// `addFrame(encoder, i, upgraded)` of encode_on_gpu; its result is awaited.
+var GpuAdd: type = function(JsValue, usize, JsValue, i32, JsValue);
+
+struct Listener { type: JsValue; times: i32; resolve: JsValue; }
+struct GpuPage {
+    prepared: bool;
+    // The source of dist/worker.js.
+    source: JsValue;
+    // window.setTimeout as it was.
+    later: JsValue;
+    may_linger: bool;
+    // Called with the type of each message from any worker.
+    listeners: Listener*;
+    listener_count: i32;
+    listener_capacity: i32;
+    // Which converter a frame is from.
+    origins: JsValue;
+}
+var gpu_page: GpuPage = default;
+
+// window.setTimeout = (run, delay, ...parameters) =>
+//   later(run, delay === LINGER && !mayLinger ? 0 : delay, ...parameters);
+fn lingering_timeout(context: usize, arguments: JsValue): JsValue {
+    var call = js_global("Array").call1("from", arguments).must();
+    while call.length() < 2 { call.push(js_undefined()); }
+    if call.at(1).same(js_int(Linger)) && !gpu_page.may_linger { call.set_at(1, js_int(0)); }
+    return gpu_page.later.call2("apply", js_undefined(), call);
+}
+
+// Prepares the page once: reads the worker's source, which must still contain the patience, and makes
+// the converting worker go away at once.
+fn gpu_prepare_page(): void {
+    if gpu_page.prepared { return; }
+    var response = wait(js_global_this().call1("fetch", js_literal("/package/dist/worker.js")));
+    var source = wait(response.call0("text"));
+    if source.call1("split", js_literal(Patience)).length() != 2 {
+        js_throw(js_error(JsErrorKind.Error, "The patience is no longer found in the worker")).must();
+    }
+    gpu_page.source = source.keep();
+    gpu_page.later = js_global_this().get("setTimeout").call1("bind", js_global_this()).keep();
+    gpu_page.may_linger = false;
+    js_global_this().set("setTimeout", js_function_arguments(lingering_timeout, 0));
+    gpu_page.origins = js_new0("WeakMap").must().keep();
+    gpu_page.listener_count = 0;
+    gpu_page.prepared = true;
+}
+
+// Why this browser does not convert canvases in a worker, or undefined.
+fn why_no_converter(): JsValue {
+    var navigator = js_global("navigator");
+    if !navigator.has("userAgentData") { return js_literal("only used in Chromium"); }
+    var gl = js_new2("OffscreenCanvas", js_int(1), js_int(1)).must()
+        .call2("getContext", js_literal("webgl2"), js_parse('{ failIfMajorPerformanceCaveat: true }'));
+    if !gl.truthy() { return js_literal("no WebGL2 on a real GPU"); }
+    var gpu = navigator.get("gpu");
+    var adapter = gpu.is_nullish() ? js_undefined() : wait(gpu.call0("requestAdapter"));
+    if !adapter.truthy() || adapter.get("info").get_bool("isFallbackAdapter") { return js_literal("no WebGPU on a real GPU"); }
+    return js_undefined();
+}
+
+fn is_gecko(): bool { return js_global("navigator").get("userAgent").call1("includes", js_literal(" Gecko/")).truthy(); }
+
+// Why this browser does not convert WebGL2 canvases inside their own context, or undefined.
+fn why_no_page_context(try_fallback: bool): JsValue {
+    if !js_global("VideoFrame").is_undefined() && !is_gecko() {
+        if !try_fallback { return js_literal("only used in Firefox, and without VideoFrame"); }
+        // In this test's own page, exercise the same path as a browser without VideoFrame.
+        js_global_this().set("VideoFrame", js_undefined());
+    }
+    var canvas = js_global("document").call1("createElement", js_literal("canvas"));
+    return canvas.call1("getContext", js_literal("webgl2")).truthy() ? js_undefined() : js_literal("no WebGL2");
+}
+
+// Why this browser does not send canvases to the workers as an ImageBitmap, or undefined.
+fn why_no_snapshots(): JsValue {
+    return !js_global("VideoFrame").is_undefined() && is_gecko() ? js_undefined() : js_literal("only used in Firefox");
+}
+
+// Prepares the page, then calls the function above that `why_not` names.
+fn gpu_prepare(context: usize, why_not: JsValue): JsValue {
+    gpu_prepare_page();
+    if why_not.equals("whyNoConverter") { return why_no_converter(); }
+    if why_not.equals("whyNoPageContext") { return why_no_page_context(false); }
+    if why_not.equals("whyNoPageFallback") { return why_no_page_context(true); }
+    return why_no_snapshots();
+}
+
+fn listener_message(context: usize, type: JsValue): JsValue {
+    // listeners.forEach(listener => listener(type)), each: message === type && !--times && resolve()
+    var count = gpu_page.listener_count;
+    for (var k = 0; k < count; k++) {
+        var listener = &gpu_page.listeners[k];
+        if type.same(listener.type) {
+            listener.times--;
+            if listener.times == 0 { listener.resolve.invoke0(); }
+        }
+    }
+    return js_undefined();
+}
+
+// seen(type, times): a promise that `type` came from the workers `times` times.
+fn seen(type: u8*, times: i32): JsValue {
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var promise = js_promise(&resolve, &reject);
+    if gpu_page.listener_count == gpu_page.listener_capacity {
+        gpu_page.listener_capacity = gpu_page.listener_capacity == 0 ? 16 : gpu_page.listener_capacity * 2;
+        gpu_page.listeners = realloc(Listener, gpu_page.listeners, convert(usize, gpu_page.listener_capacity));
+    }
+    gpu_page.listeners[gpu_page.listener_count] = {type: js_text(type).keep(), times: times, resolve: resolve.keep()};
+    gpu_page.listener_count++;
+    return promise;
+}
+
+// [value]
+fn one(value: JsValue): JsValue {
+    var array = js_array();
+    array.push(value);
+    return array;
+}
+
+// new Promise(resolve => later(resolve, milliseconds))
+fn later_promise(milliseconds: i32): JsValue {
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var promise = js_promise(&resolve, &reject);
+    var parts: JsValue[2] = {resolve, js_int(milliseconds)};
+    gpu_page.later.invoke(&parts[0], 2).must();
+    return promise;
+}
+
+// The script of the workers: page/tower-worker.js runs gpu_worker_install (page/gpu_worker.tower),
+// then the worker's source with the patience of `patience` frames of 640x360.
+fn create_script(change: JsValue, patience: f64, copy_times: JsValue): JsValue {
+    var library = gpu_page.source.call2("replace", js_literal(Patience), fmt("{}*640*360").n(patience).js());
+    var type = js_parse('{ type: "text/javascript" }');
+    var library_url = js_global("URL").call1("createObjectURL", js_new2("Blob", one(library), type).must());
+    var options = js_object().with("change", change).with("patience", js_number(patience)).with("copyTimes", copy_times);
+    var script = page_worker_source("gpu_worker", options, library_url);
+    var parts = js_array();
+    parts.push(script);
+    return js_global("URL").call1("createObjectURL", js_new2("Blob", parts, type).must());
+}
+
+// What the test gets back of each frame: `ways`, how each frame came to the encoding workers
+// ("frame", "webgl", "webgpu" or a pixel format), `pixels` of the converted ones, the types of all
+// messages `sent` to the encoding workers, and all `threads`.
+struct GpuRun {
+    add: GpuAdd;
+    context: usize;
+    opened: JsValue;
+    upgraded: JsValue;
+    script: JsValue;
+    ways: JsValue;
+    pixels: JsValue;
+    sent: JsValue;
+    threads: JsValue;
+}
+
+struct Thread { run: GpuRun*; thread: JsValue; }
+
+fn thread_message(context: usize, event: JsValue): JsValue {
+    var payload = event.get("data");
+    var type = payload.get("type").must();
+    var by = payload.get("by");
+    var data = payload.get("data");
+    if by.truthy() && data.truthy() { gpu_page.origins.call2("set", data, by).must(); }
+    // After the library's own reaction.
+    var parts: JsValue[3] = {js_function(listener_message, 0), js_undefined(), type};
+    gpu_page.later.invoke(&parts[0], 3).must();
+    return js_undefined();
+}
+
+fn thread_post(context: usize, arguments: JsValue): JsValue {
+    var record = bits(Thread*, context);
+    var thread = record.thread;
+    var message = arguments.at(0);
+    var type = message.get("type");
+    if !thread.get("isConverter").truthy() { thread.set("isConverter", js_bool(type.equals("open"))); }
+    if !thread.get("isConverter").truthy() { record.run.sent.push(type); }
+    if type.equals("frame") {
+        var source = message.get("source");
+        var data = source.get("data");
+        var format = source.get("format");
+        var index = message.get("index");
+        var way = js_literal("frame");
+        if data.truthy() {
+            way = gpu_page.origins.call1("get", data);
+            if way.is_nullish() { way = format; }
+        }
+        record.run.ways.set_key(index, way);
+        if gpu_page.origins.call1("has", data).truthy() {
+            record.run.pixels.set_key(index, js_new1("Uint8Array", data.call0("slice")).must());
+        }
+    }
+    var post = js_global("Worker").get("prototype").get("postMessage");
+    var parts: JsValue[3] = {thread, message, arguments.at(1)};
+    return post.call("call", &parts[0], 3);
+}
+
+fn thread_terminate(context: usize, arguments: JsValue): JsValue {
+    var thread = bits(Thread*, context).thread;
+    thread.set_bool("isTerminated", true);
+    return js_global("Worker").get("prototype").get("terminate").call1("call", thread);
+}
+
+// The `worker` option: each thread of the encoder, watched.
+fn make_thread(context: usize, unused: JsValue): JsValue {
+    var run = bits(GpuRun*, context);
+    var thread = js_new1("Worker", run.script).must();
+    run.threads.push(thread);
+    var record = alloc(Thread, 1);
+    record.run = run;
+    record.thread = thread.dup().keep();
+    thread.call2("addEventListener", js_literal("message"), js_function(thread_message, 0)).must();
+    thread.set("postMessage", js_function_arguments(thread_post, bits(usize, record)));
+    thread.set("terminate", js_function_arguments(thread_terminate, bits(usize, record)));
+    return thread;
+}
+
+fn gpu_add_frame(context: usize, encoder: JsValue, i: i32): JsValue {
+    var run = bits(GpuRun*, context);
+    if i == First { wait(run.opened); }
+    wait(run.add(run.context, encoder, i, run.upgraded));
+    return js_undefined();
+}
+
+fn take(settings: JsValue, name: u8*, otherwise: JsValue): JsValue {
+    var value = settings.get_key(js_text(name));
+    return value.is_undefined() ? otherwise : value;
+}
+
+// Like encode_worker, but before frame First, waits until the converting worker is ready for as
+// many encoders as `converters` says. `addFrame` also gets a promise that WebGPU has taken over.
+// Settings: { change = "none", patience = 1e6, copyTimes = [1000], converters = 1, linger = false, frames = 8,
+// ...settings }.
+fn encode_on_gpu(add: GpuAdd, context: usize, settings: JsValue): JsValue {
+    var rest = js_object();
+    if !settings.is_undefined() { rest.assign(settings); }
+    var change = take(rest, "change", js_literal("none"));
+    var patience = take(rest, "patience", js_number(1000000.0)).number();
+    var copy_times = take(rest, "copyTimes", js_parse('[1000]'));
+    var converters = take(rest, "converters", js_int(1)).i32();
+    var linger = take(rest, "linger", js_bool(false)).truthy();
+    var frames = take(rest, "frames", js_int(8));
+    rest = rest.without("change").without("patience").without("copyTimes").without("converters").without("linger").without("frames");
+    gpu_page.may_linger = linger;
+    var run = alloc(GpuRun, 1);
+    run.add = add;
+    run.context = context;
+    run.ways = js_array().keep();
+    run.pixels = js_array().keep();
+    run.sent = js_array().keep();
+    run.threads = js_array().keep();
+    run.opened = converters != 0 ? seen("opened", converters) : later_promise(200);
+    run.upgraded = seen("upgraded", 1);
+    run.script = create_script(change, patience, copy_times).keep();
+    var options = js_object()
+        .with("worker", js_function(make_thread, bits(usize, run)))
+        .with("maxQueuedFrames", js_int(0))
+        .with("frames", frames)
+        .with("width", js_int(GpuWidth))
+        .with("height", js_int(GpuHeight))
+        .assign(rest);
+    var file = encode_worker(gpu_add_frame, bits(usize, run), options);
+    wait(later_promise(5));
+    return js_object().with("file", file).with("ways", run.ways).with("pixels", run.pixels).with("sent", run.sent).with("threads", run.threads);
+}
+
+// The canvas of a converter test and its context.
+struct GpuCanvas { canvas: JsValue; context2: JsValue; pending: JsValue; seed: i32; }
+
+fn noise_sync(context: usize, encoder: JsValue, i: i32): JsValue {
+    var drawn = bits(GpuCanvas*, context);
+    paint_noise(drawn.context2, i + drawn.seed);
+    encoder.call1("addFrameCanvas", drawn.canvas).must();
+    return js_undefined();
+}
+fn noise_add(context: usize, encoder: JsValue, i: i32, upgraded: JsValue): JsValue {
+    var drawn = bits(GpuCanvas*, context);
+    paint_noise(drawn.context2, i + drawn.seed);
+    return encoder.call1("addFrame", drawn.canvas).must();
+}
+fn noise_add_hasty(context: usize, encoder: JsValue, i: i32, upgraded: JsValue): JsValue {
+    var drawn = bits(GpuCanvas*, context);
+    paint_noise(drawn.context2, i);
+    var added = encoder.call1("addFrame", drawn.canvas).must();
+    paint_noise(drawn.context2, i + 100);
+    if i < First { return added; }
+    drawn.pending.push(added);
+    return js_undefined();
+}
+
+fn gpu_canvas_of(kind: JsValue, type: JsValue, width: i32, height: i32): GpuCanvas {
+    var canvas = create_canvas_of(kind, width, height);
+    return {canvas: canvas, context2: canvas.call1("getContext", type).must(), pending: js_array(), seed: 0};
+}
+fn same_and_ways(result: JsValue, wanted: JsValue): JsValue {
+    return js_object().with("same", js_bool(same(result.get("file"), wanted))).with("ways", result.get("ways"));
+}
+
+// [kind, type, settings]: also redrawn right after addFrame.
+fn gpu_converter_canvas(context: usize, argument: JsValue): JsValue {
+    var settings = argument.at(2);
+    var drawn = gpu_canvas_of(argument.at(0), argument.at(1), settings.get_i32("width"), settings.get_i32("height"));
+    var ctx = bits(usize, &drawn);
+    var wanted = encode_sync(noise_sync, ctx, settings);
+    var waiting = encode_on_gpu(noise_add, ctx, settings);
+    var hasty = encode_on_gpu(noise_add_hasty, ctx, settings);
+    wait(js_global("Promise").call1("all", drawn.pending));
+    return js_array2(same_and_ways(waiting, wanted), same_and_ways(hasty, wanted));
+}
+
+fn unique(values: JsValue): JsValue { return js_global("Array").call1("from", js_new1("Set", values).must()); }
+
+fn takes_over_add(context: usize, encoder: JsValue, i: i32, upgraded: JsValue): JsValue {
+    var drawn = bits(GpuCanvas*, context);
+    paint_noise(drawn.context2, i);
+    var added = encoder.call1("addFrame", drawn.canvas).must();
+    if i < First { return added; }
+    drawn.pending.push(added);
+    if i == 18 { wait(upgraded); }
+    return js_undefined();
+}
+
+fn gpu_takes_over(context: usize, argument: JsValue): JsValue {
+    var drawn = gpu_canvas_of(js_literal("dom"), js_literal("2d"), GpuWidth, GpuHeight);
+    var ctx = bits(usize, &drawn);
+    var wanted = encode_sync(noise_sync, ctx, js_object().with("width", js_int(GpuWidth)).with("height", js_int(GpuHeight)).with("frames", js_int(30)));
+    var result = encode_on_gpu(takes_over_add, ctx, js_parse('{ frames: 30, patience: 3 }'));
+    wait(js_global("Promise").call1("all", drawn.pending));
+    var ways = result.get("ways");
+    var change = ways.call1("indexOf", js_literal("webgpu")).i32();
+    var before = unique(ways.call2("slice", js_int(First), js_int(change)));
+    var after = unique(ways.call1("slice", js_int(change)));
+    return js_object()
+        .with("same", js_bool(same(result.get("file"), wanted)))
+        .with("before", before)
+        .with("after", after)
+        .with("isInTime", js_bool(change > First && change <= 19));
+}
+
+struct SizesRun { canvas: JsValue; context2: JsValue; wanted: JsValue; pending: JsValue; width: i32; height: i32; }
+fn sizes_add(context: usize, encoder: JsValue, i: i32, upgraded: JsValue): JsValue {
+    var run = bits(SizesRun*, context);
+    paint_noise(run.context2, i);
+    if i >= First { run.wanted.set_at(convert(u32, i), to_yuv(on_black(run.canvas), run.width, run.height, "bt709")); }
+    var added = encoder.call1("addFrame", run.canvas).must();
+    if i < First { return added; }
+    run.pending.push(added);
+    if i == 9 { wait(upgraded); }
+    return js_undefined();
+}
+
+// sizes whose rows are not a multiple of 4, 8, 16 or 256 bytes: [[width, height], ...]
+fn gpu_converter_sizes(context: usize, sizes: JsValue): JsValue {
+    var result = js_object();
+    for (var k: u32 = 0; k < sizes.length(); k++) {
+        var scope = js_scope_open();
+        var width = sizes.at(k).at(0).i32();
+        var height = sizes.at(k).at(1).i32();
+        var run: SizesRun = default;
+        run.width = width;
+        run.height = height;
+        run.canvas = create_canvas("dom", width, height);
+        run.context2 = run.canvas.call1("getContext", js_literal(height % 2 != 0 ? "webgl" : "2d")).must();
+        run.wanted = js_array();
+        run.pending = js_array();
+        var settings = js_object().with("width", js_int(width)).with("height", js_int(height)).with("frames", js_int(12)).with("patience", js_number(0.01));
+        var outcome = encode_on_gpu(sizes_add, bits(usize, &run), settings);
+        wait(js_global("Promise").call1("all", run.pending));
+        var ways = outcome.get("ways");
+        var pixels = outcome.get("pixels");
+        var converters: u8*[2] = {"webgl", "webgpu"};
+        for (var c = 0; c < 2; c++) {
+            var indices = 0;
+            var all_same = true;
+            for (var i: u32 = 0; i < ways.length(); i++) {
+                if !ways.at(i).equals(converters[c]) { continue; }
+                indices++;
+                if !same(pixels.at(i), run.wanted.at(i)) { all_same = false; }
+            }
+            result.set_key(fmt("{}x{}, {}").i(width).i(height).s(converters[c]).js(), js_bool(indices > 1 && all_same));
+        }
+        scope.close();
+    }
+    return result;
+}
+
+// Uint8ClampedArray: a number becomes a byte clamped and rounded to the nearest, ties to even.
+fn clamped_byte(value: f64): u8 {
+    if !(value > 0.0) { return 0; }
+    if value >= 255.0 { return 255; }
+    var whole = convert(i32, value);
+    var rest = value - convert(f64, whole);
+    if rest < 0.5 { return convert(u8, whole); }
+    if rest > 0.5 { return convert(u8, whole + 1); }
+    return convert(u8, whole % 2 == 0 ? whole : whole + 1);
+}
+
+struct BlendRun { canvas: JsValue; pending: JsValue; }
+fn blend_add(context: usize, encoder: JsValue, i: i32, upgraded: JsValue): JsValue {
+    var run = bits(BlendRun*, context);
+    var added = encoder.call1("addFrame", run.canvas).must();
+    if i < First { return added; }
+    run.pending.push(added);
+    if i == 9 { wait(upgraded); }
+    return js_undefined();
+}
+
+// semi-transparent canvases are blended with black, within 1 of the CPU
+fn gpu_converter_blended(context: usize, argument: JsValue): JsValue {
+    // Every alpha in a column of its own, and random colors.
+    var width = 512;
+    var height = 512;
+    var random = create_random(1);
+    var count = convert(usize, width * height * 4);
+    var data = alloc(u8, count);
+    defer free(data);
+    for (var at: usize = 0; at < count; at += 4) {
+        data[at] = clamped_byte(random.next() * 256.0);
+        data[at + 1] = clamped_byte(random.next() * 256.0);
+        data[at + 2] = clamped_byte(random.next() * 256.0);
+        data[at + 3] = convert(u8, ((at / 4) % convert(usize, width)) >> 1);
+    }
+    var image = js_new2("ImageData", js_int(width), js_int(height)).must();
+    image.get("data").call1("set", js_typed_copy(JsArray.Uint8Clamped, data, count)).must();
+    var result = js_object();
+    var titles: u8*[3] = {"2d", "webgl", "webgl without premultiplied alpha"};
+    for (var k = 0; k < 3; k++) {
+        var round = js_scope_open();
+        var canvas = create_canvas("dom", width, height);
+        if k == 0 {
+            canvas.call1("getContext", js_literal("2d")).call3("putImageData", image, js_int(0), js_int(0)).must();
+        } else {
+            var attributes = js_parse('{ preserveDrawingBuffer: true }');
+            if k == 2 { attributes.set_bool("premultipliedAlpha", false); }
+            var gl = canvas.call2("getContext", js_literal("webgl"), attributes).must();
+            gl.call1("enable", gl.get("SCISSOR_TEST")).must();
+            var scope = js_scope_open();
+            for (var y = 0; y < height; y += 8) {
+                for (var x = 0; x < width; x += 2) {
+                    var at = convert(usize, (y * width + x) * 4);
+                    var r = convert(f64, data[at]);
+                    var g = convert(f64, data[at + 1]);
+                    var b = convert(f64, data[at + 2]);
+                    var a = convert(f64, data[at + 3]);
+                    var scale = gl.call0("getContextAttributes").get_bool("premultipliedAlpha") ? a / 255.0 : 1.0;
+                    var box: JsValue[4] = {js_int(x), js_int(y), js_int(2), js_int(8)};
+                    gl.call("scissor", &box[0], 4).must();
+                    var clear: JsValue[4] = {js_number(r / 255.0 * scale), js_number(g / 255.0 * scale), js_number(b / 255.0 * scale), js_number(a / 255.0)};
+                    gl.call("clearColor", &clear[0], 4).must();
+                    gl.call1("clear", gl.get("COLOR_BUFFER_BIT")).must();
+                }
+                scope.close();
+                scope = js_scope_open();
+            }
+            scope.close();
+        }
+        var wanted = to_yuv(on_black(canvas), width, height, "bt709");
+        var run: BlendRun = {canvas: canvas, pending: js_array()};
+        var settings = js_object().with("width", js_int(width)).with("height", js_int(height)).with("frames", js_int(12)).with("patience", js_number(0.01));
+        var outcome = encode_on_gpu(blend_add, bits(usize, &run), settings);
+        wait(js_global("Promise").call1("all", run.pending));
+        var ways = outcome.get("ways");
+        var converters: u8*[2] = {"webgl", "webgpu"};
+        for (var c = 0; c < 2; c++) {
+            var index = ways.call1("lastIndexOf", js_text(converters[c])).i32();
+            var key = fmt("{}, {}").s(titles[k]).s(converters[c]).js();
+            if index < 0 {
+                result.set_key(key, js_literal("not converted"));
+                continue;
+            }
+            var converted: ByteBuffer = default;
+            defer bytes_dispose(&converted);
+            outcome.get("pixels").at(convert(u32, index)).bytes_into(&converted);
+            var reference: ByteBuffer = default;
+            defer bytes_dispose(&reference);
+            wanted.bytes_into(&reference);
+            var most = 0;
+            for (var i: usize = 0; i < converted.length; i++) {
+                var difference = convert(i32, converted.data[i]) - convert(i32, i < reference.length ? reference.data[i] : 0);
+                if difference < 0 { difference = -difference; }
+                if difference > most { most = difference; }
+            }
+            result.set_key(key, js_int(most));
+        }
+        round.close();
+    }
+    return result;
+}
+
+// a converter that breaks in the middle costs no frame
+struct BreakRun { drawn: GpuCanvas*; converter: JsValue; pending: JsValue; }
+fn break_add(context: usize, encoder: JsValue, i: i32, upgraded: JsValue): JsValue {
+    var run = bits(BreakRun*, context);
+    paint_noise(run.drawn.context2, i);
+    var added = encoder.call1("addFrame", run.drawn.canvas).must();
+    paint_noise(run.drawn.context2, i + 100);
+    if i < First { return added; }
+    run.pending.push(added);
+    // There were enough frames until here, so WebGPU is asked for.
+    if i == 8 && run.converter.equals("webgpu") { wait(upgraded); }
+    return js_undefined();
+}
+// `change` runs in the worker and breaks a converter at its fifth frame. It works on three at the
+// same time, so the first one is done by then, and the next three may be.
+fn break_attempt(result: JsValue, drawn: GpuCanvas*, wanted: JsValue, title: u8*, converter: u8*): void {
+    var run: BreakRun = {drawn: drawn, converter: js_text(converter), pending: js_array()};
+    var settings = js_object().with("width", js_int(GpuWidth)).with("height", js_int(GpuHeight)).with("frames", js_int(18))
+        .with("change", js_text(title)).with("patience", js_number(converter == "webgpu" ? 0.01 : 1000000.0));
+    var outcome = encode_on_gpu(break_add, bits(usize, &run), settings);
+    wait(js_global("Promise").call1("all", run.pending));
+    result.set_key(js_text(title), js_bool(same(outcome.get("file"), wanted)));
+    var ways = outcome.get("ways");
+    var converted = 0;
+    for (var i: u32 = 0; i < ways.length(); i++) { if ways.at(i).equals(converter) { converted++; } }
+    var last = ways.at(ways.length() - 1);
+    var fine = converted >= 1 && converted <= 5 && last.equals("frame");
+    result.set_key(fmt("{}: afterwards, the frames go to the workers as before").s(title).js(), fine ? js_bool(true) : ways.call0("join"));
+}
+
+fn gpu_converter_breaks(context: usize, argument: JsValue): JsValue {
+    var drawn = gpu_canvas_of(js_literal("dom"), js_literal("webgl2"), GpuWidth, GpuHeight);
+    var settings = js_object().with("width", js_int(GpuWidth)).with("height", js_int(GpuHeight)).with("frames", js_int(18));
+    var wanted = encode_sync(noise_sync, bits(usize, &drawn), settings);
+    var result = js_object();
+    break_attempt(result, &drawn, wanted, "the context is lost", "webgl");
+    break_attempt(result, &drawn, wanted, "a frame is refused", "webgl");
+    break_attempt(result, &drawn, wanted, "waiting fails", "webgl");
+    break_attempt(result, &drawn, wanted, "reading fails", "webgl");
+    break_attempt(result, &drawn, wanted, "the device is destroyed", "webgpu");
+    break_attempt(result, &drawn, wanted, "a command is refused", "webgpu");
+    break_attempt(result, &drawn, wanted, "copyExternalImageToTexture throws", "webgpu");
+    break_attempt(result, &drawn, wanted, "mapAsync fails", "webgpu");
+    // The last one, as the page does not start another converting worker after this.
+    break_attempt(result, &drawn, wanted, "the worker fails as a whole", "webgl");
+    return result;
+}
+
+// without WebGL2, an adapter or a device, everything works as before
+fn plain_add(context: usize, encoder: JsValue, i: i32, upgraded: JsValue): JsValue {
+    var drawn = bits(GpuCanvas*, context);
+    paint_noise(drawn.context2, i);
+    var added = encoder.call1("addFrame", drawn.canvas).must();
+    if i < First { return added; }
+    drawn.pending.push(added);
+    return js_undefined();
+}
+fn without_attempt(result: JsValue, drawn: GpuCanvas*, wanted: JsValue, title: u8*, way: u8*): void {
+    drawn.pending = js_array();
+    var settings = js_object().with("frames", js_int(14)).with("patience", js_number(0.01)).with("change", js_text(title));
+    var outcome = encode_on_gpu(plain_add, bits(usize, drawn), settings);
+    wait(js_global("Promise").call1("all", drawn.pending));
+    var ways = outcome.get("ways");
+    var every = true;
+    for (var i = convert(u32, First); i < ways.length(); i++) { if !ways.at(i).equals(way) { every = false; } }
+    var fine = same(outcome.get("file"), wanted) && every;
+    result.set_key(js_text(title), fine ? js_bool(true) : ways.call0("join"));
+}
+
+fn gpu_converter_without(context: usize, argument: JsValue): JsValue {
+    var drawn = gpu_canvas_of(js_literal("dom"), js_literal("2d"), GpuWidth, GpuHeight);
+    var settings = js_object().with("width", js_int(GpuWidth)).with("height", js_int(GpuHeight)).with("frames", js_int(14));
+    var wanted = encode_sync(noise_sync, bits(usize, &drawn), settings);
+    var result = js_object();
+    without_attempt(result, &drawn, wanted, "no WebGL2", "frame");
+    without_attempt(result, &drawn, wanted, "getContext throws", "frame");
+    without_attempt(result, &drawn, wanted, "the shader does not compile", "frame");
+    without_attempt(result, &drawn, wanted, "no adapter", "webgl");
+    without_attempt(result, &drawn, wanted, "requestAdapter fails", "webgl");
+    without_attempt(result, &drawn, wanted, "requestAdapter never answers", "webgl");
+    without_attempt(result, &drawn, wanted, "requestDevice fails", "webgl");
+    without_attempt(result, &drawn, wanted, "no pipeline", "webgl");
+    return result;
+}
+
+// the browser's encoder gets every frame, also those on their way when finalize() is called
+fn gray_add(context: usize, encoder: JsValue, i: i32, upgraded: JsValue): JsValue {
+    var drawn = bits(GpuCanvas*, context);
+    drawn.context2.set("fillStyle", fmt("rgb({}, {}, {})").i(i * 20).i(i * 20).i(i * 20).js());
+    var box: JsValue[4] = {js_int(0), js_int(0), js_int(GpuWidth), js_int(GpuHeight)};
+    drawn.context2.call("fillRect", &box[0], 4).must();
+    drawn.pending.push(encoder.call1("addFrame", drawn.canvas).must());
+    if i < First { return drawn.pending.at(convert(u32, i)); }
+    return js_undefined();
+}
+fn browser_encoder_run(context: usize, unused: JsValue): JsValue {
+    var drawn = bits(GpuCanvas*, context);
+    var outcome = encode_on_gpu(gray_add, context, js_parse('{ backend: "webcodecs", frames: 12, groupOfPictures: 4 }'));
+    wait(js_global("Promise").call1("all", drawn.pending));
+    return js_object().with("file", to_base64(outcome.get("file"))).with("ways", outcome.get("ways")).with("sent", outcome.get("sent"));
+}
+fn gpu_converter_browser_encoder(context: usize, argument: JsValue): JsValue {
+    var drawn = gpu_canvas_of(js_literal("dom"), js_literal("2d"), GpuWidth, GpuHeight);
+    var result = settle(spawn(browser_encoder_run, bits(usize, &drawn)));
+    if result.ok() { return result; }
+    var error = js_exception();
+    if js_new1("RegExp", js_literal("no usable WebCodecs encoder")).call1("test", error.get("message")).truthy() {
+        return js_object().with("skip", error.get("message"));
+    }
+    js_throw(error).must();
+    return js_undefined();
+}
+
+// delete() with frames on their way
+fn added_text(context: usize, value: JsValue): JsValue { return js_literal("added"); }
+fn finished_text(context: usize, value: JsValue): JsValue { return js_literal("finished"); }
+fn message_text(context: usize, error: JsValue): JsValue { return error.get("message"); }
+fn delete_add(context: usize, encoder: JsValue, i: i32, upgraded: JsValue): JsValue {
+    var drawn = bits(GpuCanvas*, context);
+    paint_noise(drawn.context2, i);
+    if i < 6 {
+        var added = encoder.call1("addFrame", drawn.canvas).must();
+        if i < First { return added; }
+        drawn.pending.push(added.then(added_text, message_text, 0));
+    } else if i == 6 {
+        drawn.pending.push(encoder.call0("finalize").must().then(finished_text, message_text, 0));
+        encoder.call0("delete").must();
+    }
+    return js_undefined();
+}
+fn delete_run(context: usize, unused: JsValue): JsValue { return encode_on_gpu(delete_add, context, js_undefined()); }
+fn gpu_converter_delete(context: usize, argument: JsValue): JsValue {
+    var drawn = gpu_canvas_of(js_literal("dom"), js_literal("2d"), GpuWidth, GpuHeight);
+    var messages = js_array();
+    if settle(spawn(delete_run, bits(usize, &drawn))).failed() { messages.push(js_exception().get("message")); }
+    var all = wait(js_global("Promise").call1("all", drawn.pending));
+    messages.push(all.at(all.length() - 1));
+    return messages;
+}
+
+// encoders share one worker, which goes away soon after them
+struct ShareRun { drawn: GpuCanvas; wanted: JsValue; converters: i32; }
+fn share_prepare(seed: i32, converters: i32): ShareRun* {
+    var run = alloc(ShareRun, 1);
+    run.drawn = gpu_canvas_of(js_literal("dom"), js_literal("2d"), GpuWidth, GpuHeight);
+    run.drawn.canvas.keep();
+    run.drawn.context2.keep();
+    run.drawn.seed = seed;
+    run.converters = converters;
+    var size = js_object().with("width", js_int(GpuWidth)).with("height", js_int(GpuHeight));
+    run.wanted = encode_sync(noise_sync, bits(usize, &run.drawn), size).keep();
+    return run;
+}
+fn share_start(context: usize, unused: JsValue): JsValue {
+    var run = bits(ShareRun*, context);
+    var settings = js_object().with("converters", js_int(run.converters)).with("linger", js_bool(true));
+    var outcome = encode_on_gpu(noise_add, bits(usize, &run.drawn), settings);
+    var threads = outcome.get("threads");
+    var converters = js_array();
+    for (var i: u32 = 0; i < threads.length(); i++) { if threads.at(i).get("isConverter").truthy() { converters.push(threads.at(i)); } }
+    var is_right = same(outcome.get("file"), run.wanted) && outcome.get("ways").at(7).equals("webgl");
+    return js_object().with("isRight", js_bool(is_right)).with("converters", converters);
+}
+fn gpu_converter_share(context: usize, argument: JsValue): JsValue {
+    var starts: ShareRun*[3] = {share_prepare(0, 3), share_prepare(50, 3), share_prepare(100, 3)};
+    var running = js_array();
+    for (var k = 0; k < 3; k++) { running.push(spawn(share_start, bits(usize, starts[k]))); }
+    var videos = wait(js_global("Promise").call1("all", running));
+    var next = share_prepare(150, 1);
+    var last = share_prepare(200, 1);
+    videos.push(wait(spawn(share_start, bits(usize, next))));
+    var converters = js_array();
+    for (var v: u32 = 0; v < videos.length(); v++) {
+        var own = videos.at(v).get("converters");
+        for (var c: u32 = 0; c < own.length(); c++) { converters.push(own.at(c)); }
+    }
+    var is_kept = !converters.at(0).get("isTerminated").truthy();
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var pause = js_promise(&resolve, &reject);
+    js_global_this().call2("setTimeout", resolve, js_int(2500)).must();
+    wait(pause);
+    var is_stopped = converters.at(0).get("isTerminated").truthy();
+    videos.push(wait(spawn(share_start, bits(usize, last))));
+    var all_right = true;
+    for (var v: u32 = 0; v < videos.length(); v++) { if !videos.at(v).get("isRight").truthy() { all_right = false; } }
+    var result = js_object();
+    result.set_key(js_literal("all files are right"), js_bool(all_right));
+    result.set_key(js_literal("one worker"), js_bool(converters.length() == 1));
+    result.set_key(js_literal("still there after a video"), js_bool(is_kept));
+    result.set_key(js_literal("gone later"), js_bool(is_stopped));
+    result.set_key(js_literal("another one afterwards"), js_bool(videos.at(videos.length() - 1).get("converters").length() == 1));
+    return result;
+}
+
+// other sources and gpu: false never start a converting worker
+struct OtherRun { drawn: GpuCanvas*; wide: JsValue; kind: i32; }
+fn other_source(run: OtherRun*): JsValue {
+    var canvas = run.drawn.canvas;
+    if run.kind == 0 { return wait(js_global_this().call1("createImageBitmap", canvas)); }
+    if run.kind == 1 { return js_new2("VideoFrame", canvas, js_parse('{ timestamp: 0 }')).must(); }
+    if run.kind == 2 { return js_new2("ImageData", js_int(GpuWidth), js_int(GpuHeight)).must(); }
+    if run.kind == 3 {
+        var data = js_new1("Uint8Array", js_int(GpuWidth * GpuHeight * 4)).must();
+        return js_object().with("data", data).with("format", js_literal("rgba"));
+    }
+    return run.wide;
+}
+fn other_add(context: usize, encoder: JsValue, i: i32, upgraded: JsValue): JsValue {
+    var run = bits(OtherRun*, context);
+    paint_noise(run.drawn.context2, i);
+    wait(encoder.call1("addFrame", other_source(run)));
+    return js_undefined();
+}
+fn has_none(outcome: JsValue): bool {
+    var threads = outcome.get("threads");
+    if threads.length() == 0 { return false; }
+    for (var i: u32 = 0; i < threads.length(); i++) { if threads.at(i).get("isConverter").truthy() { return false; } }
+    return true;
+}
+fn gpu_converter_others(context: usize, argument: JsValue): JsValue {
+    var drawn = gpu_canvas_of(js_literal("dom"), js_literal("2d"), GpuWidth, GpuHeight);
+    var wide = create_canvas("dom", GpuWidth, GpuHeight);
+    var corner: JsValue[4] = {js_int(0), js_int(0), js_int(9), js_int(9)};
+    wide.call2("getContext", js_literal("2d"), js_parse('{ colorSpace: "display-p3" }')).call("fillRect", &corner[0], 4).must();
+    var result = js_object();
+    var titles: u8*[5] = {"ImageBitmap", "VideoFrame", "ImageData", "raw data", "a canvas with more colors"};
+    var none = js_parse('{ converters: 0 }');
+    for (var k = 0; k < 5; k++) {
+        var run: OtherRun = {drawn: &drawn, wide: wide, kind: k};
+        result.set_key(js_text(titles[k]), js_bool(has_none(encode_on_gpu(other_add, bits(usize, &run), none))));
+    }
+    var small = gpu_canvas_of(js_literal("dom"), js_literal("2d"), scene.width, scene.height);
+    var small_settings = js_object().with("width", js_int(scene.width)).with("height", js_int(scene.height)).with("frames", js_int(scene.frames)).with("converters", js_int(0));
+    result.set_key(js_literal("a small canvas"), js_bool(has_none(encode_on_gpu(noise_add, bits(usize, &small), small_settings))));
+    var size = js_object().with("width", js_int(GpuWidth)).with("height", js_int(GpuHeight));
+    var wanted = encode_sync(noise_sync, bits(usize, &drawn), size);
+    var without = encode_on_gpu(noise_add, bits(usize, &drawn), js_parse('{ gpu: false, converters: 0 }'));
+    // By the clocks of the workers, reading some frames takes long, but not all.
+    var quick = encode_on_gpu(noise_add, bits(usize, &drawn), js_parse('{ copyTimes: [1000, 1, 1000], converters: 0 }'));
+    result.set_key(js_literal("a canvas in ordinary memory"), js_bool(has_none(quick) && same(quick.get("file"), wanted)));
+    result.set_key(js_literal("a canvas with gpu: false"), js_bool(has_none(without) && same(without.get("file"), wanted)));
+    return result;
+}
+
+fn gpu_add(functions: JsValue, name: u8*, body: function(JsValue, usize, JsValue)): void {
+    functions.set_key(js_text(name), js_async_function(body, 0));
+}
+
+fn gpu_page_functions(functions: JsValue): void {
+    gpu_add(functions, "gpu_prepare", gpu_prepare);
+    gpu_add(functions, "gpu_converter_canvas", gpu_converter_canvas);
+    gpu_add(functions, "gpu_takes_over", gpu_takes_over);
+    gpu_add(functions, "gpu_converter_sizes", gpu_converter_sizes);
+    gpu_add(functions, "gpu_converter_blended", gpu_converter_blended);
+    gpu_add(functions, "gpu_converter_breaks", gpu_converter_breaks);
+    gpu_add(functions, "gpu_converter_without", gpu_converter_without);
+    gpu_add(functions, "gpu_converter_browser_encoder", gpu_converter_browser_encoder);
+    gpu_add(functions, "gpu_converter_delete", gpu_converter_delete);
+    gpu_add(functions, "gpu_converter_share", gpu_converter_share);
+    gpu_add(functions, "gpu_converter_others", gpu_converter_others);
+    gpu_worker_functions(functions);
+    gpu_context_functions(functions);
+    gpu_snapshot_functions(functions);
+}

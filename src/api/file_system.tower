@@ -1,0 +1,180 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The small in-memory store of finished videos that version 1 exposed as `FS`. The realm has one, shared by all
+// encoders. It copies what goes in and out. Paths and files stay JavaScript values (a Map from path to Uint8Array), so
+// that strings compare exactly as in JavaScript.
+import tower;
+import library.js;
+import library.bytes;
+import library.bytes_types;
+import js_helpers;
+import nullish_errors;
+import native;
+
+struct FileSystem {
+    // Normalized path -> Uint8Array, in the order the files were added.
+    files: JsValue;
+    // The shared object with the seven functions.
+    object: JsValue;
+    // /^(\.?\/)+/, for paths that are objects with their own replace (String objects).
+    leading: JsValue;
+}
+
+fn new_file_system(): FileSystem* {
+    var system = alloc(FileSystem, 1);
+    *system = default;
+    return system;
+}
+
+fn file_system(): FileSystem* { return comptime(new_file_system()); }
+
+// path.replace(/^(\.?\/)+/, ""): the path without leading "/" and "./". Only strings and objects with a
+// replace method have it, and a path of another kind throws there.
+fn normalize(path: JsValue): JsValue {
+    if !path.is_string() {
+        if path.is_nullish() { return js_throw(nullish_read_error("path", "replace", path.is_null())); }
+        var method = path.type() == JsType.Object || path.type() == JsType.Function ? path.get("replace") : js_undefined();
+        if method.failed() { return method; }
+        if !method.is_function() { return js_throw(not_function_error("path.replace", method, "path.replace(/^(\\.?\\/)+/, \"\")")); }
+        var arguments: JsValue[2] = {file_system().leading, js_literal("")};
+        return method.invoke_with(path, &arguments[0], 2);
+    }
+    var text: ByteBuffer = default;
+    defer bytes_dispose(&text);
+    if !path.utf8(&text) { return js_failed(); }
+    var strip: usize = 0;
+    while strip < text.length {
+        if text.data[strip] == b'/' {
+            strip += 1;
+        } else if text.data[strip] == b'.' && strip + 1 < text.length && text.data[strip + 1] == b'/' {
+            strip += 2;
+        } else {
+            break;
+        }
+    }
+    // The stripped characters are ASCII, so their count in UTF-8 is their count in UTF-16.
+    return strip == 0 ? path : path.call1("slice", js_usize(strip));
+}
+
+// The file at `path`, or a failed value with `No such file: ${path}` pending.
+fn find(path: JsValue): JsValue {
+    var key = normalize(path);
+    if key.failed() { return key; }
+    var file = file_system().files.call1("get", key);
+    if file.failed() || file.truthy() { return file; }
+    var text: Text = default;
+    defer text.dispose();
+    text.add("No such file: ");
+    text.add_template(path);
+    return js_throw(text.error(JsErrorKind.Error));
+}
+
+// readFile(path, options): a copy of the file, or with `{ encoding: "utf8" }` its text.
+fn fs_read_file(context: usize, arguments: JsValue): JsValue {
+    var file = find(arguments.at(0));
+    if file.failed() { return file; }
+    var encoding = get_optional(arguments.at(1), "encoding");
+    if encoding.failed() { return encoding; }
+    if encoding.equals("utf8") { return js_new0("TextDecoder").call1("decode", file); }
+    return file.call0("slice");
+}
+
+// writeFile(path, data): keeps a copy of the bytes, or the UTF-8 of a string.
+fn fs_write_file(context: usize, arguments: JsValue): JsValue {
+    var key = normalize(arguments.at(0));
+    if key.failed() { return key; }
+    var data = arguments.at(1);
+    var bytes = data.is_string() ? js_new0("TextEncoder").call1("encode", data) : to_bytes(data).call0("slice");
+    var stored = file_system().files.call2("set", key, bytes);
+    return stored.failed() ? stored : js_undefined();
+}
+
+fn fs_unlink(context: usize, arguments: JsValue): JsValue {
+    var path = arguments.at(0);
+    var file = find(path);
+    if file.failed() { return file; }
+    var key = normalize(path);
+    if key.failed() { return key; }
+    file_system().files.call1("delete", key);
+    return js_undefined();
+}
+
+fn fs_rename(context: usize, arguments: JsValue): JsValue {
+    var from = arguments.at(0);
+    var file = find(from);
+    if file.failed() { return file; }
+    var system = file_system();
+    var old_key = normalize(from);
+    if old_key.failed() { return old_key; }
+    system.files.call1("delete", old_key);
+    var new_key = normalize(arguments.at(1));
+    if new_key.failed() { return new_key; }
+    system.files.call2("set", new_key, file);
+    return js_undefined();
+}
+
+// Files may have any path, so there is nothing to create.
+fn fs_mkdir(context: usize, arguments: JsValue): JsValue { return js_undefined(); }
+
+// readdir(path): ".", "..", then the first component of every path inside the folder, once each, in the
+// order of the files.
+fn fs_readdir(context: usize, arguments: JsValue): JsValue {
+    // normalize(`${path}/`).replace(/\/+$/, "/")
+    var empty = js_literal("");
+    var with_slash = empty.call2("concat", arguments.at(0), js_literal("/"));
+    if with_slash.failed() { return with_slash; }
+    var folder = normalize(with_slash);
+    if folder.failed() { return folder; }
+    var text: ByteBuffer = default;
+    defer bytes_dispose(&text);
+    if !folder.utf8(&text) { return js_failed(); }
+    var slashes: i32 = 0;
+    while convert(usize, slashes) < text.length && text.data[text.length - 1 - convert(usize, slashes)] == b'/' { slashes++; }
+    if slashes > 1 { folder = folder.call2("slice", js_int(0), js_int(1 - slashes)); }
+    var folder_length = folder.length();
+    var names = js_global("Array").call1("from", file_system().files.call0("keys"));
+    var seen = js_new0("Set");
+    var result = js_array();
+    result.push(js_literal("."));
+    result.push(js_literal(".."));
+    var count = names.length();
+    for (var i: u32 = 0; i < count; i++) {
+        var scope = js_scope_open();
+        var name = names.at(i);
+        if name.call1("startsWith", folder).truthy() {
+            var part = name.call1("slice", js_int(convert(i32, folder_length))).call1("split", js_literal("/")).at(0);
+            if !seen.call1("has", part).truthy() {
+                seen.call1("add", part);
+                result.push(part);
+            }
+        }
+        scope.close();
+    }
+    return result;
+}
+
+fn fs_stat(context: usize, arguments: JsValue): JsValue {
+    var file = find(arguments.at(0));
+    if file.failed() { return file; }
+    var stat = js_object();
+    stat.set("size", js_usize(convert(usize, file.length())));
+    return stat;
+}
+
+// The shared object, made on first use: { readFile, writeFile, unlink, rename, mkdir, readdir, stat }.
+fn file_system_object(): JsValue {
+    var system = file_system();
+    if system.object.ok() { return system.object; }
+    system.files = js_new0("Map").permanent();
+    system.leading = js_new2("RegExp", js_literal("^(\\.?\\/)+"), js_literal("")).keep();
+    var object = js_object();
+    object.put("readFile", make_function("readFile", 2, fs_read_file, 0));
+    object.put("writeFile", make_function("writeFile", 2, fs_write_file, 0));
+    object.put("unlink", make_function("unlink", 1, fs_unlink, 0));
+    object.put("rename", make_function("rename", 2, fs_rename, 0));
+    object.put("mkdir", make_function("mkdir", 0, fs_mkdir, 0));
+    object.put("readdir", make_function("readdir", 1, fs_readdir, 0));
+    object.put("stat", make_function("stat", 1, fs_stat, 0));
+    system.object = object.permanent();
+    return system.object;
+}

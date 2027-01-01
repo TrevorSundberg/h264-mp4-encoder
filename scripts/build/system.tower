@@ -1,0 +1,297 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Files, directories, processes and the environment for the build tool.
+//
+// Each platform entry point provides the platform_* functions declared below.
+// Paths are UTF-8, NUL-terminated, with "/" between names, and relative to the current directory unless they are
+// absolute. Every operation reports failure through its result; `fail` ends the build with a message.
+import tower;
+import library.bytes;
+import library.bytes_types;
+import library.vector;
+import library.libc;
+import library.platform;
+import library.build_text;
+import library.child_process;
+
+enum FileKind: u8 { Missing, File, Directory, Link, Other, Error }
+
+struct FileStatus { kind: FileKind; size: u64; }
+
+// A file is a descriptor on Linux and macOS and a HANDLE on Windows. Negative means absent.
+
+// Opens a file to read, or creates (or empties) it to write.
+extern fn platform_file_open(path: u8*, write: bool): i64;
+// The number of bytes read (0 at the end) or written, or -1.
+extern fn platform_file_read(file: i64, data: u8*, length: usize): i64;
+extern fn platform_file_write(file: i64, data: u8*, length: usize): i64;
+extern fn platform_file_close(file: i64): bool;
+// The kind and size of what is at `path`, without following a symbolic link.
+extern fn platform_status(path: u8*, status: FileStatus*): void;
+// Creates one directory; true if it was created or already existed.
+extern fn platform_directory_create(path: u8*): bool;
+extern fn platform_directory_remove(path: u8*): bool;
+extern fn platform_file_remove(path: u8*): bool;
+// Gives the file `from` the name `to`, replacing a file of that name.
+extern fn platform_replace(from: u8*, to: u8*): bool;
+// Appends the names in a directory except "." and ".." (in any order), each a copy that free releases.
+extern fn platform_directory_names(path: u8*, names: vector(u8*)*): bool;
+// The arguments after the program name, each a copy.
+extern fn platform_arguments(arguments: vector(u8*)*): void;
+// The file of this program.
+extern fn platform_self(out: ByteBuffer*): bool;
+// The value of an environment variable, or null. The text stays valid.
+extern fn platform_environment(name: u8*): u8*;
+extern fn platform_processors(): i32;
+// A clock in milliseconds, for durations.
+extern fn platform_milliseconds(): i64;
+// This process's standard output, as a file to write.
+extern fn platform_standard_output(): i64;
+// "linux", "macos" or "windows".
+extern fn platform_name(): u8*;
+
+var ReadChunk: usize = 1048576;
+
+fn write_all(file: i64, data: u8*, length: usize): bool {
+    var done: usize = 0;
+    while done < length {
+        var count = platform_file_write(file, data + done, length - done);
+        if count <= 0 { return false; }
+        done += convert(usize, count);
+    }
+    return true;
+}
+
+// Standard output, unbuffered.
+fn say(text: u8*): void { platform_write(1, text, strlen(text)); }
+
+// The whole file, with a NUL after the last byte that `out.length` does not count.
+fn file_read(path: u8*, out: ByteBuffer*): bool {
+    out.length = 0;
+    var file = platform_file_open(path, false);
+    if file < 0 { return false; }
+    defer platform_file_close(file);
+    loop {
+        if !bytes_reserve(out, out.length + ReadChunk + 1) { out_of_memory(); }
+        var count = platform_file_read(file, out.data + out.length, ReadChunk);
+        if count < 0 { return false; }
+        if count == 0 { break; }
+        out.length += convert(usize, count);
+    }
+    out.data[out.length] = 0;
+    return true;
+}
+
+fn file_read_or_fail(path: u8*, out: ByteBuffer*): void {
+    if !file_read(path, out) { fail("cannot read ", path); }
+}
+
+// Replaces the file as a whole: the bytes go to "<path>.partial", which then takes the name.
+fn file_write(path: u8*, data: u8*, length: usize): bool {
+    var partial: ByteBuffer = default;
+    defer bytes_dispose(&partial);
+    var suffix = ".partial";
+    if !bytes_assign_text(&partial, path, strlen(path)) || !bytes_append(&partial, suffix, strlen(suffix)) || !bytes_push(&partial, 0) {
+        out_of_memory();
+    }
+    var file = platform_file_open(partial.data, true);
+    if file < 0 { return false; }
+    var ok = write_all(file, data, length);
+    if !platform_file_close(file) { ok = false; }
+    if ok { ok = platform_replace(partial.data, path); }
+    if !ok { platform_file_remove(partial.data); }
+    return ok;
+}
+
+fn file_write_or_fail(path: u8*, data: u8*, length: usize): void {
+    if !file_write(path, data, length) { fail("cannot write ", path); }
+}
+
+fn file_copy_or_fail(from: u8*, to: u8*): void {
+    var data: ByteBuffer = default;
+    defer bytes_dispose(&data);
+    file_read_or_fail(from, &data);
+    file_write_or_fail(to, data.data, data.length);
+}
+
+fn file_status(path: u8*): FileStatus {
+    var result: FileStatus = { kind: FileKind.Error, size: 0 };
+    platform_status(path, &result);
+    return result;
+}
+
+// Whether a path is a file or a directory, or a symbolic link to one.
+fn file_exists(path: u8*): bool {
+    var kind = file_status(path).kind;
+    if kind != FileKind.Link { return kind == FileKind.File; }
+    if directory_exists(path) { return false; }
+    var file = platform_file_open(path, false);
+    return file >= 0 && platform_file_close(file);
+}
+
+fn directory_exists(path: u8*): bool {
+    var kind = file_status(path).kind;
+    if kind != FileKind.Link { return kind == FileKind.Directory; }
+    var names: vector(u8*) = default;
+    defer names_dispose(&names);
+    return platform_directory_names(path, &names);
+}
+
+// Creates the directory and its missing parents.
+fn directory_make(path: u8*): bool {
+    var buffer: ByteBuffer = default;
+    defer bytes_dispose(&buffer);
+    if !bytes_assign_text(&buffer, path, strlen(path)) { out_of_memory(); }
+    for (var at: usize = 1; at <= buffer.length; at++) {
+        if at < buffer.length && buffer.data[at] != b'/' { continue; }
+        var saved = buffer.data[at];
+        buffer.data[at] = 0;
+        // A prefix that is a drive ("C:") or a link cannot be created, but exists.
+        var ok = platform_directory_create(buffer.data) || directory_exists(buffer.data);
+        buffer.data[at] = saved;
+        if !ok { return false; }
+    }
+    return directory_exists(path);
+}
+
+fn directory_make_or_fail(path: u8*): void {
+    if !directory_make(path) { fail("cannot create the directory ", path); }
+}
+
+// Creates the directories that a file at `path` needs.
+fn parent_make_or_fail(path: u8*): void {
+    var length = strlen(path);
+    var end = length;
+    while end > 0 && path[end - 1] != b'/' { end--; }
+    if end <= 1 { return; }
+    var parent: ByteBuffer = default;
+    defer bytes_dispose(&parent);
+    if !bytes_assign_text(&parent, path, end - 1) { out_of_memory(); }
+    directory_make_or_fail(parent.data);
+}
+
+// The names in a directory except "." and "..", sorted byte by byte. Free them with names_dispose.
+fn directory_list(path: u8*, names: vector(u8*)*): bool {
+    if !platform_directory_names(path, names) { return false; }
+    // Insertion sort: directories here hold a few dozen entries.
+    for (var at: usize = 1; at < names.length; at++) {
+        var value = names.data[at];
+        var to = at;
+        while to != 0 && strcmp(names.data[to - 1], value) > 0 {
+            names.data[to] = names.data[to - 1];
+            to--;
+        }
+        names.data[to] = value;
+    }
+    return true;
+}
+
+// Deletes a file or a whole directory tree. Symbolic links are removed, never followed. A missing path is fine.
+fn tree_remove(path: u8*): bool {
+    var status = file_status(path);
+    if status.kind == FileKind.Missing { return true; }
+    if status.kind != FileKind.Directory { return platform_file_remove(path); }
+    var names: vector(u8*) = default;
+    defer names_dispose(&names);
+    if !directory_list(path, &names) { return false; }
+    var child: ByteBuffer = default;
+    defer bytes_dispose(&child);
+    foreach (var name in &names) {
+        child.length = 0;
+        if !bytes_append(&child, path, strlen(path)) || !bytes_push(&child, b'/') || !bytes_append(&child, name, strlen(name))
+            || !bytes_push(&child, 0) {
+            out_of_memory();
+        }
+        if !tree_remove(child.data) { return false; }
+    }
+    return platform_directory_remove(path);
+}
+
+fn tree_remove_or_fail(path: u8*): void {
+    if !tree_remove(path) { fail("cannot delete ", path); }
+}
+
+// Copies the regular files of a directory tree; symbolic links and other kinds are left out.
+fn tree_copy(from: u8*, to: u8*): bool {
+    if !directory_make(to) { return false; }
+    var names: vector(u8*) = default;
+    defer names_dispose(&names);
+    if !directory_list(from, &names) { return false; }
+    var source: ByteBuffer = default;
+    defer bytes_dispose(&source);
+    var target: ByteBuffer = default;
+    defer bytes_dispose(&target);
+    foreach (var name in &names) {
+        source.length = 0;
+        target.length = 0;
+        if !bytes_append(&source, from, strlen(from)) || !bytes_push(&source, b'/') || !bytes_append(&source, name, strlen(name))
+            || !bytes_push(&source, 0) || !bytes_append(&target, to, strlen(to)) || !bytes_push(&target, b'/')
+            || !bytes_append(&target, name, strlen(name)) || !bytes_push(&target, 0) {
+            out_of_memory();
+        }
+        var kind = file_status(source.data).kind;
+        if kind == FileKind.Directory {
+            if !tree_copy(source.data, target.data) { return false; }
+        } else if kind == FileKind.File {
+            var data: ByteBuffer = default;
+            defer bytes_dispose(&data);
+            if !file_read(source.data, &data) || !file_write(target.data, data.data, data.length) { return false; }
+        }
+    }
+    return true;
+}
+
+fn process_run(args: u8**, path: u8*): i32 {
+    var child: ChildProcess = default;
+    if !process_start(&child, args, path) || !process_wait(&child) { return -1; }
+    return child.status;
+}
+
+// The command-line tools accept up to 64 simultaneous jobs. Keep just the active
+// processes together. Each index names the original target, shader or test case.
+struct BuildJobs {
+    children: ChildProcess[64];
+    indices: usize[64];
+    count: usize;
+}
+
+fn job_start(jobs: BuildJobs*, index: usize, args: u8**, path: u8*, append: bool): void {
+    if jobs.count >= 64 { fail("too many child processes", null); }
+    var child = &jobs.children[jobs.count];
+    var ok = append ? process_start_append(child, args, path) : process_start(child, args, path);
+    if !ok { fail("cannot start ", args[0]); }
+    jobs.indices[jobs.count] = index;
+    jobs.count++;
+}
+
+fn job_wait(jobs: BuildJobs*, index: usize*): i32 {
+    var at = process_wait_any(&jobs.children[0], jobs.count);
+    if at >= jobs.count { fail("cannot wait for a child process", null); }
+    var status = jobs.children[at].status;
+    *index = jobs.indices[at];
+    jobs.count--;
+    if at < jobs.count {
+        jobs.children[at] = jobs.children[jobs.count];
+        jobs.indices[at] = jobs.indices[jobs.count];
+    }
+    jobs.children[jobs.count] = default;
+    return status;
+}
+
+// A file for the output of child processes, or -1.
+fn log_open(path: u8*): i64 { return platform_file_open(path, true); }
+fn log_close(file: i64): void { platform_file_close(file); }
+
+fn processor_count(): i32 { return platform_processors(); }
+
+// The command-line arguments after the program name.
+fn process_arguments(arguments: vector(u8*)*): void { platform_arguments(arguments); }
+
+fn milliseconds(): i64 { return platform_milliseconds(); }
+
+fn environment(name: u8*, fallback: u8*): u8* {
+    var value = platform_environment(name);
+    return value != null && *value != 0 ? value : fallback;
+}
+
+fn system_is_windows(): bool { return strcmp(platform_name(), "windows") == 0; }

@@ -1,0 +1,69 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The compute shader of the WebGPU converter (converters.tower), emitted as WGSL by
+// `tower src/browser/converter_shader.tower --project-root . --emit wgsl-module -o src/generated/converter_shader.tower`.
+// The color arithmetic is src/color/yuv.tower, which the CPU conversion (src/color/color.tower) uses
+// too, and the same function runs on the CPU, where the tests compare it with that conversion.
+//
+// The size and the matrix are overrides, set per pipeline. The buffer holds four bytes per number.
+import tower;
+import library.float_vectors;
+import library.vector_lanes;
+import library.graphics.shader_modules;
+import layout;
+import .color.yuv;
+
+// The picture, copied in with premultiplied alpha, so its colors are already blended with black.
+[texture(0, 0)] var image: Texture2D;
+// The frame, laid out as stride_of says.
+[storage(0, 1)] var yuv: u32*;
+
+[override] var WIDTH: u32;
+[override] var HEIGHT: u32;
+// Matrix of src/module/hme.tower.
+[override] var MATRIX: u32;
+
+// Past the end of the picture, the last column counts twice (see webgl_shader.tower).
+fn rgb(x: u32, y: u32): vec(i32, 3) {
+    return convert_lanes(vec(i32, 3), texture_load(&image, min(u32, x, WIDTH - 1), y, 0).rgb * 255.0 + 0.5);
+}
+
+fn luma(color: vec(i32, 3), row: vec(i32, 3)): u32 { return bits(u32, luma_of(color, row)); }
+
+fn chroma(sum: vec(i32, 3), row: vec(i32, 3)): u32 { return bits(u32, chroma_of(sum, row)); }
+
+// Each invocation converts 8x2 pixels: two words of luma in each of the two rows, and one word of each
+// plane of chroma. A workgroup covers 64x16 pixels.
+[compute(8, 8, 1)] fn convert_frame(invocation: ComputeInvocation): void {
+    var x = invocation.global_id.x * 8;
+    var y = invocation.global_id.y * 2;
+    if x >= WIDTH || y >= HEIGHT { return; }
+    var next = min(u32, y + 1, HEIGHT - 1); // The last row of an odd height counts twice.
+    var rows = color_rows(MATRIX);
+    var top: vec(u32, 2) = default;
+    var bottom: vec(u32, 2) = default;
+    var u: u32 = 0;
+    var v: u32 = 0;
+    for (var i: u32 = 0; i < 4; i++) {
+        var a = rgb(x + i * 2, y);
+        var b = rgb(x + i * 2 + 1, y);
+        var c = rgb(x + i * 2, next);
+        var d = rgb(x + i * 2 + 1, next);
+        var shift = i % 2 * 16;
+        var word = convert(usize, i / 2);
+        set_lane(&top, word, lane(top, word) | ((luma(a, rows.y) | (luma(b, rows.y) << 8)) << shift));
+        set_lane(&bottom, word, lane(bottom, word) | ((luma(c, rows.y) | (luma(d, rows.y) << 8)) << shift));
+        u |= chroma(a + b + c + d, rows.u) << (i * 8);
+        v |= chroma(a + b + c + d, rows.v) << (i * 8);
+    }
+    var stride = stride_of(WIDTH);
+    var at = (y * stride + x) / 4;
+    yuv[at] = top.x;
+    yuv[at + 1] = top.y;
+    var below = (next * stride + x) / 4;
+    yuv[below] = bottom.x;
+    yuv[below + 1] = bottom.y;
+    var chroma_at = stride * HEIGHT / 4 + invocation.global_id.y * (stride / 8) + invocation.global_id.x;
+    yuv[chroma_at] = u;
+    yuv[chroma_at + stride / 8 * chroma_rows_of(HEIGHT)] = v;
+}

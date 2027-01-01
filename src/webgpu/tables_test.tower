@@ -1,0 +1,47 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// tables.tower against recorded tables (reference_tables_test.tower), word for word, and the offsets in
+// layout.tower, which the shaders use, against the recorded ones.
+import tower;
+import library.testing;
+import library.js.testing;
+import tables;
+import deblocking;
+import layout;
+import reference_tables_test;
+
+fn recorded_tables_test(t: Test*): void {
+    var out = alloc(u32, TABLES_MAX_WORDS);
+    defer free(out);
+    var count = create_tables(out);
+    assert(count == REFERENCE_TABLE_WORDS, "the tables have another number of words");
+    var differences = 0;
+    for (var i: usize = 0; i < count; i++) {
+        if out[i] != REFERENCE_TABLES[i] { differences++; }
+    }
+    assert(differences == 0, "a word of the tables differs from the recorded one");
+}
+
+fn recorded_deblocking_test(t: Test*): void {
+    var words = alloc(u32, DEBLOCKING_MAX_WORDS);
+    defer free(words);
+    var rounds: u32 = 0;
+    assert(deblocking_table(words, &rounds) == REFERENCE_DEBLOCKING_WORDS, "the deblocking table has another length");
+    assert(rounds == REFERENCE_ROUNDS, "the number of rounds differs");
+    assert(rounds == DEBLOCKING_ROUNDS, "layout.tower's DEBLOCKING_ROUNDS differs");
+}
+
+fn recorded_offsets_test(t: Test*): void {
+    assert(TABLE_CHROMA_TOKEN == REFERENCE_OFFSETS[0], "TABLE_CHROMA_TOKEN");
+    assert(TABLE_ZEROS == REFERENCE_OFFSETS[1], "TABLE_ZEROS");
+    assert(TABLE_CHROMA_ZEROS == REFERENCE_OFFSETS[2], "TABLE_CHROMA_ZEROS");
+    assert(TABLE_RUNS == REFERENCE_OFFSETS[3], "TABLE_RUNS");
+    assert(TABLE_PATTERNS == REFERENCE_OFFSETS[4], "TABLE_PATTERNS");
+    assert(TABLE_DEBLOCKING == REFERENCE_OFFSETS[5], "TABLE_DEBLOCKING");
+}
+
+fn register(context: usize): void {
+    test("the tables are the recorded ones", recorded_tables_test, 0);
+    test("the deblocking table is the recorded one", recorded_deblocking_test, 0);
+    test("the offsets of layout.tower are the recorded ones", recorded_offsets_test, 0);
+}

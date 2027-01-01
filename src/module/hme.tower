@@ -1,0 +1,103 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The interface of the WebAssembly module: the values and records that all of its parts share. The
+// module needs no import from its host, so the same .wasm runs in browsers, Node, Deno, wasmtime, or
+// any other runtime.
+//
+// Each exported function (`export fn hme_*`) is described in the file that implements it:
+//   hme_encoder_*            src/module/encoder.tower   H.264: raw frames in, length-prefixed (AVCC)
+//                                                       access units out
+//   hme_muxer_*              src/mp4/muxer.tower        MP4: sample metadata in, box headers out
+//   hme_audio_*              src/audio/audio.tower      raw audio in, packets of AAC or Opus out
+//   hme_alloc, hme_free      src/module/memory.tower    byte arrays for the host
+// The exported functions take and return plain integers. The enums below convert to them wherever an
+// integer is expected, as in `format == Format.Bgra` and `return Status.ErrorArgument;`.
+import tower;
+import {simd128_enabled} from library.simd128;
+
+// What the functions that return a size return instead when they fail.
+enum Status: i32 {
+    Ok = 0,
+    ErrorArgument = -1,
+    ErrorMemory = -2,
+    ErrorEncode = -3
+}
+
+// Pixel layouts accepted by hme_encoder_encode. All are tightly packed.
+enum Format: u32 {
+    Rgba = 0,
+    Bgra = 1,
+    I420 = 2,
+    Nv12 = 3,
+    Rgb = 4,
+    Bgr = 5,
+    Count = 6
+}
+
+// Bytes per pixel, or 0 for the formats with separate planes.
+fn pixel_bytes(format: u32): u32 {
+    return format <= Format.Bgra ? 4 : format >= Format.Rgb ? 3 : 0;
+}
+
+enum Matrix: u32 {
+    Bt601 = 0,
+    Bt709 = 1
+}
+
+// The tracks of the MP4 muxer.
+enum Track: u32 {
+    Video = 0,
+    Audio = 1,
+    Count = 2
+}
+
+// A sample for hme_muxer_samples: a record of SampleRecordBytes bytes, of which the muxer reads its size (u32 at 4),
+// its flags (u32 at 8) and, with SampleFlag.Duration, its duration in seconds (f64 at 16). Bytes 0-3 and 12-15 are
+// the host's (the library keeps the handle of the sample's bytes there).
+var SampleRecordBytes: usize = 24;
+enum SampleFlag: u32 {
+    Key = 1,      // A key frame.
+    Duration = 2, // The record holds the sample's duration.
+    Audio = 4     // A sample of the audio track, not of the video track.
+}
+
+enum AudioCodec: u32 {
+    Aac = 0,
+    Opus = 1
+}
+
+// Sample formats accepted by hme_audio_add. Integers use the whole range of their type.
+enum SampleFormat: u32 {
+    U8 = 0,
+    S8 = 1,
+    S16 = 2,
+    S24 = 3, // 3 bytes
+    S32 = 4,
+    F32 = 5,
+    F64 = 6,
+    ALaw = 7,
+    ULaw = 8,
+    Count = 9
+}
+
+// For seekable files (hme_muxer_begin, the media, hme_muxer_end), hme_muxer_mdat_size finally patches
+// the 8 big-endian bytes at this offset of the file.
+var MdatSizeOffset: u32 = 40;
+
+// ---------------------------------------------------------------------------------------
+// Internal: not part of the interface.
+// ---------------------------------------------------------------------------------------
+
+// Three planes of 8-bit YUV 4:2:0; the two of chroma share their stride.
+struct Planes {
+    y: u8*;
+    u: u8*;
+    v: u8*;
+    y_stride: u32;
+    uv_stride: u32;
+}
+
+// The build of the module: true for simd.wasm (WebAssembly SIMD), false for scalar.wasm. The one switch for every
+// part of the module; code chooses with `comptime if HME_SIMD { ... } else { ... }`. Both give the same output, but
+// for resampled sound (src/audio/audio.tower). Tower answers at compile time for the selected target.
+var HME_SIMD: bool = simd128_enabled();

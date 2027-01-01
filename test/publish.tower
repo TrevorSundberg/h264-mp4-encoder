@@ -1,0 +1,62 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The publishing job downloads the tested package and this runner. It must
+// be able to check every entry point without a compiler or npm install.
+import tower;
+import library.js;
+import library.js.node;
+
+fn current_export(path: JsValue, banner: JsValue): bool {
+    if path.call1("includes", js_literal("*")).truthy() { return true; }
+    var options = js_object();
+    options.set_bool("throwIfNoEntry", false);
+    var info = js_fs().call2("lstatSync", path, options).must();
+    if info.is_undefined() || !info.call0("isFile").truthy() || info.get("size").number() == 0.0 { return false; }
+    // The legacy Node entry is a plain require alias. All other scripts carry the build version.
+    if path.equals("./embuild/dist/h264-mp4-encoder.node.js") { return true; }
+    if !path.call1("endsWith", js_literal(".js")).truthy() && !path.call1("endsWith", js_literal(".mjs")).truthy() { return true; }
+    var source = js_fs().call2("readFileSync", path, js_literal("utf8")).must();
+    return source.call1("startsWith", banner).truthy();
+}
+
+fn check_export(value: JsValue, banner: JsValue, missing: JsValue): void {
+    if value.is_string() {
+        if !current_export(value, banner) { missing.call1("add", value); }
+        return;
+    }
+    var entries = js_global("Object").call1("values", value);
+    if entries.failed() { js_rethrow(); }
+    for (var i: u32 = 0; i < entries.length(); i++) {
+        check_export(entries.at(i), banner, missing);
+    }
+}
+
+fn check_publication(): i32 {
+    var source = js_fs().call2("readFileSync", js_literal("package.json"), js_literal("utf8"));
+    var manifest = js_global("JSON").call1("parse", source);
+    if manifest.failed() { js_rethrow(); }
+    var version = manifest.get("version");
+    if !version.is_string() || !version.truthy() {
+        js_global("console").call1("error", js_literal("Missing package.json version"));
+        return 1;
+    }
+    // Only the release workflow supplies a tag. Local prepublish checks
+    // validate the same package without needing a Git checkout.
+    var tag = js_process_env("H264_PUBLISH_TAG");
+    if !tag.is_undefined() {
+        var wanted = js_literal("v").call1("concat", version).must();
+        if !tag.same(wanted) {
+            js_global("console").call3("error", js_literal("Release tag mismatch (required, received)"), wanted, tag);
+            return 1;
+        }
+    }
+    var fields: u8*[6] = {"main", "module", "types", "unpkg", "jsdelivr", "exports"};
+    var banner = js_literal("/*! h264-mp4-encoder ").call2("concat", version, js_literal(" | ")).must();
+    var missing = js_new0("Set");
+    for (var i: usize = 0; i < countof(fields); i++) { check_export(manifest.get(fields[i]), banner, missing); }
+    if js_pending() { js_rethrow(); }
+    if missing.get_u32("size") == 0 { return 0; }
+    var paths = js_global("Array").call1("from", missing).call1("join", js_literal(", "));
+    js_global("console").call2("error", js_literal("Run npm run build before publishing. Missing files, invalid entries, or stale scripts"), paths);
+    return 1;
+}

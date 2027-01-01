@@ -1,0 +1,197 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The defaults of both encoders and the checks of their settings. Settings are plain JavaScript objects that keep the
+// values the caller gave, so that messages print them with String(value) and every use converts them as JavaScript
+// does.
+import tower;
+import library.js;
+import js_helpers;
+import .module.hme;
+
+// The largest side whose motion vectors fit H.264's 16-bit quarter pixels.
+var MaxSide: u32 = 8176;
+// The most that H.264 allows in our encoder's profile. More is accepted, as in version 1, but makes no difference.
+var MaxKbps: u32 = 800000;
+
+// The settings of both encoders; setting_name gives their order.
+fn setting_count(): usize { return 11; }
+
+fn setting_name(index: usize): u8* {
+    match index {
+        0 => { return "width"; }
+        1 => { return "height"; }
+        2 => { return "frameRate"; }
+        3 => { return "kbps"; }
+        4 => { return "speed"; }
+        5 => { return "quantizationParameter"; }
+        6 => { return "groupOfPictures"; }
+        7 => { return "temporalDenoise"; }
+        8 => { return "desiredNaluBytes"; }
+        9 => { return "colorSpace"; }
+        10 => { return "onData"; }
+        _ => { return null; }
+    }
+}
+
+// A new object with the defaults, in the order of setting_name.
+fn settings_defaults(synchronous: bool): JsValue {
+    var settings = js_dictionary();
+    settings.set_number("width", 0.0);
+    settings.set_number("height", 0.0);
+    settings.set_number("frameRate", 30.0);
+    settings.set_number("kbps", 0.0);
+    settings.set_number("speed", 0.0);
+    settings.set_number("quantizationParameter", 33.0);
+    settings.set_number("groupOfPictures", 20.0);
+    settings.set_bool("temporalDenoise", false);
+    settings.set_number("desiredNaluBytes", 0.0);
+    settings.set_literal("colorSpace", "bt709");
+    settings.set("onData", js_null());
+    if synchronous {
+        settings.set_literal("outputFilename", "output.mp4");
+        settings.set_bool("debug", false);
+    }
+    return with_object_prototype(settings);
+}
+
+// The snapshot contains only settings whose first read was defined. Keep the second value verbatim.
+fn settings_copy_defined(target: JsValue, options: JsValue): JsValue {
+    for (var i: usize = 0; i < setting_count(); i++) {
+        var name = setting_name(i);
+        var value = options.get(name);
+        if value.failed() { return value; }
+        if options.has(name) && !target.set(name, value) { return js_failed(); }
+    }
+    return js_undefined();
+}
+
+// The settings object is onData's `this`, so once onData has been called the caller's code may change it directly.
+// Until then it changes only through the encoder's own setters, and what was read from it needs no reading again: each
+// encoder has a flag for it, which its container sets (Container.exposed) and its frame encoder reads
+// (FrameEncoder.exposed); without one, the settings never reach onData (a worker's copy).
+fn settings_exposed(exposed: bool*): bool { return exposed != null && *exposed; }
+
+// `${name} must be an integer from ${low} to ${high}, not ${String(value)}` unless Number.isInteger(value)
+// and it lies in [low, high].
+fn check_integer(settings: JsValue, name: u8*, low: i64, high: i64): JsValue {
+    var value = js_undefined();
+    return check_integer_value(settings, name, low, high, &value);
+}
+
+// The same, handing out the value that was checked.
+fn check_integer_value(settings: JsValue, name: u8*, low: i64, high: i64, out: JsValue*): JsValue {
+    var value = settings.get(name);
+    *out = value;
+    if value.failed() { return value; }
+    return check_integer_of(name, value, low, high);
+}
+
+fn check_integer_of(name: u8*, value: JsValue, low: i64, high: i64): JsValue {
+    if is_integer(value) {
+        var number = value.number();
+        if number >= convert(f64, low) && number <= convert(f64, high) { return js_undefined(); }
+    }
+    var text: Text = default;
+    defer text.dispose();
+    text.add(name);
+    text.add(" must be an integer from ");
+    text.add_integer(low);
+    text.add(" to ");
+    text.add_integer(high);
+    text.add(", not ");
+    text.add_value(value);
+    return js_throw(text.error(JsErrorKind.RangeError));
+}
+
+// Throws unless `value > 0 && value < Infinity`. Each comparison converts the value to a number (a valueOf runs
+// each time, a Symbol throws, a BigInt compares by its value), the second only if the first holds; a number
+// converts to itself, so it is converted once. On success `number` is the value if `is_number`.
+fn check_positive_number(name: u8*, value: JsValue, number: f64*, is_number: bool*): JsValue {
+    *is_number = value.type() == JsType.Number;
+    var compared: f64 = 0.0;
+    if !js_relational_number(value, &compared) { return js_failed(); }
+    if compared > 0.0 {
+        if !*is_number && !js_relational_number(value, &compared) { return js_failed(); }
+        if compared < js_infinity() {
+            *number = compared;
+            return js_undefined();
+        }
+    }
+    var text: Text = default;
+    defer text.dispose();
+    text.add(name);
+    text.add(" must be greater than 0, not ");
+    text.add_value(value);
+    return js_throw(text.error(JsErrorKind.RangeError));
+}
+
+fn check_positive(name: u8*, value: JsValue): JsValue {
+    var number: f64 = 0.0;
+    var is_number = false;
+    return check_positive_number(name, value, &number, &is_number);
+}
+
+// The settings that may differ from frame to frame, as they were checked (JavaScript values, not kept).
+struct RateValues {
+    frame_rate: JsValue;
+    kbps: JsValue;
+    speed: JsValue;
+    quantization_parameter: JsValue;
+    // The frame rate as a number, if it is one (else it is converted where it is used).
+    frame_rate_number: f64;
+    frame_rate_is_number: bool;
+}
+
+// Checks the settings that may change between frames, and hands them out as they were checked.
+fn check_rate_values(settings: JsValue, out: RateValues*): JsValue {
+    out.frame_rate = settings.get("frameRate");
+    if out.frame_rate.failed() { return out.frame_rate; }
+    var result = check_positive_number("frameRate", out.frame_rate, &out.frame_rate_number, &out.frame_rate_is_number);
+    if result.ok() { result = check_integer_value(settings, "kbps", 0, 2147483647, &out.kbps); }
+    if result.ok() { result = check_integer_value(settings, "speed", 0, 10, &out.speed); }
+    if result.ok() { result = check_integer_value(settings, "quantizationParameter", 10, 51, &out.quantization_parameter); }
+    return result;
+}
+
+// The same with the values at hand: frameRate, kbps, speed and quantizationParameter, in that order.
+fn check_rate_of(values: JsValue*, out: RateValues*): JsValue {
+    out.frame_rate = values[0];
+    out.kbps = values[1];
+    out.speed = values[2];
+    out.quantization_parameter = values[3];
+    var result = check_positive_number("frameRate", values[0], &out.frame_rate_number, &out.frame_rate_is_number);
+    if result.ok() { result = check_integer_of("kbps", values[1], 0, 2147483647); }
+    if result.ok() { result = check_integer_of("speed", values[2], 0, 10); }
+    if result.ok() { result = check_integer_of("quantizationParameter", values[3], 10, 51); }
+    return result;
+}
+
+// Checks the settings that may change between frames.
+fn check_rate(settings: JsValue): JsValue {
+    var values: RateValues = default;
+    return check_rate_values(settings, &values);
+}
+
+fn check_settings(settings: JsValue): JsValue {
+    var result = check_integer(settings, "width", 1, convert(i64, MaxSide));
+    if result.ok() { result = check_integer(settings, "height", 1, convert(i64, MaxSide)); }
+    if result.ok() { result = check_rate(settings); }
+    if result.ok() { result = check_integer(settings, "groupOfPictures", 0, 2147483647); }
+    if result.ok() { result = check_integer(settings, "desiredNaluBytes", 0, 2147483647); }
+    if result.failed() { return result; }
+    var color_space = settings.get("colorSpace");
+    if color_space.failed() { return color_space; }
+    if !color_space.equals("bt709") && !color_space.equals("bt601") {
+        return throw_with_value(JsErrorKind.RangeError, "colorSpace must be \"bt709\" or \"bt601\", not ", color_space, "");
+    }
+    return js_undefined();
+}
+
+fn check_duration(duration: JsValue): JsValue {
+    if duration.is_undefined() { return js_undefined(); }
+    return check_positive("duration", duration);
+}
+
+fn matrix_of(settings: JsValue): u32 {
+    return settings.get("colorSpace").equals("bt601") ? Matrix.Bt601 : Matrix.Bt709;
+}

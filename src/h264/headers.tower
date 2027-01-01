@@ -1,0 +1,169 @@
+// Sequence and picture parameter sets, and the slice header (7.3.2.1.1, 7.3.2.2 and 7.3.3 of the standard).
+//
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md). Based on minih264, see THIRD_PARTY_LICENSES.md.
+import tower;
+import types;
+import standard;
+import nal;
+import library.optimization;
+
+var log2_max_frame_num_minus4: i32 = 1;
+
+// Writes the sequence parameter set (SPS). Once per key frame, so it is compiled for size.
+[optimize(OptimizeSize)]
+fn encode_sps(enc: Encoder*): void {
+    // The smallest level that allows the frame size, the macroblock rate, the bitrate and the buffer (Table A-1)
+    var plim = &h264_levels[0];
+
+    while plim.level < 62 && (bits(u32, enc.frame.nmb) > plim.max_fs ||
+        bits(u32, enc.frame.nmbx*enc.frame.nmbx) > plim.max_fs*8 ||
+        bits(u32, enc.frame.nmby*enc.frame.nmby) > plim.max_fs*8 ||
+        enc.param.macroblocks_per_second > convert(f64, plim.max_mbps) ||
+        enc.param.vbv_size_bytes/125 > bits(i32, plim.max_br_kbits) ||
+        bits(u32, enc.frame.nmb*(enc.param.max_long_term_reference_frames + 1)) > plim.max_dpb)
+    {
+        plim++;
+    }
+
+    nal_start(enc, 103);    // 0x67
+    put_u(enc, 8, 66);      // profile_idc: Baseline
+    // Constrained Baseline: constraint_set0_flag (Baseline) + constraint_set1_flag (Main)
+    put_u(enc, 8, 192);     // 0xC0
+    put_u(enc, 8, plim.level);
+    put_ue(enc, enc.param.sps_id);
+
+    put_ue(enc, log2_max_frame_num_minus4);  // log2_max_frame_num_minus4
+    put_ue(enc, 2);  // pic_order_cnt_type
+    put_ue(enc, 1 + enc.param.max_long_term_reference_frames);  // num_ref_frames
+    put_u1(enc, 0);                                     // gaps_in_frame_num_value_allowed_flag
+    put_ue(enc, ((enc.param.width + 15) >> 4) - 1);     // pic_width_in_mbs_minus1
+    put_ue(enc, ((enc.param.height + 15) >> 4) - 1);    // pic_height_in_map_units_minus1
+    // frame_mbs_only_flag, direct_8x8_inference_flag, frame_cropping_flag
+    put_u(enc, 3, 6 + enc.frame.cropping_flag);
+    if enc.frame.cropping_flag != 0 {
+        put_ue(enc, 0);                                         // frame_crop_left_offset
+        put_ue(enc, (enc.frame.w - enc.param.width) >> 1);      // frame_crop_right_offset
+        put_ue(enc, 0);                                         // frame_crop_top_offset
+        put_ue(enc, (enc.frame.h - enc.param.height) >> 1);     // frame_crop_bottom_offset
+    }
+    // Signal the color space and that frames are never reordered
+    put_u1(enc, enc.param.vui_matrix != 0 ? 1 : 0);    // vui_parameters_present_flag
+    if enc.param.vui_matrix != 0 {
+        put_u1(enc, 0);                         // aspect_ratio_info_present_flag
+        put_u1(enc, 0);                         // overscan_info_present_flag
+        put_u1(enc, 1);                         // video_signal_type_present_flag
+        put_u(enc, 3, 5);                       // video_format: unspecified
+        put_u1(enc, 0);                         // video_full_range_flag
+        put_u1(enc, 1);                         // colour_description_present_flag
+        put_u(enc, 8, 1);                       // colour_primaries: BT.709, shared by sRGB
+        put_u(enc, 8, 13);                      // transfer_characteristics: sRGB, which is what a canvas holds
+        put_u(enc, 8, enc.param.vui_matrix);    // matrix_coefficients
+        put_u1(enc, 0);                         // chroma_loc_info_present_flag
+        put_u1(enc, 0);                         // timing_info_present_flag
+        put_u1(enc, 0);                         // nal_hrd_parameters_present_flag
+        put_u1(enc, 0);                         // vcl_hrd_parameters_present_flag
+        put_u1(enc, 0);                         // pic_struct_present_flag
+        put_u1(enc, 1);                         // bitstream_restriction_flag
+        put_u1(enc, 1);                         // motion_vectors_over_pic_boundaries_flag
+        put_ue(enc, 0);                         // max_bytes_per_pic_denom: unlimited
+        put_ue(enc, 0);                         // max_bits_per_mb_denom: unlimited
+        put_ue(enc, 15);                        // log2_max_mv_length_horizontal
+        put_ue(enc, 15);                        // log2_max_mv_length_vertical
+        put_ue(enc, 0);                         // max_num_reorder_frames
+        put_ue(enc, 1 + enc.param.max_long_term_reference_frames); // max_dec_frame_buffering
+    }
+    nal_end(enc);
+}
+
+// Writes the picture parameter set (PPS)
+[optimize(OptimizeSize)]
+fn encode_pps(enc: Encoder*, pps_id: i32): void {
+    nal_start(enc, 104);    // 0x68
+    put_ue(enc, enc.param.sps_id*4 + pps_id);  // pic_parameter_set_id
+    put_ue(enc, enc.param.sps_id);  // seq_parameter_set_id
+    put_u1(enc, 0);  // entropy_coding_mode_flag: CAVLC
+    put_u1(enc, 0);  // bottom_field_pic_order_in_frame_present_flag
+    put_ue(enc, 0);  // num_slice_groups_minus1
+    put_ue(enc, 0);  // num_ref_idx_l0_default_active_minus1
+    put_ue(enc, 0);  // num_ref_idx_l1_default_active_minus1
+    put_u1(enc, 0);  // weighted_pred_flag
+    put_u(enc, 2, 0); // weighted_bipred_idc
+    put_se(enc, enc.sps.pic_init_qp - 26);  // pic_init_qp_minus26
+    // The last five elements are constant, 1 1 1 0 0 in bits:
+    //   pic_init_qs_minus26 = 0, chroma_qp_index_offset = 0, deblocking_filter_control_present_flag = 1,
+    //   constrained_intra_pred_flag = 0, redundant_pic_cnt_present_flag = 0
+    put_u(enc, 5, 28);  // 0x1C
+    nal_end(enc);
+}
+
+// Starts a slice: writes the slice header
+// enc_type is always 0: other values are for scalable video, which this encoder does not write.
+[optimize(OptimizeSize)]
+fn encode_slice_header(enc: Encoder*, frame_type: i32, long_term_idx_use: i32, long_term_idx_update: i32, pps_id: i32,
+    enc_type: i32): void
+{
+    enc.slice.start_mb_num = enc.mb.num;
+    enc.mb.skip_run = 0;
+    fill(enc.i4x4mode, 255, convert(usize, (enc.frame.nmbx + 1)*4));
+    // Deblocking ignores slice borders, but has flags of its own
+    fill(enc.nnz, convert(u8, NNZ_NA), convert(usize, (enc.frame.nmbx + 1)*8));
+
+    if enc_type == 0 {
+        nal_start(enc, (frame_type == H264E_FRAME_TYPE_KEY ? 5 : 1) | (long_term_idx_update >= 0 ? 96 : 0));   // 0x60
+    }
+
+    put_ue(enc, enc.slice.start_mb_num);        // first_mb_in_slice
+    put_ue(enc, enc.slice.type);                // slice_type
+    put_ue(enc, pps_id);                        // pic_parameter_set_id
+    // frame_num
+    put_u(enc, 4 + log2_max_frame_num_minus4, enc.frame.num & ((1 << (log2_max_frame_num_minus4 + 4)) - 1));
+    if frame_type == H264E_FRAME_TYPE_KEY {
+        put_ue(enc, enc.next_idr_pic_id);       // idr_pic_id
+    }
+    if enc.slice.type == SLICE_TYPE_P {
+        var ref_pic_list_modification_flag_l0 = long_term_idx_use > 0 ? 1 : 0;
+        // num_ref_idx_active_override_flag, then ref_pic_list_modification(): ref_pic_list_modification_flag_l0
+        put_u(enc, 2, ref_pic_list_modification_flag_l0);
+        if ref_pic_list_modification_flag_l0 != 0 {
+            // Table 7-7
+            put_ue(enc, 2);     // the picture to predict from is a long-term one, of this number:
+            put_ue(enc, long_term_idx_use - 1); // long_term_pic_num
+            put_ue(enc, 3);     // end of the list
+        }
+    }
+
+    if long_term_idx_update >= 0 {
+        // dec_ref_pic_marking()
+        if frame_type == H264E_FRAME_TYPE_KEY {
+            // no_output_of_prior_pics_flag, long_term_reference_flag
+            put_u(enc, 2, enc.param.max_long_term_reference_frames > 0 ? 1 : 0);
+        } else {
+            var adaptive_ref_pic_marking_mode_flag = long_term_idx_update > 0 ? 1 : 0;
+            put_u1(enc, adaptive_ref_pic_marking_mode_flag);
+            if adaptive_ref_pic_marking_mode_flag != 0 {
+                // Table 7-9
+                if enc.short_term_used != 0 {
+                    put_ue(enc, 1);  // mark the short-term reference as unused
+                    put_ue(enc, 0);  // difference_of_pic_nums_minus1
+                }
+                if enc.lt_used[long_term_idx_update - 1] != 0 {
+                    put_ue(enc, 2);  // mark a long-term reference as unused
+                    put_ue(enc, long_term_idx_update - 1); // index
+                } else {
+                    put_ue(enc, 4);  // set the number of long-term references
+                    put_ue(enc, enc.param.max_long_term_reference_frames);    // [0,max-1]+1
+                }
+                put_ue(enc, 6);  // mark this picture as a long-term reference
+                put_ue(enc, long_term_idx_update - 1);   // index
+                put_ue(enc, 0);  // end of the list
+            }
+        }
+    }
+    put_se(enc, enc.rc.prev_qp - enc.sps.pic_init_qp);     // slice_qp_delta
+    put_ue(enc, enc.speed.disable_deblock);                // disable_deblocking_filter_idc
+
+    if enc.speed.disable_deblock != 1 {
+        // ALPHA_OFS and BETA_OFS are 0: slice_alpha_c0_offset_div2 and slice_beta_offset_div2 are SE(0)
+        put_u(enc, 2, 3);
+    }
+}

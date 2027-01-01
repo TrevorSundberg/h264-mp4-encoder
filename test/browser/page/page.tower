@@ -1,0 +1,51 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import library.js_async;
+import helpers;
+import gpu_helpers;
+import suite_page;
+import gpu_page;
+import webcodecs_page;
+import webgpu_page;
+
+// The tests' module in the test pages (page.wasm; the shaders test has page_shaders.wasm of its
+// own). page/tower.mjs instantiates it and calls page_functions, whose result the pages keep as
+// `tower`: the test drivers run `tower.NAME(argument)` with page.evaluate. Each function is a
+// fiber, so it can wait for promises.
+
+// Object.assign(scene, settings) for the parts a test sets: width, height and frames.
+fn scene_set(context: usize, settings: JsValue): JsValue {
+    if settings.has("width") { scene.width = settings.get_i32("width"); }
+    if settings.has("height") { scene.height = settings.get_i32("height"); }
+    if settings.has("frames") { scene.frames = settings.get_i32("frames"); }
+    return js_undefined();
+}
+
+// Whether the browser draws without a graphics card, as on the machines that run GitHub's workflows.
+fn draws_in_software(context: usize, argument: JsValue): JsValue {
+    var gl = js_global("document").call1("createElement", js_literal("canvas")).call1("getContext", js_literal("webgl"));
+    if gl.is_nullish() { return js_bool(true); }
+    var info = gl.call1("getExtension", js_literal("WEBGL_debug_renderer_info"));
+    var name = info.truthy() ? info.get("UNMASKED_RENDERER_WEBGL") : gl.get("RENDERER");
+    var renderer = gl.call1("getParameter", name);
+    var software = js_new2("RegExp", js_literal("swiftshader|llvmpipe|software|basic render"), js_literal("i"));
+    return software.call1("test", renderer);
+}
+
+fn add(functions: JsValue, name: u8*, body: function(JsValue, usize, JsValue)): void {
+    functions.set(name, js_async_function(body, 0));
+}
+
+export fn page_functions(options: u32): u32 {
+    services.load = js_value(options).get("load").keep();
+    var functions = js_object();
+    add(functions, "scene_set", scene_set);
+    add(functions, "draws_in_software", draws_in_software);
+    suite_page_functions(functions);
+    gpu_page_functions(functions);
+    webcodecs_page_functions(functions);
+    webgpu_page_functions(functions);
+    return functions.handle;
+}

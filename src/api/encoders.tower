@@ -1,0 +1,136 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The encoders of the realm. The realm instance keeps the state of every encoder of its JavaScript realm, so that a
+// page has one glue memory however many encoders it makes: WebKit gives a process only about nine fast WebAssembly
+// memories, and code that runs in any memory after those is bounds-checked and slow (docs/architecture.md).
+//
+// An encoder's JavaScript functions (its methods, accessors and callbacks) carry an id, never a pointer. The id names a
+// slot here, and the slot's generation tells the encoder that made the function from a later one in the same slot, so a
+// callback that comes late finds nothing instead of freed memory. The workers have ids for the same reason
+// (thread.tower).
+//
+// The engine of a worker encoder is freed when its work has ended (worker_encoder_engine.tower). A synchronous encoder
+// is freed by delete(), or once nobody can call it any more (the realm's FinalizationRegistry).
+import tower;
+import library.js;
+import library.vector;
+import js_helpers;
+
+// A context: the slot's number from 1 (16 bits), its generation (11 bits), and a small number that the function
+// gives it (5 bits: which method or property).
+var SmallBits: u32 = 5;
+var GenerationBits: u32 = 11;
+var SlotLimit: u32 = 65535;
+
+struct EncoderSlot {
+    generation: u32;
+    // The encoder's state; 0 while the slot is free.
+    state: usize;
+    // What frees the state once its object has been collected (encoder_watch).
+    collect: function(void, usize);
+}
+
+struct Encoders {
+    slots: vector(EncoderSlot);
+    // Numbers of free slots.
+    free: vector(u32);
+    // The realm's FinalizationRegistry (permanent); undefined before the first object, null where the realm has none.
+    registry: JsValue;
+}
+
+fn new_encoders(): Encoders* {
+    var encoders = alloc(Encoders, 1);
+    *encoders = default;
+    vector_init(EncoderSlot, &encoders.slots);
+    vector_init(u32, &encoders.free);
+    encoders.registry = js_undefined();
+    return encoders;
+}
+
+fn encoders(): Encoders* { return comptime(new_encoders()); }
+
+fn generation_mask(): u32 { return (1 << GenerationBits) - 1; }
+
+// A slot for `state`: the encoder's id, or 0 if there is no slot left.
+fn encoder_open(state: usize): u32 {
+    var encoders = encoders();
+    var number: u32 = 0;
+    if encoders.free.length != 0 {
+        encoders.free.length--;
+        number = encoders.free.data[encoders.free.length];
+    } else {
+        if encoders.slots.length >= convert(usize, SlotLimit) { return 0; }
+        var slot: EncoderSlot = default;
+        if !vector_push(&encoders.slots, slot) { return 0; }
+        number = convert(u32, encoders.slots.length);
+    }
+    var slot = &encoders.slots.data[number - 1];
+    slot.state = state;
+    return number << GenerationBits | slot.generation;
+}
+
+// The context of a function of encoder `id` that knows `small` (below 32).
+fn encoder_context(id: u32, small: u32): usize { return convert(usize, id << SmallBits | small); }
+
+// The small number of a context.
+fn context_small(context: usize): u32 { return convert(u32, context) & ((1 << SmallBits) - 1); }
+
+// The encoder of a context.
+fn context_id(context: usize): u32 { return convert(u32, context) >> SmallBits; }
+
+fn encoder_slot(id: u32): EncoderSlot* {
+    var number = id >> GenerationBits;
+    var encoders = encoders();
+    if number == 0 || convert(usize, number) > encoders.slots.length { return null; }
+    var slot = &encoders.slots.data[number - 1];
+    if slot.state == 0 || slot.generation != (id & generation_mask()) { return null; }
+    return slot;
+}
+
+// The state of encoder `id`; 0 once it has been freed.
+fn encoder_state(id: u32): usize {
+    var slot = encoder_slot(id);
+    return slot == null ? 0 : slot.state;
+}
+
+// Frees the slot of `id` (not the state): the functions that still carry the id find nothing from now on.
+fn encoder_close(id: u32): void {
+    var slot = encoder_slot(id);
+    if slot == null { return; }
+    slot.state = 0;
+    // The caller may keep such a function forever, so an id never comes back: after its last generation, a slot stays
+    // empty.
+    if slot.generation == generation_mask() { return; }
+    slot.generation++;
+    vector_push(&encoders().free, id >> GenerationBits);
+}
+
+// Has `collect(state)` free encoder `id` once `object` has been collected. Where the realm has no
+// FinalizationRegistry, the encoder lives as long as the realm.
+fn encoder_watch(object: JsValue, id: u32, collect: function(void, usize)): void {
+    var slot = encoder_slot(id);
+    if slot == null { return; }
+    slot.collect = collect;
+    var encoders = encoders();
+    if encoders.registry.is_undefined() {
+        var type = js_global("FinalizationRegistry");
+        encoders.registry = type.is_function() ? js_new1("FinalizationRegistry", js_function(encoder_collected, 0)).permanent() : js_null();
+        js_exception();
+    }
+    if encoders.registry.is_nullish() { return; }
+    encoders.registry.call2("register", object, js_number(convert(f64, id)));
+    js_exception();
+}
+
+// The FinalizationRegistry's callback: the object of encoder `held` has been collected.
+fn encoder_collected(context: usize, held: JsValue): JsValue {
+    var id = js_to_uint32(held.number());
+    var slot = encoder_slot(id);
+    if slot == null { return js_undefined(); }
+    var state = slot.state;
+    var collect = slot.collect;
+    encoder_close(id);
+    collect(state);
+    js_exception();
+    return js_undefined();
+}

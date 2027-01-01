@@ -1,0 +1,182 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// A heap for tests. Every allocation sits between guard zones and is filled with a known byte, and
+// any of them can be made to fail.
+//
+// Tower code allocates with alloc, realloc and free, which call the runtime's tower_allocate, tower_reallocate
+// and tower_deallocate, so a test program is linked with
+// `--wrap=tower_allocate --wrap=tower_reallocate --wrap=tower_deallocate`: the linker then sends every call
+// to the __wrap_ functions below, which reach the runtime's own allocator as __real_.
+//
+// With a sanitizer, the guard zones must not even be read, and new memory has no value yet. A sanitizer build of
+// the tests (scripts/sanitize.tower) sets one of the two switches below.
+import tower;
+import {text_length} from library.byte_span;
+import library.platform;
+import library.decimal_text;
+
+extern fn __real_tower_allocate(count: usize, size: usize): u8*;
+extern fn __real_tower_deallocate(pointer: u8*): void;
+
+// Built with clang's AddressSanitizer: the guard zones are poisoned while a block is alive.
+var GuardAddressSanitizer: bool = false;
+// Built with clang's MemorySanitizer: a new block has no value, whatever heap_fill wrote into it.
+var GuardMemorySanitizer: bool = false;
+extern fn __asan_poison_memory_region(at: u8*, size: usize): void;
+extern fn __asan_unpoison_memory_region(at: u8*, size: usize): void;
+extern fn __msan_allocated_memory(at: u8*, size: usize): void;
+
+fn forbid(at: u8*, size: usize): void {
+    comptime if GuardAddressSanitizer {
+        __asan_poison_memory_region(at, size);
+    }
+}
+
+fn allow(at: u8*, size: usize): void {
+    comptime if GuardAddressSanitizer {
+        __asan_unpoison_memory_region(at, size);
+    }
+}
+
+fn forget(at: u8*, size: usize): void {
+    comptime if GuardMemorySanitizer {
+        __msan_allocated_memory(at, size);
+    }
+}
+
+var heap_fill: u8 = 0;
+var failures: i32 = 0;
+var live: usize = 0;
+var allocations: usize = 0;
+var fail_at: usize = 0; // fail_at counts from 1; 0 never fails.
+
+var Guard: usize = 64;
+var GuardByte: u8 = 0xCB;
+// Every block starts at a multiple of this, as malloc's do.
+var BlockAlignment: usize = 16;
+
+fn write_text(text: u8*): void {
+    platform_write(1, text, text_length(text));
+}
+
+fn write_signed(value: i64): void {
+    var digits: u8[24] = default;
+    platform_write(1, &digits[0], decimal_signed(&digits[0], value));
+}
+
+fn same_text(left: u8*, right: u8*): bool {
+    for (var i: usize = 0; left[i] == right[i]; i++) {
+        if left[i] == 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The names of the checks that failed so far.
+var seen: u8*[64] = default;
+
+// Reports the first failure of each check, with a number that helps to find the case.
+fn check(name: u8*, ok: bool, detail: i64): void {
+    if ok {
+        return;
+    }
+    failures += 1;
+    for (var i = 0 .. countof(seen)) {
+        if seen[i] != null && same_text(seen[i], name) {
+            return;
+        }
+        if seen[i] == null {
+            seen[i] = name;
+            write_text("FAIL ");
+            write_text(name);
+            write_text(" (");
+            write_signed(detail);
+            write_text(")\n");
+            return;
+        }
+    }
+}
+
+// Where a block keeps the start of its real allocation and its size.
+fn header(block: u8*): usize* {
+    return bits(usize*, block - Guard - 2 * sizeof(usize));
+}
+
+// Layout: [real pointer, size] [guard] [block] [guard]
+fn guarded(align: usize, size: usize): u8* {
+    allocations += 1;
+    if allocations == fail_at || size > maxof(usize) - align - 2 * Guard - 2 * sizeof(usize) {
+        return null;
+    }
+    var real = __real_tower_allocate(size + align + 2 * Guard + 2 * sizeof(usize), 1);
+    if real == null {
+        return null;
+    }
+    var block = bits(u8*, (bits(usize, real) + 2 * sizeof(usize) + Guard + align - 1) & ~(align - 1));
+    var at = header(block);
+    at[0] = bits(usize, real);
+    at[1] = size;
+    fill(block - Guard, GuardByte, Guard);
+    fill(block, heap_fill, size);
+    fill(block + size, GuardByte, Guard);
+    forbid(block - Guard - 2 * sizeof(usize), Guard + 2 * sizeof(usize));
+    forbid(block + size, Guard);
+    forget(block, size);
+    live += 1;
+    return block;
+}
+
+fn guarded_size(block: u8*): usize {
+    allow(block - Guard - 2 * sizeof(usize), Guard + 2 * sizeof(usize));
+    var size = header(block)[1];
+    allow(block + size, Guard);
+    for (var i: usize = 0; i < Guard; i++) {
+        check("guard zone", (block - Guard)[i] == GuardByte && (block + size)[i] == GuardByte, convert(i64, size));
+    }
+    return size;
+}
+
+fn guarded_free(pointer: u8*): void {
+    if pointer != null {
+        guarded_size(pointer);
+        var real = bits(u8*, header(pointer)[0]);
+        live -= 1;
+        __real_tower_deallocate(real);
+    }
+}
+
+fn guarded_realloc(pointer: u8*, size: usize): u8* {
+    var block = guarded(BlockAlignment, size);
+    if block != null && pointer != null {
+        var old = guarded_size(pointer);
+        copy(block, pointer, old < size ? old : size);
+        guarded_free(pointer);
+    }
+    return block;
+}
+
+// alloc(T, count). An overflowing size fails, as in the runtime.
+export fn __wrap_tower_allocate(count: usize, size: usize): u8* {
+    if size != 0 && count > maxof(usize) / size {
+        return null;
+    }
+    return guarded(BlockAlignment, count * size);
+}
+
+// realloc(T, pointer, count). A null pointer allocates; a size of zero frees and returns null, as in the runtime.
+export fn __wrap_tower_reallocate(pointer: u8*, count: usize, size: usize): u8* {
+    if size != 0 && count > maxof(usize) / size {
+        return null;
+    }
+    if count * size == 0 && pointer != null {
+        guarded_free(pointer);
+        return null;
+    }
+    return guarded_realloc(pointer, count * size);
+}
+
+// free(pointer)
+export fn __wrap_tower_deallocate(pointer: u8*): void {
+    guarded_free(pointer);
+}

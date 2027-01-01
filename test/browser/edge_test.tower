@@ -1,0 +1,11 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import library.js_async;
+import library.js.testing;
+import suite;
+
+fn register(): void { run_suite("edge"); }
+
+export fn test_main(host: u32): u32 { return run_test_file(host, register); }

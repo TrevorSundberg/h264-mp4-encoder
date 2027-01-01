@@ -1,0 +1,1255 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Encodes with the browser's own H.264 encoder (WebCodecs), inside our worker. What browsers
+// claim cannot be relied on, so this checks what comes out. Seen in Chrome 159 and Firefox 162:
+//  - RGB becomes BT.601, or full range, without the stream saying so. We only pass labeled I420.
+//  - Hardware encoders in Chromium stop forever, without an error, if anything follows a flush,
+//    and configure() flushes. So an encoder is flushed once, at its end, and never reconfigured.
+//  - Firefox reorders frames in the High profile, unless it is asked for temporal layers.
+//  - Firefox accepts the quantizer mode and then ignores the quantizer.
+//  - Firefox holds back 16 frames until the flush, so waiting for output may take forever.
+//  - Firefox ignores the layout of a VideoFrame's planes, which shears the picture.
+//  - With temporal layers, Firefox delays a key frame until the next multiple of 4 frames.
+//
+// The asynchronous functions are promise continuations, each with a record of its state as the context word. Records
+// that a late callback of a closed encoder, a timer or a flush may still reach are never freed; they are small, and
+// each one belongs to an encoder change or a probe, not to a frame.
+import tower;
+import library.js;
+import library.js.timers;
+import library.bytes;
+import library.bytes_types;
+import library.vector;
+import .api.js_helpers;
+import .api.avc;
+import .api.native;
+import .api.settings;
+import library.float_math;
+
+/** Seconds without any progress after which the encoder counts as stuck. */
+var Patience: i32 = 10;
+/** Frames submitted to the encoder that it has not begun to encode. */
+fn max_waiting(): f64 { return 4.0; }
+fn max_held_bytes(): f64 { return 536870912.0; }
+/** Milliseconds after which no further encoder is tried. */
+fn max_search(): f64 { return 15000.0; }
+/** Larger videos are measured at a part of their size. The time is in proportion, but starting takes a second in 4K. */
+fn max_timed_pixels(): f64 { return 1280.0 * 736.0; }
+
+/** One frame in the core's memory, as hme_encoder_store (src/module/encoder.tower) lays it out. */
+struct StoredFrame {
+    index: f64;
+    /** Set on the first frame of a group. */
+    has_group: bool;
+    group: f64;
+    /**
+     * { speed, quantizationParameter, kbps, frameRate } of the "frame" message, for the browser's encoder, which reads
+     * its own values. Kept; whoever holds the frame releases it. Undefined for a frame that the browser does not get.
+     */
+    rate: JsValue;
+    /** The numbers of that rate. */
+    speed: f64;
+    quantization: f64;
+    kbps: f64;
+    frame_rate: f64;
+    /** The hme_alloc block in the worker's core instance. */
+    stored: u32;
+}
+
+struct BrowserPacket {
+    index: f64;
+    data: JsValue;
+    is_key: bool;
+    /** { sps, pps } with key frames, undefined otherwise. */
+    sets: JsValue;
+}
+
+// ---------------------------------------------------------------------------------------
+// Settings for the browser's encoder
+// ---------------------------------------------------------------------------------------
+
+/** Level number, macroblocks per second, macroblocks per frame, and kbps in the High profile. */
+struct Level {
+    number: f64;
+    per_second: f64;
+    per_frame: f64;
+    most: f64;
+}
+
+fn make_levels(): Level* {
+    var source: Level[12] = {
+        {30, 40500, 1620, 12500}, {31, 108000, 3600, 17500}, {32, 216000, 5120, 25000}, {40, 245760, 8192, 25000}, {41, 245760, 8192, 62500},
+        {42, 522240, 8704, 62500}, {50, 589824, 22080, 168750}, {51, 983040, 36864, 300000}, {52, 2073600, 36864, 300000}, {60, 4177920, 139264, 300000},
+        {61, 8355840, 139264, 600000}, {62, 16711680, 139264, 1000000},
+    };
+    var levels = alloc(Level, 12);
+    copy(bits(u8*, levels), bits(u8*, &source[0]), 12 * sizeof(Level));
+    return levels;
+}
+
+fn level_table(): Level* { return comptime(make_levels()); }
+
+fn level_for(width: f64, height: f64, frame_rate: f64, kbps: f64): f64 {
+    var levels = level_table();
+    var columns = js_ceil(width / 16.0);
+    var rows = js_ceil(height / 16.0);
+    var larger = js_max(columns, rows);
+    for (var i: usize = 0; i < 12; i++) {
+        var level = levels[i];
+        if columns * rows <= level.per_frame && larger * larger <= level.per_frame * 8.0
+            && columns * rows * frame_rate <= level.per_second && kbps <= level.most {
+            return level.number;
+        }
+    }
+    return levels[11].number;
+}
+
+/**
+ * About the bitrate at which `quantizationParameter` ends up, for encoders without constant
+ * quality. It doubles every 6 steps, as the quantizer does, and small videos need more per pixel.
+ */
+fn estimate_kbps(width: f64, height: f64, frame_rate: f64, quantization: f64): f64 {
+    var pixels = width * height;
+    return js_max(20.0, (pixels * frame_rate * 0.045 * js_pow(2073600.0 / pixels, 0.25) * js_pow(2.0, (33.0 - quantization) / 6.0)) / 1000.0);
+}
+
+/** Appends a level number in hexadecimal digits, in upper case. */
+fn add_hex(text: Text*, value: f64): void {
+    var number = convert(u32, value);
+    var digits: u8[8] = default;
+    var count: usize = 0;
+    loop {
+        var digit = number & 15;
+        digits[count] = convert(u8, digit < 10 ? 48 + digit : 55 + digit);
+        count++;
+        number = number >> 4;
+        if number == 0 { break; }
+    }
+    var reversed: u8[9] = default;
+    for (var i: usize = 0; i < count; i++) { reversed[i] = digits[count - 1 - i]; }
+    text.add(&reversed[0]);
+}
+
+/** The VideoEncoderConfig of a choice for these settings and this rate. */
+fn config_for(choice: JsValue, settings: JsValue, rate: JsValue): JsValue {
+    var width = settings.get("width");
+    var height = settings.get("height");
+    var rate_kbps = rate.get("kbps");
+    var is_constant_quality = choice.get("quantizer").truthy() && !rate_kbps.truthy();
+    var wanted = rate_kbps.truthy() ? rate_kbps.number()
+        : js_round(estimate_kbps(width.number(), height.number(), rate.get_number("frameRate"), rate.get_number("quantizationParameter")));
+    var kbps = js_min(convert(f64, MaxKbps), wanted);
+    var config = js_object();
+    // Everything of the choice but its profile and whether it has a quantizer.
+    var keys = choice.keys();
+    var count = keys.length();
+    for (var i: u32 = 0; i < count; i++) {
+        var key = keys.at(i);
+        if key.equals("profile") || key.equals("quantizer") { continue; }
+        config.set_key(key, choice.get_key(key));
+    }
+    var codec: Text = default;
+    defer codec.dispose();
+    codec.add("avc1.");
+    codec.add_value(choice.get("profile"));
+    add_hex(&codec, level_for(width.number(), height.number(), rate.get_number("frameRate"), is_constant_quality ? 0.0 : kbps));
+    config.put("codec", codec.string());
+    config.set("width", width);
+    config.set("height", height);
+    config.set("framerate", rate.get("frameRate"));
+    var avc = js_object();
+    avc.set_literal("format", "avc");
+    config.put("avc", avc);
+    // Constant is closer to the target on hardware, but Firefox is further from it with layers.
+    if is_constant_quality {
+        config.set_literal("bitrateMode", "quantizer");
+    } else {
+        config.set_number("bitrate", kbps * 1000.0);
+        config.set_literal("bitrateMode", choice.get("scalabilityMode").truthy() ? "variable" : "constant");
+    }
+    if js_pending() { return js_failed(); }
+    return config;
+}
+
+/** How the frames are labeled: limited range, with the matrix of the settings. */
+fn label_of(settings: JsValue): JsValue {
+    var label = js_object();
+    label.set_literal("matrix", settings.get("colorSpace").equals("bt601") ? "smpte170m" : "bt709");
+    label.set_literal("primaries", "bt709");
+    label.set_literal("transfer", "iec61966-2-1");
+    label.set_bool("fullRange", false);
+    return label;
+}
+
+/** A copy of the settings with even sides: the size of the video for frames of any size. */
+fn even_settings(settings: JsValue): JsValue {
+    var even = js_global("Object").call2("assign", js_object(), settings);
+    var width = settings.get_number("width");
+    var height = settings.get_number("height");
+    even.set_number("width", width + convert(f64, to_i32(width) & 1));
+    even.set_number("height", height + convert(f64, to_i32(height) & 1));
+    return even;
+}
+
+// ---------------------------------------------------------------------------------------
+// Waiting
+// ---------------------------------------------------------------------------------------
+
+/** Waits for conditions, and gives up when nothing has happened for too long. */
+struct Waiter {
+    on_stuck: function(void, usize);
+    stuck_context: usize;
+    idle: i32;
+    /** Set while until() waits for `condition`. */
+    checking: bool;
+    condition: function(bool, usize);
+    condition_context: usize;
+    resolve: JsValue;
+    timer: JsValue;
+}
+
+fn waiter_init(waiter: Waiter*, on_stuck: function(void, usize), context: usize): void {
+    *waiter = default;
+    waiter.on_stuck = on_stuck;
+    waiter.stuck_context = context;
+    waiter.resolve = js_undefined();
+    waiter.timer = js_undefined();
+}
+
+fn Waiter_check(waiter: Waiter*): void {
+    if !waiter.checking { return; }
+    if !waiter.condition(waiter.condition_context) { return; }
+    js_clear_interval(waiter.timer);
+    waiter.timer.release();
+    waiter.timer = js_undefined();
+    waiter.checking = false;
+    var resolve = waiter.resolve;
+    waiter.resolve = js_undefined();
+    resolve.invoke0();
+    resolve.release();
+}
+
+fn Waiter_progress(waiter: Waiter*): void {
+    waiter.idle = 0;
+    waiter.check();
+}
+
+fn waiter_tick(context: usize, value: JsValue): JsValue {
+    var waiter = bits(Waiter*, context);
+    waiter.idle++;
+    if waiter.idle > Patience {
+        waiter.on_stuck(waiter.stuck_context);
+    } else {
+        waiter.check();
+    }
+    return js_undefined();
+}
+
+/**
+ * Resolves once `condition(context)` holds. It is checked at every progress() and once a second; the
+ * seconds are counted instead of read from a clock, which would go on while the computer sleeps.
+ */
+fn Waiter_until(waiter: Waiter*, condition: function(bool, usize), context: usize): JsValue {
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var promise = js_promise(&resolve, &reject);
+    waiter.idle = 0;
+    waiter.timer = js_set_interval(js_function(waiter_tick, bits(usize, waiter)), 1000.0).keep();
+    waiter.condition = condition;
+    waiter.condition_context = context;
+    waiter.resolve = resolve.keep();
+    waiter.checking = true;
+    waiter.check();
+    return promise;
+}
+
+// ---------------------------------------------------------------------------------------
+// Reading the chunks of one VideoEncoder
+// ---------------------------------------------------------------------------------------
+
+/** Turns the chunks of one VideoEncoder into packets, and throws if one is not as it should be. */
+struct Reader {
+    /** The parameter sets of the last description, { sps, pps } (kept), or undefined. */
+    sets: JsValue;
+    width: u32;
+    height: u32;
+    matrix: u32;
+    /** Work areas, kept from chunk to chunk: the description, its sets, the labeled SPS, a chunk and its slices. */
+    record: ByteBuffer;
+    sps: ByteBuffer;
+    pps: ByteBuffer;
+    labeled: ByteBuffer;
+    unit: ByteBuffer;
+    data: ByteBuffer;
+}
+
+fn reader_init(reader: Reader*, settings: JsValue): void {
+    *reader = default;
+    reader.sets = js_undefined();
+    reader.width = settings.get_u32("width");
+    reader.height = settings.get_u32("height");
+    reader.matrix = matrix_of(settings);
+}
+
+fn Reader_dispose(reader: Reader*): void {
+    reader.sets.release();
+    reader.sets = js_undefined();
+    bytes_dispose(&reader.record);
+    bytes_dispose(&reader.sps);
+    bytes_dispose(&reader.pps);
+    bytes_dispose(&reader.labeled);
+    bytes_dispose(&reader.unit);
+    bytes_dispose(&reader.data);
+}
+
+/** New parameter sets from the description of a decoderConfig; failed if they are not right. */
+fn Reader_describe(reader: Reader*, description: JsValue, color_space: JsValue): JsValue {
+    var full_range = get_optional(color_space, "fullRange");
+    if full_range.failed() { return full_range; }
+    if full_range.truthy() { return js_throw_error(JsErrorKind.Error, "The browser's encoder changed the range of the colors"); }
+    reader.record.length = 0;
+    reader.sps.length = 0;
+    reader.pps.length = 0;
+    reader.labeled.length = 0;
+    if !description.bytes_into(&reader.record) {
+        if js_pending() { return js_failed(); }
+        return out_of_memory();
+    }
+    var described = avc_read_description(reader.record.data, reader.record.length, &reader.sps, &reader.pps);
+    if described.failed() { return described; }
+    var label = avc_label_sps(reader.sps.data, reader.sps.length, reader.width, reader.height, reader.matrix, &reader.labeled);
+    if label.failed() { return label; }
+    var next = js_object();
+    next.put("sps", js_bytes(reader.labeled.data, reader.labeled.length));
+    next.put("pps", js_bytes(reader.pps.data, reader.pps.length));
+    reader.sets.release();
+    reader.sets = next.keep();
+    return js_undefined();
+}
+
+/** The data of the packet (a Uint8Array), and whether it is a key frame with which sets; failed if it is not right. */
+fn Reader_read(reader: Reader*, chunk: JsValue, metadata: JsValue, is_key: bool*, sets: JsValue*): JsValue {
+    var config = get_optional(metadata, "decoderConfig");
+    var description = get_optional(config, "description");
+    var color_space = get_optional(config, "colorSpace");
+    if description.failed() || color_space.failed() { return js_failed(); }
+    if description.truthy() {
+        var described = reader.describe(description, color_space);
+        if described.failed() { return described; }
+    }
+    var length = convert(usize, chunk.get_u32("byteLength"));
+    reader.unit.length = 0;
+    reader.data.length = 0;
+    if !bytes_reserve(&reader.unit, length) { return out_of_memory(); }
+    if chunk.call1("copyTo", js_bytes_view(reader.unit.data, length)).failed() { return js_failed(); }
+    var key = false;
+    var kept = avc_keep_slices(reader.unit.data, length, &reader.data, &key);
+    if kept.failed() { return kept; }
+    if reader.sets.is_undefined() { return js_throw_error(JsErrorKind.Error, "The browser's encoder returned no description"); }
+    *is_key = key;
+    *sets = key ? reader.sets : js_undefined();
+    return js_bytes(reader.data.data, reader.data.length);
+}
+
+// ---------------------------------------------------------------------------------------
+// The browser's encoder for a video
+// ---------------------------------------------------------------------------------------
+
+/** A frame that was submitted, with its time in the encoder's clock. */
+struct Held {
+    frame: StoredFrame;
+    time: f64;
+    duration: f64;
+}
+
+/** One VideoEncoder of a BrowserEncoder; a new target needs a new one. */
+struct Session {
+    browser: BrowserEncoder*;
+    reader: Reader;
+}
+
+struct BrowserEncoder {
+    /** The core instance of the stored frames. */
+    native: Native*;
+    choice: JsValue;
+    /** As stored frames are: with even sides. */
+    settings: JsValue;
+    width: usize;
+    height: usize;
+    group_of_pictures: f64;
+    stride: usize;
+    pixels: usize;
+    max_held: f64;
+    color_space: JsValue;
+    /** Gets every packet, in order. A failed result fails the encoder. */
+    on_packet: function(JsValue, usize, BrowserPacket*);
+    /** Gets all frames that were not put out, in order, if `keep` is set, and owns them then. */
+    on_failure: function(void, usize, JsValue, StoredFrame*, usize);
+    context: usize;
+    /** Keep every frame until it was put out, so that another encoder can take over. */
+    keep: bool;
+    encoder: JsValue;
+    /** The session of `encoder`, or null. */
+    session: Session*;
+    uses_quantizer: bool;
+    /** What the encoder was configured for; it cannot change. */
+    target: JsValue;
+    time: f64;
+    failed: bool;
+    flushed: bool;
+    /** The frames in the encoder, from held_head on. */
+    held: vector(Held);
+    held_head: usize;
+    waiter: Waiter;
+    /** A frame of the core's memory, packed here without the padding of its rows if the stride is not the width. */
+    packed: u8*;
+}
+
+fn BrowserEncoder_held_count(browser: BrowserEncoder*): usize {
+    return browser.held.length - browser.held_head;
+}
+
+fn BrowserEncoder_held_shift(browser: BrowserEncoder*): void {
+    browser.held_head++;
+    if browser.held_head == browser.held.length {
+        browser.held.length = 0;
+        browser.held_head = 0;
+    } else if browser.held_head >= 1024 && browser.held_head * 2 >= browser.held.length {
+        var count = browser.held.length - browser.held_head;
+        copy(bits(u8*, browser.held.data), bits(u8*, &browser.held.data[browser.held_head]), count * sizeof(Held));
+        browser.held.length = count;
+        browser.held_head = 0;
+    }
+}
+
+fn browser_stuck(context: usize): void {
+    bits(BrowserEncoder*, context).fail(js_error(JsErrorKind.Error, "The browser's encoder stopped responding"));
+}
+
+fn browser_encoder_create(choice: JsValue, source_settings: JsValue, native: Native*,
+    on_packet: function(JsValue, usize, BrowserPacket*), on_failure: function(void, usize, JsValue, StoredFrame*, usize),
+    context: usize, keep: bool): BrowserEncoder* {
+    var browser = alloc(BrowserEncoder, 1);
+    *browser = default;
+    browser.native = native;
+    var settings = even_settings(source_settings);
+    browser.choice = choice.keep();
+    browser.settings = settings.keep();
+    browser.width = convert(usize, settings.get_u32("width"));
+    browser.height = convert(usize, settings.get_u32("height"));
+    browser.group_of_pictures = settings.get_number("groupOfPictures");
+    browser.stride = (browser.width + 15) / 16 * 16;
+    browser.pixels = browser.stride * browser.height;
+    browser.max_held = js_max(32.0, js_floor(max_held_bytes() / (convert(f64, browser.pixels) * 1.5)));
+    browser.color_space = label_of(settings).keep();
+    browser.on_packet = on_packet;
+    browser.on_failure = on_failure;
+    browser.context = context;
+    browser.keep = keep;
+    browser.encoder = js_undefined();
+    browser.target = js_literal("");
+    waiter_init(&browser.waiter, browser_stuck, bits(usize, browser));
+    return browser;
+}
+
+/**
+ * The frame without the padding that rows have in memory. A frame without padding is a view of the core's memory;
+ * another is copied here once and its rows are moved together in place, which takes one bridge call instead of two per
+ * row.
+ */
+fn BrowserEncoder_pack(browser: BrowserEncoder*, stored: u32): JsValue {
+    var width = browser.width;
+    var height = browser.height;
+    var padded = browser.pixels * 3 / 2;
+    if browser.stride == width { return browser.native.view(stored, padded); }
+    if browser.packed == null {
+        browser.packed = alloc(u8, padded);
+        if browser.packed == null { return out_of_memory(); }
+    }
+    var packed = browser.packed;
+    if !browser.native.read_local(stored, packed, padded) { return js_failed(); }
+    var from: usize = 0;
+    var to: usize = 0;
+    for (var row: usize = 0; row < height * 2; row++) {
+        var row_size = row < height ? width : width / 2;
+        copy(packed + to, packed + from, row_size);
+        from += row < height ? browser.stride : browser.stride / 2;
+        to += row_size;
+    }
+    return js_bytes_view(packed, width * height * 3 / 2);
+}
+
+fn BrowserEncoder_close(browser: BrowserEncoder*): void {
+    if !browser.encoder.is_undefined() && !browser.encoder.get("state").equals("closed") { browser.encoder.call0("close"); }
+    browser.encoder.release();
+    browser.encoder = js_undefined();
+    if browser.session != null {
+        browser.session.reader.dispose();
+        browser.session = null;
+    }
+}
+
+fn BrowserEncoder_fail(browser: BrowserEncoder*, error: JsValue): void {
+    if browser.failed { return; }
+    browser.failed = true;
+    browser.close();
+    var count = browser.held_count();
+    var unfinished: StoredFrame* = null;
+    if count != 0 {
+        // The frames move to an array of their own.
+        unfinished = alloc(StoredFrame, count);
+        for (var i: usize = 0; i < count; i++) { unfinished[i] = browser.held.data[browser.held_head + i].frame; }
+    }
+    browser.held.length = 0;
+    browser.held_head = 0;
+    browser.on_failure(browser.context, as_error(error), unfinished, count);
+    free(unfinished);
+    browser.waiter.progress();
+}
+
+fn session_output(context: usize, arguments: JsValue): JsValue {
+    var session = bits(Session*, context);
+    var browser = session.browser;
+    if browser.failed || browser.session != session { return js_undefined(); }
+    if browser_take_output(browser, session, arguments.at(0), arguments.at(1)).failed() {
+        browser.fail(js_exception());
+    }
+    return js_undefined();
+}
+
+fn browser_take_output(browser: BrowserEncoder*, session: Session*, chunk: JsValue, metadata: JsValue): JsValue {
+    // The file stores no order of its own, so frames must come as they were added.
+    if browser.held_count() == 0 {
+        return js_throw_error(JsErrorKind.Error, "The browser's encoder reordered or dropped frames");
+    }
+    var frame = browser.held.data[browser.held_head];
+    var timestamp = chunk.get_number("timestamp");
+    if js_pending() { return js_failed(); }
+    if f64_abs(timestamp - frame.time) * 2.0 >= frame.duration {
+        return js_throw_error(JsErrorKind.Error, "The browser's encoder reordered or dropped frames");
+    }
+    var packet: BrowserPacket = {index: frame.frame.index, data: js_undefined(), is_key: false, sets: js_undefined()};
+    packet.data = session.reader.read(chunk, metadata, &packet.is_key, &packet.sets);
+    if packet.data.failed() { return packet.data; }
+    browser.held_shift();
+    if browser.keep { browser.native.free(frame.frame.stored); }
+    frame.frame.rate.release();
+    var posted = browser.on_packet(browser.context, &packet);
+    if posted.failed() { return posted; }
+    browser.waiter.progress();
+    return js_undefined();
+}
+
+fn session_error(context: usize, error: JsValue): JsValue {
+    bits(Session*, context).browser.fail(error);
+    return js_undefined();
+}
+
+fn browser_progress(context: usize, value: JsValue): JsValue {
+    bits(BrowserEncoder*, context).waiter.progress();
+    return js_undefined();
+}
+
+fn BrowserEncoder_open(browser: BrowserEncoder*, rate: JsValue): JsValue {
+    var session = alloc(Session, 1);
+    session.browser = browser;
+    reader_init(&session.reader, browser.settings);
+    var config = config_for(browser.choice, browser.settings, rate);
+    if config.failed() { return config; }
+    var callbacks = js_object();
+    callbacks.put("output", js_function_arguments(session_output, bits(usize, session)));
+    callbacks.put("error", js_function(session_error, bits(usize, session)));
+    var own = js_new1("VideoEncoder", callbacks);
+    if own.failed() { return own; }
+    browser.encoder.release();
+    browser.encoder = own.keep();
+    browser.session = session;
+    own.set("ondequeue", js_function(browser_progress, bits(usize, browser)));
+    if own.call1("configure", config).failed() { return js_failed(); }
+    browser.uses_quantizer = config.get("bitrateMode").equals("quantizer");
+    return js_undefined();
+}
+
+fn browser_finish_done(context: usize): bool {
+    var browser = bits(BrowserEncoder*, context);
+    return browser.failed || browser.flushed;
+}
+
+fn browser_flushed(context: usize, value: JsValue): JsValue {
+    var browser = bits(BrowserEncoder*, context);
+    browser.flushed = true;
+    browser.waiter.progress();
+    return js_undefined();
+}
+
+fn browser_flush_failed(context: usize, error: JsValue): JsValue {
+    bits(BrowserEncoder*, context).fail(error);
+    return js_undefined();
+}
+
+fn browser_finished(context: usize, value: JsValue): JsValue {
+    var browser = bits(BrowserEncoder*, context);
+    if !browser.failed && browser.held_count() != 0 {
+        browser.fail(js_error(JsErrorKind.Error, "The browser's encoder dropped frames"));
+    }
+    browser.close();
+    return js_undefined();
+}
+
+/** Resolves when everything was put out, or after a failure. */
+fn BrowserEncoder_finish(browser: BrowserEncoder*): JsValue {
+    if browser.encoder.is_undefined() || browser.failed { return async_return(js_undefined()); }
+    browser.flushed = false;
+    var context = bits(usize, browser);
+    var flushing = browser.encoder.call0("flush");
+    if flushing.failed() { return async_return(flushing); }
+    flushing.then(browser_flushed, browser_flush_failed, context);
+    return browser.waiter.until(browser_finish_done, context).then(browser_finished, null, context);
+}
+
+/** One call of BrowserEncoder_add while it waits. */
+struct Adding {
+    browser: BrowserEncoder*;
+    frame: StoredFrame;
+    is_key: bool;
+    next: JsValue;
+}
+
+fn adding_free(adding: Adding*): void {
+    adding.next.release();
+    free(adding);
+}
+
+/** The end of adding a frame after `error`: whether the frame was taken, so that the caller does not take it too. */
+fn adding_caught(adding: Adding*, error: JsValue): JsValue {
+    var browser = adding.browser;
+    var count = browser.held_count();
+    var taken = count != 0 && browser.held.data[browser.held.length - 1].frame.index == adding.frame.index;
+    browser.fail(error);
+    adding_free(adding);
+    return js_bool(taken);
+}
+
+fn adding_room(context: usize): bool {
+    var browser = bits(BrowserEncoder*, context);
+    if browser.failed { return true; }
+    return browser.encoder.get_number("encodeQueueSize") <= max_waiting() && convert(f64, browser.held_count()) < browser.max_held;
+}
+
+fn adding_done(context: usize, value: JsValue): JsValue {
+    return js_bool(true);
+}
+
+/** Submits the frame, and resolves with true once there is room for another. */
+fn adding_encode(adding: Adding*): JsValue {
+    var browser = adding.browser;
+    var frame = adding.frame;
+    var rate = frame.rate;
+    var duration = js_max(1.0, js_round(1000000.0 / rate.get_number("frameRate")));
+    var data = browser.pack(frame.stored);
+    if data.failed() { return adding_caught(adding, js_exception()); }
+    var options_init = js_object();
+    options_init.set_literal("format", "I420");
+    options_init.set_number("codedWidth", convert(f64, browser.width));
+    options_init.set_number("codedHeight", convert(f64, browser.height));
+    options_init.set_number("timestamp", browser.time);
+    options_init.set_number("duration", duration);
+    options_init.set("colorSpace", browser.color_space);
+    var image = js_new2("VideoFrame", data, options_init);
+    if image.failed() { return adding_caught(adding, js_exception()); }
+    var held: Held = {frame: frame, time: browser.time, duration: duration};
+    if !vector_push(&browser.held, held) {
+        image.call0("close");
+        return adding_caught(adding, js_error(JsErrorKind.Error, "Out of memory"));
+    }
+    browser.time = browser.time + duration;
+    var options = js_object();
+    options.set_bool("keyFrame", adding.is_key);
+    if browser.uses_quantizer {
+        var avc = js_object();
+        avc.set("quantizer", rate.get("quantizationParameter"));
+        options.put("avc", avc);
+    }
+    var encoded = browser.encoder.call2("encode", image, options);
+    // Closed also if encode threw, whose exception stays pending.
+    if image.call0("close").failed() || encoded.failed() { return adding_caught(adding, js_exception()); }
+    if !browser.keep { browser.native.free(frame.stored); }
+    var context = bits(usize, browser);
+    adding_free(adding);
+    return browser.waiter.until(adding_room, context).then(adding_done, null, 0);
+}
+
+fn adding_finished(context: usize, value: JsValue): JsValue {
+    var adding = bits(Adding*, context);
+    var browser = adding.browser;
+    if browser.failed {
+        adding_free(adding);
+        return js_bool(false);
+    }
+    if browser.open(adding.frame.rate).failed() { return adding_caught(adding, js_exception()); }
+    browser.target.release();
+    browser.target = adding.next.dup().keep();
+    adding.is_key = true;
+    return adding_encode(adding);
+}
+
+fn adding_failed(context: usize, error: JsValue): JsValue {
+    return adding_caught(bits(Adding*, context), error);
+}
+
+/**
+ * Resolves when there is room for another frame: with true, or with false if the frame was not taken,
+ * after a failure. A taken frame belongs to the encoder from then on.
+ */
+fn BrowserEncoder_add(browser: BrowserEncoder*, frame: StoredFrame*): JsValue {
+    var adding = alloc(Adding, 1);
+    adding.browser = browser;
+    adding.frame = *frame;
+    adding.is_key = frame.has_group;
+    adding.next = js_undefined();
+    var rate = frame.rate;
+    var rate_kbps = rate.get("kbps");
+    var has_quantizer = browser.choice.get("quantizer").truthy();
+    if browser.keep && !rate_kbps.truthy() && !has_quantizer {
+        return async_return(adding_caught(adding, js_error(JsErrorKind.Error, "The browser's encoder cannot hold the quality constant")));
+    }
+    if has_quantizer && !rate_kbps.truthy() {
+        adding.next = js_literal("quantizer");
+    } else {
+        var text: Text = default;
+        defer text.dispose();
+        if rate_kbps.truthy() {
+            text.add_value(rate_kbps);
+        } else {
+            text.add("quality ");
+            text.add_value(rate.get("quantizationParameter"));
+        }
+        text.add(" at ");
+        text.add_value(rate.get("frameRate"));
+        var next = text.string();
+        if next.failed() { return async_return(adding_caught(adding, js_exception())); }
+        adding.next = next.keep();
+    }
+    // A new target needs a new encoder and so a key frame. Unless there will be none, wait for it.
+    if browser.encoder.is_undefined() || (!adding.next.same(browser.target) && (adding.is_key || browser.group_of_pictures == 0.0)) {
+        var finished = browser.finish();
+        return finished.then(adding_finished, adding_failed, bits(usize, adding));
+    }
+    return adding_encode(adding);
+}
+
+// ---------------------------------------------------------------------------------------
+// Measuring
+// ---------------------------------------------------------------------------------------
+
+/** Frames with some detail and motion, for measuring. */
+struct TestFrames {
+    width: usize;
+    height: usize;
+    pixels: usize;
+    texture: u8*;
+}
+
+fn test_frames_create(width: usize, height: usize): TestFrames {
+    var pixels = width * height;
+    var frames: TestFrames = {width: width, height: height, pixels: pixels, texture: alloc(u8, pixels + 4096)};
+    var texture = frames.texture;
+    if texture == null { return frames; }
+    // Soft waves with a little noise. The period of the noise is prime, so it never lines up with rows.
+    var noise: u8[4093] = default;
+    for (var i: u32 = 0; i < 4093; i++) { noise[i] = convert(u8, ((i + 1) * 2654435761) >> 28); }
+    var length = pixels + 4096;
+    for (var at: usize = 0; at < length; at += 4093) {
+        var count = length - at < 4093 ? length - at : 4093;
+        copy(texture + at, &noise[0], count);
+    }
+    var at: usize = 0;
+    for (var y: usize = 0; at < length; y++) {
+        for (var x: usize = 0; x < width && at < length; x++) {
+            texture[at] = texture[at] + convert(u8, 90 + (((x >> 3) * (y >> 3)) & 63));
+            at++;
+        }
+    }
+    return frames;
+}
+
+/** Writes frame `index`, an I420 picture of pixels * 1.5 bytes. */
+fn TestFrames_write(frames: TestFrames*, index: usize, out: u8*): void {
+    var offset = (index * 6) % 4096;
+    copy(out, frames.texture + offset, frames.pixels);
+    fill(out + frames.pixels, 128, frames.pixels / 2);
+}
+
+fn TestFrames_dispose(frames: TestFrames*): void {
+    free(frames.texture);
+    frames.texture = null;
+}
+
+/** The size at which an encoder for these settings is measured. */
+fn timed_size(settings: JsValue, width: f64*, height: f64*): void {
+    var w = settings.get_number("width");
+    var h = settings.get_number("height");
+    w = w + convert(f64, to_i32(w) & 1);
+    h = h + convert(f64, to_i32(h) & 1);
+    while w * h > max_timed_pixels() {
+        w = js_ceil(w / 4.0) * 2.0;
+        h = js_ceil(h / 4.0) * 2.0;
+    }
+    *width = w;
+    *height = h;
+}
+
+// ---------------------------------------------------------------------------------------
+// Finding an encoder that works
+// ---------------------------------------------------------------------------------------
+
+enum TrialPhase: u32 { First, Few, More, Plain }
+
+/** The trial of one choice: encodes a few frames, checks them, and finds the milliseconds that each takes. */
+struct Trial {
+    probe: Probe*;
+    choice: JsValue;
+    is_timed: bool;
+    width: f64;
+    height: f64;
+    small: JsValue;
+    config: JsValue;
+    frames: TestFrames;
+    frame: u8*;
+    reader: Reader;
+    packets: u32;
+    first_is_key: bool;
+    fifth_is_key: bool;
+    first_size: u32;
+    fifth_size: u32;
+    failed: bool;
+    added: u32;
+    waiter: Waiter;
+    encoder: JsValue;
+    is_hardware: bool;
+    is_quantized: bool;
+    is_flushed: bool;
+    start: f64;
+    few: f64;
+    milliseconds: f64;
+    phase: TrialPhase;
+}
+
+fn trial_fail(context: usize): void {
+    var trial = bits(Trial*, context);
+    trial.failed = true;
+    trial.waiter.progress();
+}
+
+fn trial_output(context: usize, arguments: JsValue): JsValue {
+    var trial = bits(Trial*, context);
+    var chunk = arguments.at(0);
+    // Timestamps count the frames.
+    if !trial.failed { trial.failed = chunk.get_number("timestamp") != convert(f64, trial.packets) * 1000.0; }
+    var is_key = false;
+    var sets = js_undefined();
+    var data = trial.reader.read(chunk, arguments.at(1), &is_key, &sets);
+    if data.failed() {
+        js_exception();
+        trial_fail(context);
+        return js_undefined();
+    }
+    if trial.packets == 0 {
+        trial.first_is_key = is_key;
+        trial.first_size = data.get_u32("length");
+    } else if trial.packets == 4 {
+        trial.fifth_is_key = is_key;
+        trial.fifth_size = data.get_u32("length");
+    }
+    trial.packets++;
+    trial.waiter.progress();
+    return js_undefined();
+}
+
+fn trial_error(context: usize, error: JsValue): JsValue {
+    trial_fail(context);
+    return js_undefined();
+}
+
+fn trial_flushed(context: usize, value: JsValue): JsValue {
+    var trial = bits(Trial*, context);
+    trial.is_flushed = true;
+    trial.waiter.progress();
+    return js_undefined();
+}
+
+fn trial_flush_failed(context: usize, error: JsValue): JsValue {
+    trial_fail(context);
+    return js_undefined();
+}
+
+fn trial_is_late(trial: Trial*): bool { return js_now() >= trial.probe.deadline; }
+
+fn trial_done(context: usize): bool {
+    var trial = bits(Trial*, context);
+    return trial.failed || trial_is_late(trial) || (trial.is_flushed && trial.packets == trial.added);
+}
+
+/**
+ * Adds frames and resolves when they are out. Only the end may flush hardware; others may hold frames back until then.
+ */
+fn trial_encode(trial: Trial*, count: u32, is_end: bool): JsValue {
+    trial.start = js_now();
+    var size = convert(usize, trial.width) * convert(usize, trial.height) * 3 / 2;
+    for (; count > 0; count--) {
+        trial.frames.write(convert(usize, trial.added), trial.frame);
+        var options_init = js_object();
+        options_init.set_literal("format", "I420");
+        options_init.set_number("codedWidth", trial.width);
+        options_init.set_number("codedHeight", trial.height);
+        options_init.set_number("timestamp", convert(f64, trial.added) * 1000.0);
+        options_init.set_number("duration", 1000.0);
+        options_init.put("colorSpace", label_of(trial.probe.settings));
+        var image = js_new2("VideoFrame", js_bytes_view(trial.frame, size), options_init);
+        if image.failed() { return image; }
+        var options = js_object();
+        options.set_bool("keyFrame", trial.added % 4 == 0);
+        if trial.is_quantized {
+            var avc = js_object();
+            avc.set_number("quantizer", trial.added != 0 ? 20.0 : 40.0);
+            options.put("avc", avc);
+        }
+        var encoded = trial.encoder.call2("encode", image, options);
+        if image.call0("close").failed() || encoded.failed() { return js_failed(); }
+        trial.added++;
+    }
+    trial.is_flushed = true;
+    if is_end || !trial.is_hardware {
+        trial.is_flushed = false;
+        var flushing = trial.encoder.call0("flush");
+        if flushing.failed() { return flushing; }
+        flushing.then(trial_flushed, trial_flush_failed, bits(usize, trial));
+    }
+    return trial.waiter.until(trial_done, bits(usize, trial));
+}
+
+/** The end of a trial: the milliseconds per frame at the full size, or undefined if it is not usable. */
+fn trial_end(trial: Trial*, usable: bool): JsValue {
+    if !trial.encoder.is_undefined() && !trial.encoder.get("state").equals("closed") { trial.encoder.call0("close"); }
+    js_exception(); // Closing is not part of the result.
+    var result = js_undefined();
+    if usable {
+        var is_good = !trial.failed && !trial_is_late(trial) && trial.packets == trial.added && trial.first_is_key && trial.fifth_is_key;
+        // An encoder that ignores the quantizer makes key frames of the same size.
+        if is_good && !(trial.is_quantized && convert(f64, trial.fifth_size) < convert(f64, trial.first_size) * 1.5) {
+            var settings = trial.probe.settings;
+            result = js_number((trial.milliseconds * settings.get_number("width") * settings.get_number("height")) / (trial.width * trial.height));
+        }
+    }
+    trial.frames.dispose();
+    free(trial.frame);
+    trial.frame = null;
+    trial.reader.dispose();
+    trial.encoder.release();
+    trial.encoder = js_undefined();
+    trial.small.release();
+    trial.config.release();
+    trial.choice.release();
+    return result;
+}
+
+fn trial_step(context: usize, value: JsValue): JsValue {
+    var trial = bits(Trial*, context);
+    var elapsed = js_now() - trial.start;
+    var next = js_undefined();
+    match trial.phase {
+        TrialPhase.First => {
+            // Starting takes far longer than a frame, so it does not count.
+            trial.phase = TrialPhase.Few;
+            next = trial_encode(trial, 4, trial.is_hardware);
+        }
+        TrialPhase.Few => {
+            trial.few = elapsed;
+            trial.milliseconds = elapsed / 4.0;
+            if trial.is_hardware || trial.failed || trial_is_late(trial) { return trial_end(trial, true); }
+            // Part of the time is for the flush and does not grow with the number of frames.
+            trial.phase = TrialPhase.More;
+            next = trial_encode(trial, 10, true);
+        }
+        TrialPhase.More => {
+            trial.milliseconds = js_max((elapsed - trial.few) / 6.0, elapsed / 20.0);
+            return trial_end(trial, true);
+        }
+        _ => {
+            return trial_end(trial, true);
+        }
+    }
+    if next.failed() {
+        js_exception();
+        return trial_end(trial, false);
+    }
+    return next.then(trial_step, null, context);
+}
+
+fn trial_supported(context: usize, support: JsValue): JsValue {
+    var trial = bits(Trial*, context);
+    if !support.get("supported").truthy() || trial_is_late(trial) {
+        js_exception();
+        trial.choice.release();
+        return js_undefined();
+    }
+    var settings = trial.probe.settings;
+    if trial.is_timed {
+        timed_size(settings, &trial.width, &trial.height);
+    } else {
+        trial.width = settings.get_number("width");
+        trial.height = settings.get_number("height");
+    }
+    var small = js_global("Object").call2("assign", js_object(), settings);
+    small.set_number("width", trial.width);
+    small.set_number("height", trial.height);
+    trial.small = small.keep();
+    var config = config_for(trial.choice, small, small);
+    if config.failed() {
+        js_exception();
+        trial.small.release();
+        trial.choice.release();
+        return js_undefined();
+    }
+    trial.config = config.keep();
+    var width = convert(usize, trial.width);
+    var height = convert(usize, trial.height);
+    trial.frames = test_frames_create(width, height);
+    trial.frame = alloc(u8, width * height * 3 / 2);
+    reader_init(&trial.reader, small);
+    waiter_init(&trial.waiter, trial_fail, context);
+    trial.encoder = js_undefined();
+    if trial.frames.texture == null || trial.frame == null { return trial_end(trial, false); }
+    var callbacks = js_object();
+    callbacks.put("output", js_function_arguments(trial_output, context));
+    callbacks.put("error", js_function(trial_error, context));
+    var encoder = js_new1("VideoEncoder", callbacks);
+    if encoder.failed() {
+        js_exception();
+        return trial_end(trial, false);
+    }
+    trial.encoder = encoder.keep();
+    trial.is_hardware = trial.choice.get("hardwareAcceleration").equals("prefer-hardware");
+    trial.is_quantized = config.get("bitrateMode").equals("quantizer");
+    if encoder.call1("configure", config).failed() {
+        js_exception();
+        return trial_end(trial, false);
+    }
+    var next = js_undefined();
+    if trial.is_timed {
+        trial.phase = TrialPhase.First;
+        next = trial_encode(trial, 1, false);
+    } else {
+        trial.phase = TrialPhase.Plain;
+        next = trial_encode(trial, 5, true);
+    }
+    if next.failed() {
+        js_exception();
+        return trial_end(trial, false);
+    }
+    return next.then(trial_step, null, context);
+}
+
+/** A promise of the milliseconds per frame of `choice`, or of undefined if it is not usable. */
+fn try_choice(probe: Probe*, choice: JsValue): JsValue {
+    var settings = probe.settings;
+    var scalability = choice.get("scalabilityMode");
+    if scalability.truthy() && to_i32(settings.get_number("groupOfPictures")) % 4 != 0 { return async_return(js_undefined()); }
+    var config = config_for(choice, settings, settings);
+    if config.failed() { return async_return(config); }
+    var supported = js_global("VideoEncoder").call1("isConfigSupported", config);
+    if supported.failed() { return async_return(supported); }
+    var trial = alloc(Trial, 1);
+    *trial = default;
+    trial.probe = probe;
+    trial.choice = choice.keep();
+    trial.is_timed = probe.is_timed;
+    trial.small = js_undefined();
+    trial.config = js_undefined();
+    trial.encoder = js_undefined();
+    return supported.then(trial_supported, null, bits(usize, trial));
+}
+
+/** One search for an encoder of the browser: the fastest found so far. */
+struct Probe {
+    /** With even sides. Kept. */
+    settings: JsValue;
+    deadline: f64;
+    /** Whether the encoders are timed, which needs a budget. */
+    is_timed: bool;
+    /** The best so far: a BrowserChoice (kept) or undefined, and its milliseconds per frame. */
+    choice: JsValue;
+    milliseconds: f64;
+    /** Without a budget: the next of the searches, which run one after another. */
+    stage: u32;
+    stages: u32;
+    resolve: JsValue;
+    timer: JsValue;
+}
+
+/** One search: the variants in the order of preference for one kind of acceleration. */
+struct Search {
+    probe: Probe*;
+    is_hardware: bool;
+    quantizer: bool;
+    variant: u32;
+    resolve: JsValue;
+}
+
+fn probe_is_late(probe: Probe*): bool { return js_now() >= probe.deadline; }
+
+/** The BrowserChoice of a variant: its settings, hardwareAcceleration and quantizer. */
+fn variant_choice(variant: u32, is_hardware: bool, quantizer: bool): JsValue {
+    var choice = js_object();
+    if variant == 2 {
+        choice.set_literal("profile", "42E0"); // Constrained Baseline, which has no reordering.
+        choice.set_literal("latencyMode", "quality");
+    } else if variant == 1 {
+        choice.set_literal("profile", "6400"); // Two temporal layers exclude reordering.
+        choice.set_literal("latencyMode", "realtime");
+        choice.set_literal("scalabilityMode", "L1T2");
+    } else {
+        choice.set_literal("profile", "6400"); // High
+        choice.set_literal("latencyMode", "quality");
+    }
+    choice.set_literal("hardwareAcceleration", is_hardware ? "prefer-hardware" : "prefer-software");
+    choice.set_bool("quantizer", quantizer);
+    return choice;
+}
+
+fn search_finish(search: Search*): JsValue {
+    var resolve = search.resolve;
+    resolve.invoke0();
+    resolve.release();
+    free(search);
+    return js_undefined();
+}
+
+fn search_next(search: Search*): JsValue {
+    if search.variant >= 3 || probe_is_late(search.probe) { return search_finish(search); }
+    var choice = variant_choice(search.variant, search.is_hardware, search.quantizer);
+    var tried = try_choice(search.probe, choice);
+    tried.then(search_tried, search_failed, bits(usize, search));
+    return js_undefined();
+}
+
+fn search_tried(context: usize, milliseconds: JsValue): JsValue {
+    var search = bits(Search*, context);
+    if milliseconds.is_undefined() {
+        search.variant++;
+        return search_next(search);
+    }
+    var probe = search.probe;
+    var value = milliseconds.number();
+    if value < probe.milliseconds {
+        probe.choice.release();
+        probe.choice = variant_choice(search.variant, search.is_hardware, search.quantizer).keep();
+        probe.milliseconds = value;
+    }
+    return search_finish(search);
+}
+
+fn search_failed(context: usize, error: JsValue): JsValue {
+    return search_tried(context, js_undefined());
+}
+
+/** A promise that resolves when the search is over. */
+fn search_start(probe: Probe*, is_hardware: bool, quantizer: bool): JsValue {
+    var search = alloc(Search, 1);
+    search.probe = probe;
+    search.is_hardware = is_hardware;
+    search.quantizer = quantizer;
+    search.variant = 0;
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var promise = js_promise(&resolve, &reject);
+    search.resolve = resolve.keep();
+    search_next(search);
+    return promise;
+}
+
+/** { milliseconds, isLate } with the choice if there is one, as ProbeResult. */
+fn probe_result(probe: Probe*, is_late: bool): JsValue {
+    var result = js_object();
+    result.set_number("milliseconds", probe.milliseconds);
+    result.set_bool("isLate", is_late);
+    if !probe.choice.is_undefined() { result.set("choice", probe.choice); }
+    return result;
+}
+
+fn probe_resolve(probe: Probe*, result: JsValue): JsValue {
+    var resolve = probe.resolve;
+    resolve.invoke1(result);
+    resolve.release();
+    probe.resolve = js_undefined();
+    return js_undefined();
+}
+
+/** Without a budget: the searches in the order of preference, until one finds an encoder. */
+fn probe_next_stage(probe: Probe*): JsValue {
+    if !probe.choice.is_undefined() || probe.stage == probe.stages { return probe_resolve(probe, probe_result(probe, false)); }
+    // Constant quality needs an encoder that has it. If the caller insists on WebCodecs and there
+    // is none, a bitrate must do.
+    var quantizer = probe.stages == 4 && probe.stage < 2;
+    var is_hardware = probe.stage % 2 == 0;
+    probe.stage++;
+    search_start(probe, is_hardware, quantizer).then(probe_stage_done, null, bits(usize, probe));
+    return js_undefined();
+}
+
+fn probe_stage_done(context: usize, value: JsValue): JsValue {
+    return probe_next_stage(bits(Probe*, context));
+}
+
+fn probe_expired(context: usize, value: JsValue): JsValue {
+    var probe = bits(Probe*, context);
+    if probe.resolve.is_undefined() { return js_undefined(); }
+    return probe_resolve(probe, probe_result(probe, probe_is_late(probe)));
+}
+
+fn probe_all_done(context: usize, value: JsValue): JsValue {
+    var probe = bits(Probe*, context);
+    if probe.resolve.is_undefined() { return js_undefined(); }
+    js_clear_timeout(probe.timer);
+    return probe_resolve(probe, probe_result(probe, probe_is_late(probe)));
+}
+
+/**
+ * Finds an encoder that works at this size: a promise of a ProbeResult. With `budget`, in milliseconds,
+ * it finds the fastest one that can keep the settings; without, the first in the order of preference.
+ */
+fn find_browser_encoder(source_settings: JsValue, budget: JsValue): JsValue {
+    var probe = alloc(Probe, 1);
+    *probe = default;
+    var settings = even_settings(source_settings);
+    if settings.failed() { return async_return(settings); }
+    probe.settings = settings.keep();
+    probe.deadline = js_now() + (budget.is_nullish() ? max_search() : budget.number());
+    probe.is_timed = !budget.is_undefined();
+    probe.choice = js_undefined();
+    probe.milliseconds = js_infinity();
+    probe.timer = js_undefined();
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var promise = js_promise(&resolve, &reject);
+    probe.resolve = resolve.keep();
+    if js_global("VideoEncoder").is_undefined() {
+        probe_resolve(probe, probe_result(probe, false));
+        return promise;
+    }
+    var has_kbps = settings.get("kbps").truthy();
+    if budget.is_undefined() {
+        probe.stage = 0;
+        probe.stages = has_kbps ? 2 : 4;
+        probe_next_stage(probe);
+        return promise;
+    }
+    var context = bits(usize, probe);
+    probe.timer = js_set_timeout(js_function(probe_expired, context), budget.number()).keep();
+    // Side by side, as starting takes longest, and hardware mostly waits then.
+    var searches = js_array();
+    searches.push(search_start(probe, true, !has_kbps));
+    searches.push(search_start(probe, false, !has_kbps));
+    js_global("Promise").call1("all", searches).then(probe_all_done, null, context);
+    return promise;
+}

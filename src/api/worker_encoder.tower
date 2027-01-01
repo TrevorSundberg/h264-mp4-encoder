@@ -1,0 +1,155 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// createH264MP4WorkerEncoder: encodes groups of pictures in parallel. Each group starts with a key frame and refers to
+// nothing outside itself, so separate workers with separate memories can encode them. This needs neither
+// SharedArrayBuffer nor the cross-origin isolation headers that come with it.
+//
+// This file checks the options and loads the core module; the engine of the encoder (worker_encoder_engine.tower)
+// starts the workers, makes the container's core instance and builds the object that the caller gets. Both run in the
+// realm instance.
+import tower;
+import library.js;
+import js_helpers;
+import native;
+import settings;
+import backend;
+import loader;
+import worker_encoder_engine;
+import .webgpu.registry;
+
+/** Converted frames waiting for their turn to be encoded. */
+fn max_queued_bytes(): f64 { return 512.0 * 1024.0 * 1024.0; }
+/** Raw frames sent to a worker that is still busy with the previous one. */
+fn max_unread_bytes(): f64 { return 128.0 * 1024.0 * 1024.0; }
+/** Frames that the backend "webgpu" works on at the same time. More of them take memory without being faster. */
+fn max_on_gpu(): f64 { return 3.0; }
+fn max_default_workers(): f64 { return 8.0; }
+
+fn default_workers(): f64 {
+    var concurrency = get_optional(js_global("navigator"), "hardwareConcurrency");
+    var processors = concurrency.is_nullish() ? 2.0 : concurrency.number();
+    return js_max(1.0, js_min(max_default_workers(), processors - 1.0));
+}
+
+/** One worker_encoder_create while it waits for the core module. */
+struct Creating {
+    realm: JsValue;
+    options: JsValue;
+    settings: JsValue;
+    plan: JsValue;
+}
+
+fn creating_free(creating: Creating*): void {
+    creating.realm.release();
+    creating.options.release();
+    creating.settings.release();
+    creating.plan.release();
+    free(creating);
+}
+
+fn creating_failed(context: usize, error: JsValue): JsValue {
+    creating_free(bits(Creating*, context));
+    return js_throw(error);
+}
+
+/** Whether the core module has the worker program (worker_unit.tower), which a simd.wasm of another version lacks. */
+fn has_worker_program(core: JsValue): bool {
+    var exports = js_global("WebAssembly").get("Module").call1("exports", core);
+    var count = exports.length();
+    for (var i: u32 = 0; i < count; i++) {
+        if exports.at(i).get("name").equals("hme_worker_receive") { return true; }
+    }
+    js_exception();
+    return false;
+}
+
+/** The core module: the engine makes the rest and the object. */
+fn created_core(context: usize, core: JsValue): JsValue {
+    var creating = bits(Creating*, context);
+    if !has_worker_program(core) {
+        creating_free(creating);
+        return js_throw_error(JsErrorKind.Error, "The wasm option names a module without the worker program: createH264MP4WorkerEncoder needs the simd.wasm or scalar.wasm of this package");
+    }
+    var opened = worker_encoder_open(creating.options, creating.settings, creating.plan, core, creating.realm);
+    creating_free(creating);
+    return opened;
+}
+
+/**
+ * Constructs an encoder that runs in worker threads, once all of them are ready: a promise of the encoder. `early`
+ * holds the options that the package's entry read at the call; `options` is the caller's object, from which gpu, worker
+ * and groupOfPictures are read later.
+ */
+fn worker_encoder_create(realm: JsValue, early: JsValue, options: JsValue): JsValue {
+    var settings = settings_defaults(false);
+    if settings_copy_defined(settings, early).failed() { return js_rejected(js_exception()); }
+    if check_settings(settings).failed() { return js_rejected(js_exception()); }
+    var wanted_backend = early.get("backend");
+    if wanted_backend.failed() { return js_rejected(js_exception()); }
+    if wanted_backend.is_nullish() { wanted_backend = js_literal("wasm"); }
+    if backend_check(wanted_backend).failed() { return js_rejected(js_exception()); }
+    var uses_shaders = wanted_backend.equals("webgpu");
+    var width = settings.get_number("width");
+    var height = settings.get_number("height");
+    var workers_option = early.get("workers");
+    var wanted = workers_option.is_nullish() ? js_number(default_workers()) : workers_option;
+    if js_pending() { return js_rejected(js_exception()); }
+    if !is_integer(wanted) || wanted.number() < 1.0 {
+        throw_with_value(JsErrorKind.RangeError, "workers must be a positive integer, not ", early.get("invalid"), "");
+        return js_rejected(js_exception());
+    }
+    if early.get("invalidQueue").truthy() {
+        throw_with_value(JsErrorKind.RangeError, "maxQueuedFrames must be a positive number, not ", early.get("maxQueuedFrames"), "");
+        return js_rejected(js_exception());
+    }
+    if early.get("defaultGroup").truthy() && !uses_shaders {
+        // A worker is idle while the queue has no group for it. Above 1080p, full groups for all of
+        // them do not fit, so make the groups shorter. This assumes 8 workers and not `wanted`, so that
+        // the file does not depend on the machine.
+        var fitting = js_floor(max_queued_bytes() / (width * height * 1.5) / max_default_workers());
+        settings.set_number("groupOfPictures", js_max(5.0, js_min(20.0, fitting)));
+    }
+    var group_of_pictures = settings.get_number("groupOfPictures");
+    var wanted_workers = wanted.number();
+    var max_queued = 0.0;
+    var queued_default = early.get("maxQueuedFrames");
+    if uses_shaders {
+        max_queued = js_min(max_on_gpu(), queued_default.is_nullish() ? max_on_gpu() : queued_default.number());
+    } else {
+        max_queued = js_max(wanted_workers, queued_default.is_nullish()
+            ? js_min(group_of_pictures != 0.0 ? wanted_workers * group_of_pictures : 60.0, js_floor(max_queued_bytes() / (width * height * 1.5)))
+            : queued_default.number());
+    }
+    // Without key frames there is only one group, which only one worker can encode. Otherwise, more
+    // workers than groups in the queue would only take memory: each keeps enough for a whole group.
+    var count = 1.0;
+    if uses_shaders {
+        count = 0.0;
+    } else if group_of_pictures != 0.0 && !wanted_backend.equals("webcodecs") {
+        count = js_min(wanted_workers, js_ceil(max_queued / group_of_pictures) + 1.0);
+    }
+    var max_unread = js_max(2.0, js_floor(max_unread_bytes() / (width * height * 4.0)));
+    var plan = js_dictionary();
+    plan.set("backend", wanted_backend);
+    plan.set_number("count", count);
+    plan.set_number("maxQueued", max_queued);
+    plan.set_number("maxUnread", max_unread);
+    plan.set_number("groupOfPictures", group_of_pictures);
+    if uses_shaders {
+        // The realm knows the registered encoder of the webgpu file (src/webgpu/registry.tower).
+        var factory = webgpu_factory();
+        if factory.failed() { return js_rejected(js_exception()); }
+        plan.set("webgpu", factory);
+    }
+    if js_pending() { return js_rejected(js_exception()); }
+
+    var core = load_module(early);
+    if core.failed() { return js_rejected(js_exception()); }
+    var creating = alloc(Creating, 1);
+    if creating == null { return js_rejected(out_of_memory()); }
+    creating.realm = realm.dup().keep();
+    creating.options = options.keep();
+    creating.settings = settings.keep();
+    creating.plan = plan.keep();
+    return core.then(created_core, creating_failed, bits(usize, creating));
+}

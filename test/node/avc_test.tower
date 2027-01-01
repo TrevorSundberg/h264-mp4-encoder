@@ -1,0 +1,274 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The H.264 of browsers is changed to fit our files. Node has no such encoder, so this uses
+// parameter sets that browsers and x264 have produced. The functions under test are those of
+// src/api/avc.tower.
+import tower;
+import library.js;
+import library.js.node;
+import library.js_async;
+import library.bytes;
+import library.bytes_types;
+import ..src.api.avc;
+import ..src.module.hme;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.ffmpeg;
+import .support.package;
+
+struct AvcTests {
+    // [name, width, height, sps] of every parameter set.
+    sets: JsValue;
+}
+
+// labelSps(sps, width, height, colorSpace): the labeled SPS (a Uint8Array), or a failed value with the exception
+// pending.
+fn label_sps(sps: JsValue, width: i32, height: i32, space: u8*): JsValue {
+    var input: ByteBuffer = default;
+    defer bytes_dispose(&input);
+    sps.bytes_into(&input);
+    var out: ByteBuffer = default;
+    defer bytes_dispose(&out);
+    var matrix = space == "bt601" ? Matrix.Bt601 : Matrix.Bt709;
+    var result = avc_label_sps(input.data, input.length, convert(u32, width), convert(u32, height), matrix, &out);
+    if result.failed() { return result; }
+    return js_bytes(out.data, out.length);
+}
+
+// readDescription(description): { sps, pps }, or a failed value.
+fn read_description(description: JsValue): JsValue {
+    var input: ByteBuffer = default;
+    defer bytes_dispose(&input);
+    description.bytes_into(&input);
+    var sps: ByteBuffer = default;
+    defer bytes_dispose(&sps);
+    var pps: ByteBuffer = default;
+    defer bytes_dispose(&pps);
+    var result = avc_read_description(input.data, input.length, &sps, &pps);
+    if result.failed() { return result; }
+    return js_object().with("sps", js_bytes(sps.data, sps.length)).with("pps", js_bytes(pps.data, pps.length));
+}
+
+// keepSlices(unit): { data, isKey }, or a failed value.
+fn keep_slices(unit: JsValue): JsValue {
+    var input: ByteBuffer = default;
+    defer bytes_dispose(&input);
+    unit.bytes_into(&input);
+    var out: ByteBuffer = default;
+    defer bytes_dispose(&out);
+    var is_key = false;
+    var result = avc_keep_slices(input.data, input.length, &out, &is_key);
+    if result.failed() { return result; }
+    return js_object().with("data", js_bytes(out.data, out.length)).with("isKey", js_bool(is_key));
+}
+var avc_tests: AvcTests = default;
+
+fn bytes(hex: u8*): JsValue {
+    return js_global("Uint8Array").call1("from", js_global("Buffer").call2("from", js_text(hex), js_literal("hex")));
+}
+
+// The avcC records of 1280x720 videos.
+var DescriptionCount: usize = 5;
+var Descriptions: u8*[10] = {
+    "Chrome, hardware, High", "0164041fffe1001e6764041facd2014016effc0004000502000003000200000300791e1108d401000468ee3c80fdf8f800",
+    "Chrome, hardware, Baseline", "0142041fffe1001d6742041fe900a00b77fe00020002810000030001000003003c8f08846a01000468ce3c80",
+    "Chrome, software, High", "01640c1fffe1001367640c1fac18d00a00b74d40404041e1108d4001000468ce3c80fdf8f800",
+    "Chrome, software, Baseline", "0142c01fffe100126742c01f8c6805005ba6a0202020f08846a001000468ce3c80",
+    "Firefox, Baseline", "0142c01f030100196742c01f95b014016e84000003000400000300f03682211b8001000468ca8f20",
+};
+
+// High profile with a scaling matrix, whose second list ends early, in front of 64x48 pixels:
+// "1" and 16 differences of 0, then "1000010001", a difference of -8, which ends the list.
+fn with_scaling_lists(): JsValue {
+    var parts = js_parse('["01100111", "01100100", "00000000", "00001010", "1", "010", "1", "1", "0", "1", "11111111111111111", "1000010001", "000000", "1", "011", "010", "0", "00100", "011", "1", "1", "0", "0", "1"]');
+    return bits_to_bytes(parts.call1("join", js_literal("")));
+}
+
+// Uint8Array.from(bits.match(/.{1,8}/g), byte => parseInt(byte.padEnd(8, "0"), 2))
+fn bits_to_bytes(text: JsValue): JsValue {
+    var length = text.length();
+    var result = js_array();
+    for (var at: u32 = 0; at < length; at += 8) {
+        var byte = text.call2("slice", js_int(convert(i32, at)), js_int(convert(i32, at + 8))).call2("padEnd", js_int(8), js_literal("0"));
+        result.push(js_global_this().call2("parseInt", byte, js_int(2)));
+    }
+    return js_global("Uint8Array").call1("from", result);
+}
+
+// The fields of an SPS as ffmpeg reads them, in order.
+fn fields_of(sps: JsValue): JsValue {
+    var all = js_parse('[0, 0, 0, 1]').call1("concat", js_global("Array").call1("from", sps)).call1("concat", js_parse('[0, 0, 0, 1, 104, 206, 60, 128]'));
+    var path = save(js_global("Uint8Array").call1("from", all), "h264");
+    var arguments = js_parse('["-hide_banner", "-f", "h264", "-i"]');
+    arguments.push(path);
+    arguments = arguments.call1("concat", js_parse('["-c", "copy", "-bsf:v", "trace_headers", "-f", "null", "-"]'));
+    var result = js_node_builtin("node:child_process").call3("spawnSync", js_literal("ffmpeg"), arguments, js_parse('{ encoding: "utf8", windowsHide: true }')).must();
+    var stderr = result.get("stderr");
+    var from = stderr.call1("indexOf", js_literal("Sequence Parameter Set"));
+    var part = stderr.call2("slice", from, stderr.call2("indexOf", js_literal("Picture Parameter Set"), from));
+    var pattern = js_new2("RegExp", js_literal("\\s([a-z]\\w+(?:\\[\\d+\\])*)\\s+[01]+ = (-?\\d+)"), js_literal("g"));
+    var matches = js_global("Array").call1("from", part.call1("matchAll", pattern));
+    var fields = js_array();
+    var count = matches.length();
+    for (var i: u32 = 0; i < count; i++) {
+        var found = matches.at(i);
+        fields.push(fmt("{}={}").v(found.at(1)).v(found.at(2)).js());
+    }
+    return fields;
+}
+
+fn index_of_prefix(fields: JsValue, prefix: u8*): i32 {
+    var count = fields.length();
+    for (var i: u32 = 0; i < count; i++) {
+        if fields.at(i).call1("startsWith", js_text(prefix)).truthy() { return convert(i32, i); }
+    }
+    return -1;
+}
+
+fn relabeled(t: Test*): void {
+    var set = avc_tests.sets.at(convert(u32, t.context));
+    var width = set.at(1);
+    var height = set.at(2);
+    var sps = set.at(3);
+    var before_fields = fields_of(sps);
+    var spaces: u8*[2] = {"bt709", "bt601"};
+    var matrices: i32[2] = {1, 6};
+    for (var s = 0; s < 2; s++) {
+        var after = fields_of(label_sps(sps, width.i32(), height.i32(), spaces[s]).must());
+        var end = index_of_prefix(after, "vui_parameters_present_flag");
+        assert_ok(end > 10, "end > 10");
+        var before_end = index_of_prefix(before_fields, "vui_parameters_present_flag");
+        assert_deep_equal(after.call2("slice", js_int(0), js_int(end)), before_fields.call2("slice", js_int(0), js_int(before_end)),
+            js_literal("the fields before the VUI"));
+        var reference_field = after.at(convert(u32, index_of_prefix(after, "max_num_ref_frames")));
+        var references = js_global("Number").invoke1(reference_field.call1("split", js_literal("=")).at(1));
+        var wanted = js_array();
+        wanted.push(js_literal("vui_parameters_present_flag=1"));
+        wanted.push(js_literal("video_full_range_flag=0"));
+        wanted.push(js_literal("colour_primaries=1"));
+        wanted.push(js_literal("transfer_characteristics=13"));
+        wanted.push(fmt("matrix_coefficients={}").i(matrices[s]).js());
+        wanted.push(js_literal("timing_info_present_flag=0"));
+        wanted.push(js_literal("max_num_reorder_frames=0"));
+        wanted.push(fmt("max_dec_frame_buffering={}").v(references).js());
+        wanted.push(js_literal("rbsp_stop_one_bit=1"));
+        var count = wanted.length();
+        for (var w: u32 = 0; w < count; w++) {
+            var field = wanted.at(w);
+            assert_ok_with(js_includes(after, field), fmt("{} is not in {}").v(field).v(after.call1("slice", js_int(end))).js());
+        }
+        var stop = after.call1("indexOf", js_literal("rbsp_stop_one_bit=1")).i32();
+        var rest = after.call1("slice", js_int(stop + 1));
+        var rest_count = rest.length();
+        var aligned = true;
+        for (var r: u32 = 0; r < rest_count; r++) {
+            if !rest.at(r).equals("rbsp_alignment_zero_bit=0") { aligned = false; }
+        }
+        assert_ok(aligned, "only rbsp_alignment_zero_bit=0 after rbsp_stop_one_bit=1");
+    }
+}
+
+fn not_fitting(t: Test*): void {
+    var sps = read_description(bytes("01640c1fffe1001367640c1fac18d00a00b74d40404041e1108d4001000468ce3c80fdf8f800")).must().get("sps");
+    assert_throws(label_sps(sps, 1280, 722, "bt709"), error_message("The browser's encoder returned 1280x720 instead of 1280x722"), js_undefined());
+    assert_throws(label_sps(sps.call2("subarray", js_int(0), js_int(9)), 1280, 720, "bt709"), error_message("The browser's encoder returned a damaged SPS"),
+        js_undefined());
+    assert_throws(label_sps(bytes("677a000abcd94426c044000003000400000300f03c489658"), 64, 64, "bt709"),
+        error_message("The browser's encoder did not return 4:2:0 video"), js_undefined());
+}
+
+fn reordering(t: Test*): void {
+    var names: u8*[5] = {"Firefox, High", "x264", "x264, cropped", "x264, interlaced", "x264, with buffer models"};
+    var sizes: i32[10] = {1280, 720, 1280, 720, 1920, 1080, 1920, 1080, 1280, 720};
+    var sets: u8*[5] = {
+        "6764001fac2cac05005ba10000030001000003003c0da0884538",
+        "6764001facd9405005bbff000300041000000300100000030320f1831960",
+        "67640028acd940780227e5c044000003000400000300f03c60c658",
+        "67640028acd94078044fde0220000003002000000783e2c5b2c0",
+        "6764001facd9405005bb0110000003001000000303ce26000f424001e84e4c30078c18cb",
+    };
+    for (var i = 0; i < 5; i++) {
+        assert_throws(label_sps(bytes(sets[i]), sizes[i * 2], sizes[i * 2 + 1], "bt709"), error_message("The browser's encoder may reorder frames"),
+            js_text(names[i]));
+    }
+}
+
+fn unusable_descriptions(t: Test*): void {
+    var good = js_literal("01640c1fffe1001367640c1fac18d00a00b74d40404041e1108d4001000468ce3c80fdf8f800");
+    var whats = js_array();
+    var bads = js_array();
+    whats.push(js_literal("empty")); bads.push(js_literal(""));
+    whats.push(js_literal("Annex B")); bads.push(js_literal("0000000167640c1f"));
+    whats.push(js_literal("2-byte lengths")); bads.push(good.call2("replace", js_literal("01640c1fff"), js_literal("01640c1ffd")));
+    whats.push(js_literal("no SPS")); bads.push(good.call2("replace", js_literal("ffe1"), js_literal("ffe0")));
+    whats.push(js_literal("cut off")); bads.push(good.call2("slice", js_int(0), js_int(40)));
+    var count = whats.length();
+    for (var i: u32 = 0; i < count; i++) {
+        var hex = bads.at(i);
+        var data = js_global("Uint8Array").call1("from", js_global("Buffer").call2("from", hex, js_literal("hex")));
+        assert_throws(read_description(data), error_message("The browser's encoder returned an unusable description"), whats.at(i));
+    }
+}
+
+// [0, 0, 0, size, type, ...new Array(size - 1).fill(7)]
+fn unit(type: i32, size: i32): JsValue {
+    var result = js_array();
+    result.push(js_int(0));
+    result.push(js_int(0));
+    result.push(js_int(0));
+    result.push(js_int(size));
+    result.push(js_int(type));
+    for (var i = 1; i < size; i++) { result.push(js_int(7)); }
+    return result;
+}
+
+fn concat_all(lists: JsValue): JsValue {
+    var all = js_array();
+    var count = lists.length();
+    for (var i: u32 = 0; i < count; i++) { all = all.call1("concat", lists.at(i)); }
+    return js_global("Uint8Array").call1("from", all);
+}
+
+fn only_slices(t: Test*): void {
+    // Delimiter, parameter sets, enhancement information, a prefix of a layer, filler
+    var extra = js_array();
+    var types: i32[6] = {9, 103, 104, 6, 110, 12};
+    for (var i = 0; i < 6; i++) { extra = extra.call1("concat", unit(types[i], 3)); }
+    var first = keep_slices(concat_all(js_array3(extra, unit(101, 5), unit(101, 3)))).must();
+    assert_deep_equal(first, js_object().with("data", concat_all(js_array2(unit(101, 5), unit(101, 3)))).with("isKey", js_bool(true)), js_undefined());
+    var second = keep_slices(concat_all(js_array2(unit(9, 3), unit(65, 3)))).must();
+    assert_deep_equal(second, js_object().with("data", concat_all(js_array2(unit(65, 3), js_array()))).with("isKey", js_bool(false)), js_undefined());
+    assert_throws(keep_slices(js_global("Uint8Array").call1("from", extra)), js_regex("empty frame", ""), js_undefined());
+    assert_throws(keep_slices(js_new1("Uint8Array", js_parse('[0, 0, 0, 9, 65]'))), js_regex("damaged frame", ""), js_undefined());
+    assert_throws(keep_slices(js_new1("Uint8Array", js_parse('[0, 0, 0, 0, 65]'))), js_regex("damaged frame", ""), js_undefined());
+    assert_throws(keep_slices(js_new1("Uint8Array", js_parse('[0, 0, 1]'))), js_regex("damaged frame", ""), js_undefined());
+}
+
+fn register(): void {
+    package_open();
+    var sets = js_array();
+    for (var d: usize = 0; d < DescriptionCount; d++) {
+        var sps = read_description(bytes(Descriptions[d * 2 + 1])).must().get("sps");
+        sets.push(js_array_of4(js_text(Descriptions[d * 2]), js_int(1280), js_int(720), sps));
+    }
+    sets.push(js_array_of4(js_literal("x264, cropped"), js_int(1920), js_int(1080), bytes("67640028acb200f0044fcbff80018002080000030008000003019078c19240")));
+    sets.push(js_array_of4(js_literal("x264, interlaced"), js_int(1920), js_int(1080), bytes("67640028ace401e0113f7ff8001800208000000300800000190f8b1724")));
+    sets.push(js_array_of4(js_literal("x264, cropped on two sides"), js_int(34), js_int(18), bytes("6742c00ad90d78888c0440000003004000000f03c48992")));
+    sets.push(js_array_of4(js_literal("x264, with buffer models"), js_int(1280), js_int(720),
+        bytes("6764001facb200a00b77fe000600082000000300200000064c4c001e848003d09c98600f183248")));
+    sets.push(js_array_of4(js_literal("scaling lists"), js_int(64), js_int(48), with_scaling_lists()));
+    avc_tests.sets = sets.keep();
+    var count = sets.length();
+    for (var i: u32 = 0; i < count; i++) {
+        test_options(fmt("relabeled SPS: {}").v(sets.at(i).at(0)).text(), needs_ffmpeg(), 0.0, relabeled, convert(usize, i));
+    }
+    test("an SPS that does not fit is refused", not_fitting, 0);
+    test("an encoder that says it may reorder frames is refused", reordering, 0);
+    test("descriptions that cannot be used are refused", unusable_descriptions, 0);
+    test("only the slices of a frame are kept", only_slices, 0);
+}
+
+fn js_array_of4(a: JsValue, b: JsValue, c: JsValue, d: JsValue): JsValue { var array = js_array3(a, b, c); array.push(d); return array; }
+
+export fn test_main(host: u32): u32 { return run_test_file(host, register); }

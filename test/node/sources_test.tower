@@ -1,0 +1,27 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The tests that stand beside the sources they check (src/**/*_test.tower), all in this one module. Each of those files
+// has a function register that adds its tests; a new one is imported and listed here.
+import tower;
+import library.js.testing;
+import ..src.browser.blend_test as blend_test;
+import ..src.browser.converter_shader_test as converter_shader_test;
+import ..src.browser.layout_test as layout_test;
+import ..src.browser.webgl_shader_test as webgl_shader_test;
+import ..src.module.memory_test as memory_test;
+import ..src.webgpu.headers_test as headers_test;
+import ..src.webgpu.passes_test as passes_test;
+import ..src.webgpu.tables_test as tables_test;
+
+fn register(): void {
+    describe("blend", blend_test.register, 0);
+    describe("converter_shader", converter_shader_test.register, 0);
+    describe("layout", layout_test.register, 0);
+    describe("webgl_shader", webgl_shader_test.register, 0);
+    describe("memory", memory_test.register, 0);
+    describe("webgpu headers", headers_test.register, 0);
+    describe("webgpu passes", passes_test.register, 0);
+    describe("webgpu tables", tables_test.register, 0);
+}
+
+export fn test_main(host: u32): u32 { return run_test_file(host, register); }

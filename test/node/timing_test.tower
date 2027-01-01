@@ -1,0 +1,150 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// When each frame is shown, in both encoders.
+import tower;
+import library.js;
+import library.js_async;
+import library.float_math;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.frames;
+import .support.mp4;
+import .support.ffmpeg;
+import .support.package;
+
+var width = 64;
+var height = 48;
+
+enum Encoder: u8 { Sync, Worker }
+
+// The frames, each { data, duration } (duration undefined or seconds).
+fn make(count: i32, durations: f64*): JsValue {
+    var frames = patterns(width, height, count);
+    var result = js_array();
+    for (var i: i32 = 0; i < count; i++) {
+        var duration = durations == null || durations[i] != durations[i] ? js_undefined() : js_number(durations[i]);
+        result.push(js_object().with("data", frames.at(convert(u32, i))).with("duration", duration));
+    }
+    return result;
+}
+
+// Encodes with one of the encoders; `rate`, unless NaN, is set as frameRate before finalize.
+fn encode(kind: Encoder, settings: JsValue, frames: JsValue, rate: f64): JsValue {
+    var count = frames.length();
+    var file = js_undefined();
+    if kind == Encoder.Sync {
+        var encoder = wait(hme().call0("createH264MP4Encoder"));
+        js_global("Object").call3("assign", encoder, js_object().with("width", js_int(width)).with("height", js_int(height)), settings).must();
+        encoder.call0("initialize").must();
+        for (var i: u32 = 0; i < count; i++) {
+            var frame = frames.at(i);
+            var duration = frame.get("duration");
+            var options = duration.is_undefined() ? js_undefined() : js_object().with("duration", duration);
+            encoder.call2("addFrameRgba", frame.get("data"), options).must();
+        }
+        if rate == rate { encoder.set_number("frameRate", rate); }
+        file = encoder.call0("finalize").must();
+        encoder.call0("delete").must();
+    } else {
+        var options = js_object().with("width", js_int(width)).with("height", js_int(height)).with("workers", js_int(2)).assign(settings);
+        var encoder = wait(hme().call1("createH264MP4WorkerEncoder", options));
+        for (var i: u32 = 0; i < count; i++) {
+            var frame = frames.at(i);
+            var duration = frame.get("duration");
+            var frame_options = duration.is_undefined() ? js_undefined() : js_object().with("duration", duration);
+            wait(encoder.call2("addFrame", js_object().with("data", frame.get("data")).with("format", js_literal("rgba")), frame_options));
+        }
+        if rate == rate { encoder.set_number("frameRate", rate); }
+        file = wait(encoder.call0("finalize"));
+        encoder.call0("delete").must();
+    }
+    return file;
+}
+
+// Frame i must start at starts[i] seconds, to within a tick, however long the video is (starts has count + 1 values).
+fn check_starts(file: JsValue, count: u32, starts: f64*): void {
+    var track = video_track(file);
+    var samples = track.get("samples");
+    var timescale = track.get_number("timescale");
+    var duration = track.get_number("duration");
+    assert_equal(samples.get("length"), js_number(convert(f64, count)), js_undefined());
+    for (var i: u32 = 0; i < count; i++) {
+        var start = samples.at(i).get_number("start");
+        assert_ok_with(f64_abs(start - starts[i] * timescale) <= 1.0,
+            fmt("frame {} starts at {}, not {}").u(i).n(start / timescale).n(starts[i]).js());
+    }
+    assert_ok_with(f64_abs(duration - starts[count] * timescale) <= 1.0, js_undefined());
+    if !has_ffmpeg() { return; }
+    var probed = probe(save_mp4(file));
+    var packets = probed.get("packets");
+    var packet_count = packets.length();
+    for (var i: u32 = 0; i < packet_count; i++) {
+        var pts = packets.at(i).get("pts_time");
+        assert_ok_with(f64_abs(pts.number() - starts[i]) < 0.0001, fmt("ffprobe: frame {} at {}").u(i).v(pts).js());
+    }
+    var stream_duration = probed.get("streams").at(0).get("duration").number();
+    assert_ok_with(f64_abs(stream_duration - starts[count]) < 0.001, js_undefined());
+}
+
+var Rates: f64[9] = {1.0, 24.0, 30.0, 60.0, 144.0, 23.976, 29.97, 59.94, 0.5};
+
+fn kind_of(context: usize): Encoder { return context >= 100 ? Encoder.Worker : Encoder.Sync; }
+
+fn frames_per_second(t: Test*): void {
+    var rate = Rates[t.context % 100];
+    var starts = alloc(f64, 101);
+    defer free(starts);
+    for (var i = 0; i <= 100; i++) { starts[i] = convert(f64, i) / rate; }
+    check_starts(encode(kind_of(t.context), js_object().with_number("frameRate", rate), make(100, null), 0.0 / 0.0), 100, starts);
+}
+
+fn retimed(t: Test*): void {
+    var rates: f64[3] = {12.0, 29.97, 60.0};
+    var starts = alloc(f64, 46);
+    defer free(starts);
+    for (var r = 0; r < 3; r++) {
+        var file = encode(kind_of(t.context), js_parse('{ frameRate: 30 }'), make(45, null), rates[r]);
+        for (var i = 0; i <= 45; i++) { starts[i] = convert(f64, i) / rates[r]; }
+        check_starts(file, 45, starts);
+    }
+}
+
+fn own_durations(t: Test*): void {
+    var cycle: f64[5] = {0.5, 1.0 / 60.0, 0.1, 1.0 / 3.0, 2.0};
+    var durations: f64[30] = default;
+    for (var i = 0; i < 30; i++) { durations[i] = cycle[i % 5]; }
+    var starts: f64[31] = default;
+    starts[0] = 0.0;
+    for (var i = 0; i < 30; i++) { starts[i + 1] = starts[i] + durations[i]; }
+    check_starts(encode(kind_of(t.context), js_object(), make(30, &durations[0]), 0.0 / 0.0), 30, &starts[0]);
+}
+
+fn mixed_durations(t: Test*): void {
+    var durations: f64[20] = default;
+    for (var i = 0; i < 20; i++) { durations[i] = i % 2 != 0 ? 0.25 : 0.0 / 0.0; }
+    var file = encode(kind_of(t.context), js_parse('{ frameRate: 30 }'), make(20, &durations[0]), 10.0);
+    var starts: f64[21] = default;
+    for (var i = 0; i <= 20; i++) {
+        var half = convert(f64, i) / 2.0;
+        starts[i] = f64_ceil(half) * 0.1 + f64_floor(half) * 0.25;
+    }
+    check_starts(file, 20, &starts[0]);
+}
+
+fn encoder_suite(context: usize): void {
+    for (var r: usize = 0; r < 9; r++) {
+        test(fmt("{} frames per second").n(Rates[r]).text(), frames_per_second, context + r);
+    }
+    test("frameRate changed after initialize retimes every frame (issue #10)", retimed, context);
+    test("a duration of its own for every frame", own_durations, context);
+    test("frames without a duration follow frameRate, and the others do not", mixed_durations, context);
+}
+
+fn register(): void {
+    package_open();
+    describe("sync", encoder_suite, 0);
+    describe("worker", encoder_suite, 100);
+}
+
+export fn test_main(host: u32): u32 { return run_test_file(host, register); }

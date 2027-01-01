@@ -1,0 +1,64 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Tests of blend.tower: a blended channel is what a Uint8ClampedArray stores for channel * alpha / 255, which it rounds
+// to the nearest integer and ties to the even one.
+import tower;
+import library.testing;
+import library.js.testing;
+import blend;
+
+// ToUint8Clamp of the ECMAScript specification for a quotient from 0 to 255.
+fn uint8_clamp(value: f64): u8 {
+    var floor = convert(f64, convert(u32, value));
+    if floor + 0.5 < value { return convert(u8, convert(u32, floor) + 1); }
+    if value < floor + 0.5 { return convert(u8, convert(u32, floor)); }
+    var whole = convert(u32, floor);
+    return convert(u8, whole % 2 == 0 ? whole : whole + 1);
+}
+
+fn every_pixel_test(t: Test*): void {
+    // Every channel value with every alpha, in pixels of four bytes.
+    var length: usize = 256 * 256 * 4;
+    var pixels = alloc(u8, length);
+    defer free(pixels);
+    for (var value: u32 = 0; value < 256; value++) {
+        for (var alpha: u32 = 0; alpha < 256; alpha++) {
+            var at = convert(usize, value * 256 + alpha) * 4;
+            pixels[at] = convert(u8, value);
+            pixels[at + 1] = convert(u8, 255 - value);
+            pixels[at + 2] = convert(u8, value ^ 85);
+            pixels[at + 3] = convert(u8, alpha);
+        }
+    }
+    assert(!is_opaque(pixels, length), "some pixels are transparent");
+    var wanted = alloc(u8, length);
+    defer free(wanted);
+    for (var at: usize = 0; at < length; at += 4) {
+        var alpha = convert(f64, pixels[at + 3]);
+        for (var channel = at; channel < at + 3; channel++) {
+            wanted[channel] = uint8_clamp(convert(f64, pixels[channel]) * alpha / 255.0);
+        }
+        wanted[at + 3] = pixels[at + 3];
+    }
+    blend_with_black(pixels, length);
+    var same = true;
+    for (var at: usize = 0; at < length; at++) { same = same && pixels[at] == wanted[at]; }
+    assert(same, "the same bytes as a Uint8ClampedArray of channel * alpha / 255");
+}
+
+fn opaque_pixels_test(t: Test*): void {
+    // Opaque pixels stay as they are, also when the colors would show a missing alpha check.
+    var pixels: u8[16] = {10, 20, 30, 255, 0, 0, 0, 255, 255, 255, 255, 255, 1, 2, 3, 255};
+    assert(is_opaque(&pixels[0], 16), "opaque");
+    blend_with_black(&pixels[0], 16);
+    assert(pixels[0] == 10 && pixels[1] == 20 && pixels[2] == 30 && pixels[12] == 1, "unchanged");
+    pixels[7] = 254;
+    assert(!is_opaque(&pixels[0], 16), "one pixel is not");
+    blend_with_black(&pixels[0], 16);
+    assert(pixels[0] == 10 && pixels[4] == 0 && pixels[8] == 255 && pixels[12] == 1, "only that one changes");
+}
+
+fn register(context: usize): void {
+    test("every channel value with every alpha", every_pixel_test, 0);
+    test("opaque pixels stay as they are", opaque_pixels_test, 0);
+}

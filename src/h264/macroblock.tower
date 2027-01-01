@@ -1,0 +1,74 @@
+// Encoding of one macroblock: caches the input, chooses among skip, inter and intra modes, predicts chroma, then writes
+// (cavlc.tower) and deblocks (deblock.tower) the macroblock.
+//
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md). Based on minih264, see THIRD_PARTY_LICENSES.md.
+import tower;
+import types;
+import motion;
+import inter;
+import intra;
+import search;
+import kernels;
+import cavlc;
+import deblock;
+import library.c_integers;
+
+// Encodes the macroblock at enc.mb.x, enc.mb.y
+fn mb_encode(enc: Encoder*): void {
+    var top = enc.top_line + 48 + enc.mb.x * 32;
+    var left = enc.top_line;
+    enc.mb.avail = mb_avail_flag(enc);
+    var avail = enc.mb.avail;
+
+    if enc.frame.cropping_flag != 0 && ((enc.mb.x + 1) * 16 > enc.param.width || (enc.mb.y + 1) * 16 > enc.param.height) {
+        pix_copy_cropped_mb(&enc.scratch.mb_pix_inp[0], 16, mb_input_luma(enc), enc.inp.stride[0],
+            min(16, enc.param.width - enc.mb.x * 16),
+            min(16, enc.param.height - enc.mb.y * 16));
+    } else {
+        copy_16x16(&enc.scratch.mb_pix_inp[0], 16, mb_input_luma(enc), enc.inp.stride[0]);
+    }
+
+    if (avail & AVAIL_L) == 0 {
+        left = null;
+    }
+    if (avail & AVAIL_T) == 0 {
+        top = null;
+    }
+
+    enc.pbest = &enc.scratch.mb_pix_store[0];
+    enc.ptest = enc.pbest + 256;
+    enc.mb.type = 0;
+    enc.mb.cost = 0x7FFFFFFF;
+
+    if enc.slice.type == SLICE_TYPE_P {
+        inter_choose_mode(enc);
+        enc.mv_before[enc.mb.num] = enc.mb.mv[0];
+    }
+
+    if enc.mb.type >= 0 {
+        intra_choose_16x16(enc, left, top, avail);
+        // Intra 4x4 in P slices only at the slower speeds
+        if enc.run_param.encode_speed < 2 || enc.slice.type != SLICE_TYPE_P {
+            intra_choose_4x4(enc);
+        }
+    }
+
+    if enc.mb.type < 5 {
+        mv_clusters_update(enc, enc.mb.mv[0]);
+    }
+
+    if enc.mb.type >= 5 {
+        var pred = enc.ptest;
+        intra_predict_chroma(pred, pix_offset(left, 16), pix_offset(top, 16), enc.mb.i16.pred_mode_luma);
+    } else if enc.mb.type >= 0 { // the skip test has predicted chroma already
+        interpolate_chroma(enc, mb_abs_mv(enc, enc.mb.mv[0]));
+    }
+
+    mb_write(enc, 0);
+
+    if enc.speed.disable_deblock == 0 {
+        var mbx = enc.mb.x;
+        var mby = enc.mb.y;
+        mb_deblock(&enc.df, enc.mb.type, enc.rc.prev_qp, mbx, mby, &enc.dec);
+    }
+}

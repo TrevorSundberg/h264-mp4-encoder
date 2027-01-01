@@ -1,0 +1,15 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Where the tables of tables.tower start in the buffer `tables`, which the shaders read.
+// tables_test.tower checks these against the tables it builds.
+import tower;
+
+/// coeff_token for nC 0-1, 2-3, 4-7 and 8+ start at 0, 68, 136 and 204, then the one for chroma DC.
+var TABLE_CHROMA_TOKEN: u32 = 272;
+var TABLE_ZEROS: u32 = 292;
+var TABLE_CHROMA_ZEROS: u32 = 548;
+var TABLE_RUNS: u32 = 564;
+var TABLE_PATTERNS: u32 = 692;
+var TABLE_DEBLOCKING: u32 = 740;
+/// Rounds of 16 parts of the deblocking filter, when inner edges need it too (deblocking.tower).
+var DEBLOCKING_ROUNDS: u32 = 15;

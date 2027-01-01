@@ -1,0 +1,98 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import library.js.node;
+import library.js_async;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.package;
+import .support.browsers;
+import library.js.test_server;
+import harness;
+import suite_sources;
+import gpu;
+import webcodecs;
+import webgpu;
+
+// The tests that every browser runs. Each browser's file here runs them in one browser.
+
+var ContentSecurityPolicy: u8* = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'";
+
+fn suite_headers(context: usize, path: JsValue): JsValue {
+    var headers = js_object();
+    if path.equals("/page/csp.html") {
+        headers.set_literal("Content-Security-Policy", ContentSecurityPolicy);
+        return headers;
+    }
+    if path.call1("startsWith", js_literal("/latest/")).truthy() { headers.set("Location", path.call2("replace", js_literal("/latest/"), js_literal("/package/"))); }
+    return headers;
+}
+
+// <script src> of a file, with the version 1 example.
+fn script_v1(t: Test*, page: Page*, context: usize): void {
+    var answer = Page_run(page, "suite_script_v1", js_undefined());
+    var length = answer.at(0);
+    var is_array = answer.at(1);
+    var worker_length = answer.at(2);
+    assert_ok(is_array.truthy() && length.number() > 500.0, null);
+    assert_equal(worker_length, length, js_undefined());
+}
+
+fn slim(t: Test*, page: Page*, context: usize): void {
+    var files = Page_run(page, "suite_slim", js_undefined());
+    assert_deep_equal(files, js_parse("[true, true]"), js_undefined());
+}
+
+fn close_suite(t: Test*): void {
+    js_await(suite.browser.call0("close"));
+    Server_close(suite.server);
+}
+
+// The tests of this file before gpu_tests(); suite_tests_after_gpu() has the ones after it.
+fn suite_tests_before_gpu(): void {
+    var sources: u8*[2] = {"/package/dist/h264-mp4-encoder.min.js", "/package/embuild/dist/h264-mp4-encoder.web.js"};
+    for (var i = 0; i < 2; i++) {
+        var title = fmt("<script src> of {}, with the version 1 example").s(sources[i]).text();
+        var scripts = js_array();
+        scripts.push(js_text(sources[i]));
+        page_test_at(title, script_v1, 0, script_page(scripts));
+    }
+    page_test("slim loads simd.wasm by itself", slim, 0);
+    suite_canvas_tests();
+}
+
+fn suite_tests_after_gpu(): void { suite_after_gpu_tests(); }
+
+fn suite_tests_after_webgpu(): void { suite_csp_tests(); }
+
+fn register_tests(context: usize): void {
+    after(close_suite, 0);
+    suite_tests_before_gpu();
+    gpu_tests();
+    suite_tests_after_gpu();
+    webcodecs_tests();
+    webgpu_tests();
+    suite_tests_after_webgpu();
+}
+
+fn run_suite(name: u8*): void {
+    package_open();
+    var browser = launch(test_checkout(), name);
+    if browser.is_string() {
+        test_skip(name, js_copy_text(browser));
+        return;
+    }
+    suite.name = name;
+    suite.browser = browser.keep();
+    var mounts = test_mounts().with("/vue/", js_path_join(test_checkout(), js_literal("node_modules/@vue/reactivity/dist")));
+    suite.server = serve(mounts, suite_headers, 0);
+    suite.is_software = draws_in_software(browser, suite.server.origin);
+    // Firefox is off by up to 12 in the blue of saturated colors when it plays a video, and so is
+    // Chrome without a graphics card. Firefox shows the very same pixels for a file from x264, while
+    // Chrome with one and ffmpeg show the right ones for both.
+    // WebKit on Linux is off by up to 5.
+    suite.tolerance = name == "firefox" || suite.is_software ? 13 : name == "webkit" ? 5 : 4;
+    describe_options(fmt("{} {}").s(name).v(browser.call0("version")).text(), null, 1200000.0, register_tests, 0);
+}

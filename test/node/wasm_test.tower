@@ -1,0 +1,337 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The wasm option, in all its forms, for both encoders.
+import tower;
+import library.js;
+import library.js.node;
+import library.js_async;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.frames;
+import .support.package;
+
+var width = 128;
+var height = 96;
+
+enum Encoder: u8 { Sync, Worker }
+
+struct WasmTests {
+    frames: JsValue;
+    // { simd, scalar }: the bytes of both builds.
+    bytes: JsValue;
+    server: JsValue;
+    origin: JsValue;
+}
+var wasm_tests: WasmTests = default;
+
+fn encode(kind: Encoder, options: JsValue, settings: JsValue): JsValue {
+    var count = wasm_tests.frames.length();
+    if kind == Encoder.Sync {
+        var encoder = wait(hme().call1("createH264MP4Encoder", options));
+        js_global("Object").call3("assign", encoder, js_object().with("width", js_int(width)).with("height", js_int(height)), settings).must();
+        encoder.call0("initialize").must();
+        for (var i: u32 = 0; i < count; i++) { encoder.call1("addFrameRgba", wasm_tests.frames.at(i)).must(); }
+        var file = encoder.call0("finalize").must();
+        encoder.call0("delete").must();
+        return file;
+    }
+    var all = js_object().with("width", js_int(width)).with("height", js_int(height)).with("workers", js_int(2))
+        .with("groupOfPictures", js_int(10)).assign(options).assign(settings);
+    var encoder = wait(hme().call1("createH264MP4WorkerEncoder", all));
+    for (var i: u32 = 0; i < count; i++) {
+        wait(encoder.call1("addFrame", js_object().with("data", wasm_tests.frames.at(i)).with("format", js_literal("rgba"))));
+    }
+    var file = wait(encoder.call0("finalize"));
+    encoder.call0("delete").must();
+    return file;
+}
+
+// encode() as an async function, for assert_rejects.
+struct EncodeCall { kind: Encoder; options: JsValue; settings: JsValue; }
+fn encode_fiber(context: usize, unused: JsValue): JsValue {
+    var call = bits(EncodeCall*, context);
+    return encode(call.kind, call.options, call.settings);
+}
+
+fn compare(a: JsValue, b: JsValue): JsValue { return js_global("Buffer").call2("compare", a, b); }
+
+// context: the encoder * 10 + 0 for simd, 1 for scalar
+fn every_source(t: Test*): void {
+    var kind = t.context >= 10 ? Encoder.Worker : Encoder.Sync;
+    var build = t.context % 10 == 0 ? js_literal("simd") : js_literal("scalar");
+    var name = fmt("{}.wasm").v(build).js();
+    var expected_file = encode(kind, js_object(), js_object());
+    var file = package_resolve(fmt("h264-mp4-encoder/{}").v(name).js());
+    var bytes = wasm_tests.bytes.get_key(build);
+    var url = fmt("{}/{}").v(wasm_tests.origin).v(name).js();
+    var kinds = js_array();
+    var sources = js_array();
+    kinds.push(js_literal("Buffer"));
+    sources.push(bytes);
+    kinds.push(js_literal("ArrayBuffer"));
+    sources.push(js_new1("Uint8Array", bytes).get("buffer"));
+    kinds.push(js_literal("Module"));
+    sources.push(wait(js_global("WebAssembly").call1("compile", bytes)));
+    kinds.push(js_literal("file: URL"));
+    sources.push(js_new1("URL", file));
+    kinds.push(js_literal("file: string"));
+    sources.push(file);
+    kinds.push(js_literal("http: URL"));
+    sources.push(js_new1("URL", url));
+    kinds.push(js_literal("http: string"));
+    sources.push(url);
+    kinds.push(js_literal("Response"));
+    sources.push(wait(js_global_this().call1("fetch", url)));
+    var count = sources.length();
+    for (var i: u32 = 0; i < count; i++) {
+        var result = encode(kind, js_object().with("wasm", sources.at(i)), js_object());
+        assert_equal(compare(result, expected_file), js_int(0), kinds.at(i));
+    }
+}
+
+// Both factories consume the supplied data before their first await.
+fn wasm_consumed_at_call(t: Test*): void {
+    var factory = t.context == 0 ? "createH264MP4Encoder" : "createH264MP4WorkerEncoder";
+    var options = js_parse('{ width: 16, height: 16, workers: 1 }');
+    var bytes = js_new1("Uint8Array", wasm_tests.bytes.get("simd"));
+    options.set("wasm", bytes);
+    var pending = hme().call1(factory, options);
+    bytes.call1("fill", js_int(0)).must();
+    wait(pending).call0("delete").must();
+
+    var response = js_new1("Response", wasm_tests.bytes.get("scalar"));
+    options.set("wasm", response);
+    pending = hme().call1(factory, options);
+    var consumed = response.get("bodyUsed");
+    wait(pending).call0("delete").must();
+    assert_ok(consumed.truthy(), "the factory read the Response before returning");
+}
+
+fn scalar_matches_simd(t: Test*): void {
+    var kind = t.context != 0 ? Encoder.Worker : Encoder.Sync;
+    var webassembly = js_global("WebAssembly");
+    var simd = js_object().with("wasm", wait(webassembly.call1("compile", wasm_tests.bytes.get("simd"))));
+    var scalar = js_object().with("wasm", wait(webassembly.call1("compile", wasm_tests.bytes.get("scalar"))));
+    var modes = js_array();
+    for (var speed = 0; speed < 11; speed++) { modes.push(js_object().with("speed", js_int(speed))); }
+    var more = js_parse('[{ kbps: 300 }, { temporalDenoise: true }, { quantizationParameter: 10 }, { quantizationParameter: 51 }]');
+    modes = modes.call1("concat", more);
+    var count = modes.length();
+    for (var i: u32 = 0; i < count; i++) {
+        var mode = modes.at(i);
+        assert_equal(compare(encode(kind, scalar, mode), encode(kind, simd, mode)), js_int(0), js_json(mode));
+    }
+}
+
+fn load_failures(t: Test*): void {
+    var kind = t.context != 0 ? Encoder.Worker : Encoder.Sync;
+    var missing = fmt("{}/missing.wasm").v(wasm_tests.origin).js();
+    var call: EncodeCall = {kind: kind, options: js_object().with("wasm", missing), settings: js_object()};
+    assert_rejects(spawn(encode_fiber, bits(usize, &call)),
+        error_message_js(fmt("Cannot load the WebAssembly from {}: HTTP 404").v(missing).js()), js_undefined());
+    call.options = js_object().with("wasm", js_new1("Uint8Array", js_int(8)));
+    assert_rejects(spawn(encode_fiber, bits(usize, &call)), js_regex("^Error: Cannot compile the WebAssembly: .*scalar\\.wasm\\.$", "s"), js_undefined());
+    var here = js_path_join(tests_root(), js_literal("node"));
+    var missing_file = js_node_builtin("node:url").call1("pathToFileURL", js_path_join(here, js_literal("missing.wasm")));
+    call.options = js_object().with("wasm", missing_file);
+    assert_rejects(spawn(encode_fiber, bits(usize, &call)), js_parse('{ code: "ENOENT" }'), js_undefined());
+    assert_ok(encode(kind, js_object(), js_object()).get_number("length") > 0.0, "A failure must not spoil later attempts");
+}
+
+fn error_message_js(message: JsValue): JsValue { return js_object().with("message", message); }
+
+fn avc_record(t: Test*): void {
+    var instance = wait(js_global("WebAssembly").call2("instantiate", wait(js_global("WebAssembly").call1("compile", wasm_tests.bytes.get("simd"))), js_object()));
+    var native = instance.get("exports");
+    native.call0("_initialize").must();
+    var profiles: i32[3] = {66, 77, 100};
+    for (var p = 0; p < 3; p++) {
+        var profile = profiles[p];
+        var sps = js_array_of_numbers7(103, profile, 0, 31, 1, 2, 3);
+        var pps = js_parse('[104, 4, 5]');
+        var muxer = native.call0("hme_muxer_create").must();
+        var video_args: JsValue[8] = {muxer, js_int(width), js_int(height), js_int(1), store(native, sps), js_int(7), store(native, pps), js_int(3)};
+        assert_equal(native.call("hme_muxer_video", &video_args[0], 8), js_int(0), js_undefined());
+        var size = native.call1("hme_muxer_init_segment", muxer).must();
+        var header = js_global("Buffer").call3("from", native.get("memory").get("buffer"), native.call1("hme_muxer_output", muxer), size).must();
+        var at = header.call1("indexOf", js_literal("avcC")).i32() - 4;
+        var record = js_parse('[1]');
+        record.push(js_int(profile));
+        record = record.call1("concat", js_parse('[0, 31, 255, 225, 0, 7]')).call1("concat", sps).call1("concat", js_parse('[1, 0, 3]'))
+            .call1("concat", pps);
+        if profile == 100 { record = record.call1("concat", js_parse('[253, 248, 248, 0]')); }
+        var length = header.call1("readUInt32BE", js_int(at)).i32();
+        var body = js_global("Array").call1("from", header.call2("subarray", js_int(at + 8), js_int(at + length)));
+        assert_deep_equal(body, record, fmt("profile {}").i(profile).js());
+        native.call1("hme_muxer_destroy", muxer).must();
+    }
+}
+
+fn js_array_of_numbers7(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32): JsValue {
+    var values: i32[7] = {a, b, c, d, e, f, g};
+    var array = js_array();
+    for (var i = 0; i < 7; i++) { array.push(js_int(values[i])); }
+    return array;
+}
+
+// A sample of the hme_muxer_samples test: video and sound interleaved, key frames, some frames with durations of
+// their own, and with `refused` == i a frame of 2e6 s, which hme_muxer_sample refuses.
+struct SampleCase {
+    size: i32;
+    flags: i32; // As in a record: 1 a key frame, 2 its own duration, 4 a sound.
+    duration: f64;
+}
+fn sample_case(i: i32, refused: i32): SampleCase {
+    var sound = i % 3 == 2;
+    var flags: i32 = sound ? 6 : (i % 10 == 0 ? 1 : 0);
+    var duration = sound ? 0.02 : 0.0;
+    if !sound && i % 7 == 3 {
+        flags |= 2;
+        duration = 0.05;
+    }
+    if i == refused {
+        flags |= 2;
+        duration = 2000000.0;
+    }
+    return {size: 100 + (i * 37) % 900, flags: flags, duration: duration};
+}
+
+// A muxer with a video track and an AAC track.
+fn sample_muxer(native: JsValue): JsValue {
+    var muxer = native.call0("hme_muxer_create").must();
+    var sps = js_array_of_numbers7(103, 66, 0, 31, 1, 2, 3);
+    var video_args: JsValue[8] = {muxer, js_int(width), js_int(height), js_int(1), store(native, sps), js_int(7), store(native, js_parse('[104, 4, 5]')), js_int(3)};
+    assert_equal(native.call("hme_muxer_video", &video_args[0], 8), js_int(0), js_undefined());
+    var audio_args: JsValue[7] = {muxer, js_int(0), js_int(48000), js_int(2), js_int(1024), store(native, js_parse('[17, 144]')), js_int(2)};
+    assert_equal(native.call("hme_muxer_audio", &audio_args[0], 7), js_int(0), js_undefined());
+    return muxer;
+}
+
+// The muxer's faststart header, copied.
+fn sample_header(native: JsValue, muxer: JsValue): JsValue {
+    var size = native.call1("hme_muxer_faststart", muxer).must();
+    assert_ok(size.number() > 0.0, "faststart");
+    var view = js_global("Buffer").call3("from", native.get("memory").get("buffer"), native.call1("hme_muxer_output", muxer), size).must();
+    return js_global("Buffer").call1("from", view).must();
+}
+
+// One sample through hme_muxer_sample: the status.
+fn sample_one(native: JsValue, muxer: JsValue, c: SampleCase, seconds: f64): JsValue {
+    var args: JsValue[5] = {muxer, js_int((c.flags & 4) != 0 ? 1 : 0), js_int(c.size), js_number((c.flags & 2) != 0 ? c.duration : seconds), js_int(c.flags & 1)};
+    return native.call("hme_muxer_sample", &args[0], 5);
+}
+
+// The records of `count` samples in the module's memory (24 bytes each): their address.
+fn sample_records(native: JsValue, count: i32, refused: i32): JsValue {
+    var pointer = native.call1("hme_alloc", js_int(count * 24)).must();
+    var view = js_new1("DataView", native.get("memory").get("buffer")).must();
+    var base = pointer.i32();
+    for (var i = 0; i < count; i++) {
+        var c = sample_case(i, refused);
+        var at = base + i * 24;
+        // The host's bytes: anything.
+        view.call3("setUint32", js_int(at), js_int(1000 + i), js_bool(true)).must();
+        view.call3("setUint32", js_int(at + 4), js_int(c.size), js_bool(true)).must();
+        view.call3("setUint32", js_int(at + 8), js_int(c.flags), js_bool(true)).must();
+        view.call3("setUint32", js_int(at + 12), js_int(7), js_bool(true)).must();
+        view.call3("setFloat64", js_int(at + 16), js_number(c.duration), js_bool(true)).must();
+    }
+    return pointer;
+}
+
+// What the library's finalize relies on (container.tower record_all): one call gives the file of one call for each
+// sample, stops at a sample that hme_muxer_sample refuses, which hme_muxer_sample then refuses again, changing
+// nothing.
+fn muxer_samples(t: Test*): void {
+    var builds: u8*[2] = {"simd", "scalar"};
+    var count = 60;
+    var refused = 23;
+    var seconds = 1.0 / 30.0;
+    for (var b = 0; b < 2; b++) {
+        var instance = wait(js_global("WebAssembly").call2("instantiate", wait(js_global("WebAssembly").call1("compile", wasm_tests.bytes.get(builds[b]))), js_object()));
+        var native = instance.get("exports");
+        native.call0("_initialize").must();
+        if native.get("hme_muxer_samples").is_undefined() {
+            t.skip_with("this core has no hme_muxer_samples");
+            return;
+        }
+        var name = js_text(builds[b]);
+        var each = sample_muxer(native);
+        for (var i = 0; i < count; i++) { assert_equal(sample_one(native, each, sample_case(i, -1), seconds), js_int(0), name); }
+        var all = sample_muxer(native);
+        var args: JsValue[4] = {all, sample_records(native, count, -1), js_int(count), js_number(seconds)};
+        assert_equal(native.call("hme_muxer_samples", &args[0], 4), js_int(count), name);
+        assert_equal(compare(sample_header(native, all), sample_header(native, each)), js_int(0), name);
+        // With a refused sample.
+        var stopped = sample_muxer(native);
+        var records = sample_records(native, count, refused);
+        var first: JsValue[4] = {stopped, records, js_int(count), js_number(seconds)};
+        assert_equal(native.call("hme_muxer_samples", &first[0], 4), js_int(refused), name);
+        assert_equal(sample_one(native, stopped, sample_case(refused, refused), seconds), js_int(-1), name);
+        var rest: JsValue[4] = {stopped, js_int(records.i32() + (refused + 1) * 24), js_int(count - refused - 1), js_number(seconds)};
+        assert_equal(native.call("hme_muxer_samples", &rest[0], 4), js_int(count - refused - 1), name);
+        var single = sample_muxer(native);
+        for (var i = 0; i < count; i++) {
+            assert_equal(sample_one(native, single, sample_case(i, refused), seconds), js_int(i == refused ? -1 : 0), name);
+        }
+        assert_equal(compare(sample_header(native, stopped), sample_header(native, single)), js_int(0), name);
+    }
+}
+
+// Copies bytes into the module's memory: their address.
+fn store(native: JsValue, data: JsValue): JsValue {
+    var length = data.get("length");
+    var pointer = native.call1("hme_alloc", length).must();
+    js_new3("Uint8Array", native.get("memory").get("buffer"), pointer, length).call1("set", data).must();
+    return pointer;
+}
+
+// The server: the builds by name, with the wrong type on purpose.
+fn serve(context: usize, arguments: JsValue): JsValue {
+    var request = arguments.at(0);
+    var response = arguments.at(1);
+    var name = request.get("url").call1("slice", js_int(1)).call2("replace", js_literal(".wasm"), js_literal(""));
+    var file = wasm_tests.bytes.call1("hasOwnProperty", name).truthy() ? wasm_tests.bytes.get_key(name) : js_undefined();
+    // Deliberately the wrong type, which many servers send.
+    var headers = js_parse('{ "Content-Type": "text/plain" }');
+    response.call2("writeHead", js_int(file.is_undefined() ? 404 : 200), headers).call1("end", file.is_undefined() ? js_literal("not here") : file);
+    return js_undefined();
+}
+
+fn start_server(t: Test*): void {
+    var server = js_node_builtin("node:http").call1("createServer", js_function_arguments(serve, 0)).must();
+    wasm_tests.server = server.keep();
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var listening = js_promise(&resolve, &reject);
+    server.call3("listen", js_int(0), js_literal("127.0.0.1"), resolve);
+    wait(listening);
+    wasm_tests.origin = fmt("http://127.0.0.1:{}").v(server.call0("address").get("port")).js().keep();
+}
+
+fn stop_server(t: Test*): void { wasm_tests.server.call0("close").must(); }
+
+fn encoder_suite(context: usize): void {
+    test("the caller can reuse the Wasm input immediately", wasm_consumed_at_call, context);
+    test("simd.wasm from every kind of source gives the same bytes", every_source, context * 10);
+    test("scalar.wasm from every kind of source gives the same bytes", every_source, context * 10 + 1);
+    test("scalar.wasm matches simd.wasm at every speed and in every mode", scalar_matches_simd, context);
+    test("failures to load reject with the reason", load_failures, context);
+}
+
+fn register(): void {
+    package_open();
+    wasm_tests.frames = patterns(width, height, 25).keep();
+    var fs = js_node_builtin("node:fs");
+    wasm_tests.bytes = js_object().with("simd", fs.call1("readFileSync", package_require_resolve("h264-mp4-encoder/simd.wasm")).must())
+        .with("scalar", fs.call1("readFileSync", package_require_resolve("h264-mp4-encoder/scalar.wasm")).must()).keep();
+    before(start_server, 0);
+    after(stop_server, 0);
+    describe("sync", encoder_suite, 0);
+    describe("worker", encoder_suite, 1);
+    test("the avcC record of the High profile, which browsers' encoders use, has its additional fields", avc_record, 0);
+    test("hme_muxer_samples records as hme_muxer_sample does one by one, and stops where that refuses", muxer_samples, 0);
+}
+
+export fn test_main(host: u32): u32 { return run_test_file(host, register); }

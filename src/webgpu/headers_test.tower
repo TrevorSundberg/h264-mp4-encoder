@@ -1,0 +1,75 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// headers.tower against recorded bytes for the same inputs (reference_headers_test.tower): parameter sets, slice
+// headers, NAL escapes and whole frames.
+import tower;
+import {bytes_equal} from library.byte_span;
+import library.testing;
+import library.js.testing;
+import headers;
+import reference_headers_test;
+
+fn parameter_set_cases_test(t: Test*): void {
+    var failures = 0;
+    for (var i: usize = 0; i < PARAMETER_CASE_COUNT; i++) {
+        var c = &PARAMETER_CASES[i];
+        var sps: u8[64];
+        var pps: u8[64];
+        var sps_length: usize = 0;
+        var pps_length: usize = 0;
+        parameter_sets(c.width, c.height, c.matrix, c.frame_rate, &sps[0], &sps_length, &pps[0], &pps_length);
+        if sps_length != c.sps_length || !bytes_equal(&sps[0], &REFERENCE_BYTES[c.sps], sps_length) { failures++; }
+        if pps_length != c.pps_length || !bytes_equal(&pps[0], &REFERENCE_BYTES[c.pps], pps_length) { failures++; }
+    }
+    assert(failures == 0, "parameter sets differ from the recorded ones");
+}
+
+fn slice_cases_test(t: Test*): void {
+    var failures = 0;
+    for (var i: usize = 0; i < SLICE_CASE_COUNT; i++) {
+        var c = &SLICE_CASES[i];
+        var header: Bits = default;
+        slice_header(&header, c.is_key != 0, c.qp, c.frame_in_group, c.key_frames);
+        if header.length() != c.length || header.bytes_length() != c.bytes || !bytes_equal(header.bytes(), &REFERENCE_BYTES[c.at], c.bytes) {
+            failures++;
+        }
+    }
+    assert(failures == 0, "slice headers differ from the recorded ones");
+}
+
+fn escape_cases_test(t: Test*): void {
+    var failures = 0;
+    for (var i: usize = 0; i < ESCAPE_CASE_COUNT; i++) {
+        var c = &ESCAPE_CASES[i];
+        var out: u8[128];
+        var length = nal_of(&REFERENCE_BYTES[c.raw], c.raw_length, &out[0]);
+        if length != c.nal_length || !bytes_equal(&out[0], &REFERENCE_BYTES[c.nal], length) { failures++; }
+    }
+    assert(failures == 0, "NAL units differ from the recorded ones");
+}
+
+fn frame_cases_test(t: Test*): void {
+    var failures = 0;
+    for (var i: usize = 0; i < FRAME_CASE_COUNT; i++) {
+        var c = &FRAME_CASES[i];
+        var header: Bits = default;
+        slice_header(&header, c.is_key != 0, c.qp, c.frame_in_group, c.key_frames);
+        var start = header.length();
+        var raw = alloc(u8, frame_raw_room(start, c.length));
+        defer free(raw);
+        copy(raw + (start >> 3), &REFERENCE_BYTES[c.coded], c.coded_length);
+        var raw_length = frame_raw(&header, c.length, c.run, raw);
+        var nal = alloc(u8, nal_room(raw_length));
+        defer free(nal);
+        var length = nal_of(raw, raw_length, nal);
+        if length != c.nal_length || !bytes_equal(nal, &REFERENCE_BYTES[c.nal], length) { failures++; }
+    }
+    assert(failures == 0, "frames differ from the recorded ones");
+}
+
+fn register(context: usize): void {
+    test("parameter sets", parameter_set_cases_test, 0);
+    test("slice headers", slice_cases_test, 0);
+    test("NAL escapes", escape_cases_test, 0);
+    test("whole frames", frame_cases_test, 0);
+}

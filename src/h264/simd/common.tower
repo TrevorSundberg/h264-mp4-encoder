@@ -1,0 +1,45 @@
+// SIMD kernels of the H.264 encoder: building blocks shared by the kernels and by the motion search.
+//
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md). Based on minih264, see THIRD_PARTY_LICENSES.md.
+//
+// The kernels use two libraries, which can be mixed: library.simd128 has the operations of WebAssembly SIMD, and
+// library.sse2 those of SSE2 (mm_*), each made of one or a few of them.
+import tower;
+import library.simd128;
+import library.optimization;
+import .types;
+
+// WebAssembly has no instruction for a sum of absolute differences. Differences are summed in eight 16-bit
+// lanes (at most 510 a row, so 16 rows stay far below 32768) and widened once at the end.
+[optimize(OptimizeAlwaysInline)]
+fn abs_diff_u8(a: v128, b: v128): v128 {
+    return v128_or(u8x16_sub_sat(a, b), u8x16_sub_sat(b, a));
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn add_sad_row(sum: v128, a: v128, b: v128): v128 {
+    return i16x8_add(sum, u16x8_extadd_pairwise_u8x16(abs_diff_u8(a, b)));
+}
+
+// Totals of four sums from add_sad_row. Every step fits signed 16 bits: 16 rows of 16 * 255 give at most 65280.
+[optimize(OptimizeAlwaysInline)]
+fn sum_each_of_4(a: v128, b: v128, c: v128, d: v128): v128 {
+    a = i16x8_narrow_i32x4(i32x4_extadd_pairwise_i16x8(a), i32x4_extadd_pairwise_i16x8(b));
+    c = i16x8_narrow_i32x4(i32x4_extadd_pairwise_i16x8(c), i32x4_extadd_pairwise_i16x8(d));
+    a = i16x8_narrow_i32x4(i32x4_extadd_pairwise_i16x8(a), i32x4_extadd_pairwise_i16x8(c));
+    return i32x4_extadd_pairwise_i16x8(a);
+}
+
+// Two rows of 8 pixels in one vector
+[optimize(OptimizeAlwaysInline)]
+fn load_2x8(p: Pixel*, stride: i32): v128 {
+    return v128_load64_lane(&p[stride], v128_load64_zero(p), 1);
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn sum_lanes_u16(sum: v128): i32 {
+    sum = i32x4_extadd_pairwise_i16x8(sum);
+    sum = i32x4_add(sum, i32x4_shuffle(sum, sum, 2, 3, 2, 3));
+    sum = i32x4_add(sum, i32x4_shuffle(sum, sum, 1, 1, 1, 1));
+    return i32x4_extract_lane(sum, 0);
+}

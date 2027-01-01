@@ -1,0 +1,274 @@
+// Motion compensation kernels (sub-pixel interpolation), scalar version.
+//
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md). Based on minih264, see THIRD_PARTY_LICENSES.md.
+//
+// Destinations have a stride of 16 bytes.
+import tower;
+import .types;
+import library.c_integers;
+import library.unaligned;
+import library.swar;
+
+fn byteclip(x: i32): u8 {
+    if x > 255 {
+        x = 255;
+    }
+    if x < 0 {
+        x = 0;
+    }
+    return convert(u8, x);
+}
+
+// The 6-tap half-pel filter (1, -5, 20, 20, -5, 1) over p[0], p[s], ..., p[5*s]
+fn half_pel_filter(p: u8*, s: i32): i32 {
+    var p0: i32 = p[0];
+    var p1: i32 = p[s];
+    var p2: i32 = p[2 * s];
+    var p3: i32 = p[3 * s];
+    var p4: i32 = p[4 * s];
+    var p5: i32 = p[5 * s];
+    return p0 - 5 * p1 + 20 * p2 + 20 * p3 - 5 * p4 + p5;
+}
+
+// Rows of 4, 8 or 16 pixels move as 32- or 64-bit words; other widths byte by byte
+fn copy_wh(src: u8*, src_stride: i32, dst: u8*, w: i32, h: i32): void {
+    if w == 4 {
+        for (var y: i32 = 0; y < h; y++) {
+            store_u32(dst, load_u32(src));
+            dst += 16;
+            src += src_stride;
+        }
+        return;
+    }
+    if w == 16 || w == 8 {
+        for (var y: i32 = 0; y < h; y++) {
+            store_u64(dst, load_u64(src));
+            if w == 16 {
+                store_u64(dst + 8, load_u64(src + 8));
+            }
+            dst += 16;
+            src += src_stride;
+        }
+        return;
+    }
+    for (var y: i32 = 0; y < h; y++) {
+        for (var x: i32 = 0; x < w; x++) {
+            dst[x] = src[x];
+        }
+        dst += 16;
+        src += src_stride;
+    }
+}
+
+fn half_pel_diagonal(src: u8*, src_stride: i32, dst: u8*, w: i32, h: i32): void {
+    var scratch: i16[21 * 16]; // 21 rows of 16 pixels
+
+    // Unrounded sums at half pixels in the horizontal direction, from two rows above the block to three rows below:
+    // an array of w x (h + 5)
+    for (var y: i32 = 0; y < h + 5; y++) {
+        for (var x: i32 = 0; x < w; x++) {
+            scratch[y * w + x] = wrap_i16(half_pel_filter(src + (y - 2) * src_stride + (x - 2), 1));
+        }
+    }
+
+    // The vertical filter over them
+    for (var y: i32 = 0; y < h; y++) {
+        for (var x: i32 = 0; x < w; x++) {
+            var pos = y * w + x;
+            var s0: i32 = scratch[pos];
+            var s1: i32 = scratch[pos + 1 * w];
+            var s2: i32 = scratch[pos + 2 * w];
+            var s3: i32 = scratch[pos + 3 * w];
+            var s4: i32 = scratch[pos + 4 * w];
+            var s5: i32 = scratch[pos + 5 * w];
+            var HalfCoeff = s0 - 5 * s1 + 20 * s2 + 20 * s3 - 5 * s4 + s5;
+
+            dst[y * 16 + x] = byteclip(((HalfCoeff + 512) >> 10));
+        }
+    }
+}
+
+// byteclip((half_pel_filter + 16) >> 5) of eight pixels at once. Byte j of t0..t5 is tap 0..5 of pixel j. Each half
+// (even and odd pixels) works in 16-bit lanes: pos - neg is the filter plus 2576 (positive: neg is at most 2550), and
+// since 2560 = 80 * 32, (pos - neg) >> 5 is ((filter + 16) >> 5) + 80 exactly, from 0 to 415. The clip to 0..255 then
+// selects through bit 15 of the lane plus a bias.
+fn half_pel_filter_lanes(t0: u64, t1: u64, t2: u64, t3: u64, t4: u64, t5: u64): u64 {
+    var pos = t0 + t5 + (t2 + t3) * 20 + 0x0A100A100A100A10;
+    var neg = (t1 + t4) * 5;
+    var t = ((pos - neg) >> 5) & 0x01FF01FF01FF01FF;
+    var ge80 = (((t + 0x7FB07FB07FB07FB0) >> 15) & 0x0001000100010001) * 255;
+    var gt335 = (((t + 0x7EB07EB07EB07EB0) >> 15) & 0x0001000100010001) * 255;
+    return ((t + 0x7FB07FB07FB07FB0) & ge80 & ~gt335) | gt335;
+}
+
+fn half_pel_filter_8(t0: u64, t1: u64, t2: u64, t3: u64, t4: u64, t5: u64): u64 {
+    var even = half_pel_filter_lanes(t0 & SWAR_EVEN_BYTES, t1 & SWAR_EVEN_BYTES, t2 & SWAR_EVEN_BYTES, t3 & SWAR_EVEN_BYTES,
+        t4 & SWAR_EVEN_BYTES, t5 & SWAR_EVEN_BYTES);
+    var odd = half_pel_filter_lanes((t0 >> 8) & SWAR_EVEN_BYTES, (t1 >> 8) & SWAR_EVEN_BYTES, (t2 >> 8) & SWAR_EVEN_BYTES,
+        (t3 >> 8) & SWAR_EVEN_BYTES, (t4 >> 8) & SWAR_EVEN_BYTES, (t5 >> 8) & SWAR_EVEN_BYTES);
+    return even | (odd << 8);
+}
+
+// Widths that are a multiple of 8 go eight pixels at a time (half_pel_filter_8), with the same result
+fn half_pel_horizontal(src: u8*, src_stride: i32, dst: u8*, w: i32, h: i32): void {
+    if (w & 7) == 0 {
+        for (var y: i32 = 0; y < h; y++) {
+            for (var x: i32 = 0; x < w; x += 8) {
+                var p = src + y * src_stride + (x - 2);
+                store_u64(dst + y * 16 + x, half_pel_filter_8(load_u64(p), load_u64(p + 1), load_u64(p + 2), load_u64(p + 3),
+                    load_u64(p + 4), load_u64(p + 5)));
+            }
+        }
+        return;
+    }
+    for (var y: i32 = 0; y < h; y++) {
+        for (var x: i32 = 0; x < w; x++) {
+            dst[y * 16 + x] = byteclip(((half_pel_filter(src + y * src_stride + (x - 2), 1) + 16) >> 5));
+        }
+    }
+}
+
+// Widths that are a multiple of 8 go eight pixels at a time (half_pel_filter_8), with the same result
+fn half_pel_vertical(src: u8*, src_stride: i32, dst: u8*, w: i32, h: i32): void {
+    if (w & 7) == 0 {
+        for (var y: i32 = 0; y < h; y++) {
+            for (var x: i32 = 0; x < w; x += 8) {
+                var p = src + (y - 2) * src_stride + x;
+                store_u64(dst + y * 16 + x, half_pel_filter_8(load_u64(p), load_u64(p + src_stride), load_u64(p + 2 * src_stride),
+                    load_u64(p + 3 * src_stride), load_u64(p + 4 * src_stride), load_u64(p + 5 * src_stride)));
+            }
+        }
+        return;
+    }
+    for (var y: i32 = 0; y < h; y++) {
+        for (var x: i32 = 0; x < w; x++) {
+            dst[y * 16 + x] = byteclip(((half_pel_filter(src + (y - 2) * src_stride + x, src_stride) + 16) >> 5));
+        }
+    }
+}
+
+// dst = (dst + src1 + 1) >> 1 for each pixel, eight at a time
+fn average_16x16(dst: u8*, src1: u8*, src1_stride: i32): void {
+    for (var y: i32 = 0; y < 16; y++) {
+        for (var x: i32 = 0; x < 16; x += 8) {
+            store_u64(dst + y * 16 + x, swar_avg_round_u8x8(load_u64(dst + y * 16 + x), load_u64(src1 + y * src1_stride + x)));
+        }
+    }
+}
+
+// dst = (src0 + src1 + 1) >> 1 for each pixel, all with a stride of 16. Eight pixels at a time where the width is a
+// multiple of 8.
+fn qpel_average_wh_align(src0: u8*, src1: u8*, dst: u8*, wh: Point): void {
+    var w: i32 = wh.x;
+    var h: i32 = wh.y;
+    if (w & 7) == 0 {
+        for (var y: i32 = 0; y < h; y++) {
+            for (var x: i32 = 0; x < w; x += 8) {
+                store_u64(dst + y * 16 + x, swar_avg_round_u8x8(load_u64(src0 + y * 16 + x), load_u64(src1 + y * 16 + x)));
+            }
+        }
+        return;
+    }
+    for (var y: i32 = 0; y < h; y++) {
+        for (var x: i32 = 0; x < w; x++) {
+            dst[y * 16 + x] = wrap_u8(((convert(i32, src0[y * 16 + x]) + convert(i32, src1[y * 16 + x]) + 1) >> 1));
+        }
+    }
+}
+
+fn qpel_interpolate_luma(src: u8*, src_stride: i32, dst: u8*, wh: Point, dxdy: Point): void {
+    var scratch: u8[16 * 16];
+    // Which of the three half-pel filters (horizontal, vertical, diagonal) each fraction needs; + means that the source
+    // is one pixel further (dx == 3: next column, dy == 3: next row), a that two samples are averaged.
+    //  dxdy
+    //  0 1 2 3 +1        -   ha    h    ha+
+    //  1                 va  hva   hda  hv+a
+    //  2                 v   vda   d    v+da
+    //  3                 va+ h+va h+da  h+v+a
+    //  +stride
+    var dx: i32 = dxdy.x;
+    var dy: i32 = dxdy.y;
+    var pos: i32 = 1 << (dx + 4 * dy);
+    var dstused = 0;
+
+    if pos == 1 {
+        copy_wh(src, src_stride, dst, wh.x, wh.y);
+        return;
+    }
+    if (pos & 0xe0ee) != 0 { // 1110 0000 1110 1110
+        half_pel_horizontal(src + ((pos & 0xe000) != 0 ? src_stride : 0), src_stride, dst, wh.x, wh.y);
+        dstused++;
+    }
+    if (pos & 0xbbb0) != 0 { // 1011 1011 1011 0000
+        half_pel_vertical(src + ((pos & 0x8880) != 0 ? 1 : 0), src_stride, dstused != 0 ? &scratch[0] : dst, wh.x, wh.y);
+        dstused++;
+    }
+    if (pos & 0x4e40) != 0 { // 0100 1110 0100 0000
+        half_pel_diagonal(src, src_stride, dstused != 0 ? &scratch[0] : dst, wh.x, wh.y);
+        dstused++;
+    }
+    if (pos & 0xfafa) != 0 { // 1111 1010 1111 1010
+        // Only whole macroblocks (16x16) are averaged.
+        if dstused == 2 {
+            src = &scratch[0];
+            src_stride = 16;
+            var p: Point = {x: 16, y: 16};
+
+            qpel_average_wh_align(src, dst, dst, p);
+            return;
+        } else {
+            src += ((dx + 1) >> 2) + ((dy + 1) >> 2) * src_stride;
+        }
+        average_16x16(dst, src, src_stride);
+    }
+}
+
+fn qpel_interpolate_chroma(src: u8*, src_stride: i32, dst: u8*, wh: Point, dxdy: Point): void {
+    // A vector with a fraction
+    if dxdy.x != 0 || dxdy.y != 0 {
+        var dx: i32 = dxdy.x;
+        var dy: i32 = dxdy.y;
+        var a = (8 - dx) * (8 - dy);
+        var b = dx * (8 - dy);
+        var c = (8 - dx) * dy;
+        var d = dx * dy;
+        var w: i32 = wh.x;
+        if (w & 7) == 0 && bits(u32, dx | dy) < 8 {
+            // Eight pixels at a time, in 16-bit lanes (even and odd pixels apart). The weights are at most 64
+            // and add up to 64, so a lane never exceeds 64 * 255 + 32 and the bytes are those of the loop below.
+            var wa = convert(u64, a);
+            var wb = convert(u64, b);
+            var wc = convert(u64, c);
+            var wd = convert(u64, d);
+            var round: u64 = 0x0020002000200020;
+            for (var h: i32 = wh.y; h > 0; h--) {
+                for (var x: i32 = 0; x < w; x += 8) {
+                    var p0 = load_u64(src + x);
+                    var p1 = load_u64(src + x + 1);
+                    var p2 = load_u64(src + src_stride + x);
+                    var p3 = load_u64(src + src_stride + x + 1);
+                    var even = (p0 & SWAR_EVEN_BYTES) * wa + (p1 & SWAR_EVEN_BYTES) * wb + (p2 & SWAR_EVEN_BYTES) * wc +
+                        (p3 & SWAR_EVEN_BYTES) * wd + round;
+                    var odd = ((p0 >> 8) & SWAR_EVEN_BYTES) * wa + ((p1 >> 8) & SWAR_EVEN_BYTES) * wb +
+                        ((p2 >> 8) & SWAR_EVEN_BYTES) * wc + ((p3 >> 8) & SWAR_EVEN_BYTES) * wd + round;
+                    store_u64(dst + x, ((even >> 6) & SWAR_EVEN_BYTES) | (((odd >> 6) & SWAR_EVEN_BYTES) << 8));
+                }
+                dst += 16;
+                src += src_stride;
+            }
+            return;
+        }
+        for (var h: i32 = wh.y; h > 0; h--) {
+            for (var x: i32 = 0; x < w; x++) {
+                dst[x] = wrap_u8(((
+                   a * convert(i32, src[x]) + b * convert(i32, src[x + 1]) +
+                   c * convert(i32, src[src_stride + x]) + d * convert(i32, src[src_stride + x + 1]) +
+                   32) >> 6));
+            }
+            dst += 16;
+            src += src_stride;
+        }
+    } else {
+        copy_wh(src, src_stride, dst, wh.x, wh.y);
+    }
+}

@@ -1,0 +1,427 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Raw audio in, packets of AAC or Opus out. Samples of any format become floats, are mixed to the
+// channels of the track, resampled to a rate that the codec has, and queued until they fill a
+// packet. The codecs are in aac.tower and opus.tower.
+//
+// The resampler sums its products in another order with SIMD (see `library.resample`), so simd.wasm and
+// scalar.wasm can give different bytes for resampled sound. Every function is compiled for size
+// (OptimizeMinSize): every user downloads this file, and it is fast enough without unrolled loops
+// and copies of functions.
+import tower;
+import library.optimization;
+import library.resample;
+import library.c_integers;
+import .module.hme;
+import aac;
+import common;
+import {Opus, OpusFrame, opus_create, opus_delay, opus_config, opus_max_packet, opus_destroy, opus_encode} from opus;
+
+// Samples per channel that go through all steps at once.
+var Block: u32 = 1024;
+// Louder samples, which are 24 dB above full scale, are certainly a mistake.
+var Loudest: f32 = 16.0;
+
+struct Audio {
+    codec: u32;
+    rate: u32;
+    channels: u32;
+    frame: u32;
+    delay: u32;
+    aac: Aac*;
+    opus: Opus*;
+    packet: u8*;
+    config: u8[32];
+    config_size: u32;
+
+    // The source, which may change on the way.
+    source_rate: u32;
+    source_channels: u32;
+    mix: f32[8][8];  // [of the track][of the source]
+    converter: Resampler;
+    ahead: f64;      // By how much of a sample the output is longer than all sources before that.
+
+    queue: f32*;     // For each channel, `capacity` samples. Packets are made of [head, tail).
+    capacity: u32;
+    head: u32;
+    tail: u32;
+    total: u64;      // Samples that were ever queued, without the silence at the end.
+    encoded: u64;    // The same for those that are in packets.
+    duration: u32;   // Samples in the last packet that count.
+    finished: bool;
+}
+
+// ---------------------------------------------------------------------------------------
+// Channels
+// ---------------------------------------------------------------------------------------
+// The numbers of the bits that stand for them in the channel mask of a WAV file.
+enum Speaker: u8 {
+    Left = 0,
+    Right = 1,
+    Center = 2,
+    Bass = 3,
+    BackLeft = 4,
+    BackRight = 5,
+    Back = 8,
+    SideLeft = 9,
+    SideRight = 10,
+    Mono = 11
+}
+
+var KnownSpeakers: u32 = 0x73F;
+// The masks of sources that have none, as in WAV files, Web Audio and WebCodecs.
+var usual_speakers: u16[8] = {0x4, 0x3, 0x7, 0x33, 0x37, 0x3F, 0x70F, 0x63F};
+// AAC has no layout for the 4 and 7 channels above, so those get one more channel.
+var aac_layouts: u8[8][8] = {
+    {11, 0, 0, 0, 0, 0, 0, 0},  // Mono
+    {0, 1, 0, 0, 0, 0, 0, 0},   // Left, Right
+    {2, 0, 1, 0, 0, 0, 0, 0},   // Center, Left, Right
+    {0, 0, 0, 0, 0, 0, 0, 0},
+    {2, 0, 1, 9, 10, 0, 0, 0},  // Center, Left, Right, SideLeft, SideRight
+    {2, 0, 1, 9, 10, 3, 0, 0},  // ... Bass
+    {0, 0, 0, 0, 0, 0, 0, 0},
+    {2, 0, 1, 9, 10, 4, 5, 3},  // Center, Left, Right, SideLeft, SideRight, BackLeft, BackRight, Bass
+};
+var opus_layouts: u8[8][8] = {
+    {11, 0, 0, 0, 0, 0, 0, 0},  // Mono
+    {0, 1, 0, 0, 0, 0, 0, 0},   // Left, Right
+    {0, 2, 1, 0, 0, 0, 0, 0},   // Left, Center, Right
+    {0, 1, 9, 10, 0, 0, 0, 0},  // Left, Right, SideLeft, SideRight
+    {0, 2, 1, 9, 10, 0, 0, 0},  // Left, Center, Right, SideLeft, SideRight
+    {0, 2, 1, 9, 10, 3, 0, 0},  // ... Bass
+    {0, 2, 1, 9, 10, 8, 3, 0},  // Left, Center, Right, SideLeft, SideRight, Back, Bass
+    {0, 2, 1, 9, 10, 4, 5, 3},  // Left, Center, Right, SideLeft, SideRight, BackLeft, BackRight, Bass
+};
+
+// Adds one speaker of the source to the track, by way of its neighbors if the track lacks it.
+[optimize(OptimizeMinSize)] fn route(a: Audio*, layout: u8*, from: u32, wanted: Speaker, gain: f32): void {
+    var half_power: f32 = 0.70710678;
+    for (var i: u32 = 0; i < a.channels; i++) {
+        if layout[i] == wanted {
+            a.mix[i][from] += gain;
+            return;
+        }
+    }
+    if wanted == Speaker.Mono {
+        if a.channels > 2 && a.channels != 4 {
+            route(a, layout, from, Speaker.Center, gain);
+            return;
+        }
+        route(a, layout, from, Speaker.Left, gain);
+        route(a, layout, from, Speaker.Right, gain);
+    } else if wanted == Speaker.Left || wanted == Speaker.Right {
+        route(a, layout, from, Speaker.Mono, gain * 0.5);
+    } else if wanted == Speaker.Center {
+        route(a, layout, from, Speaker.Left, gain * half_power);
+        route(a, layout, from, Speaker.Right, gain * half_power);
+    } else if wanted == Speaker.SideLeft {
+        route(a, layout, from, Speaker.Left, gain * half_power);
+    } else if wanted == Speaker.SideRight {
+        route(a, layout, from, Speaker.Right, gain * half_power);
+    } else if wanted == Speaker.BackLeft {
+        route(a, layout, from, Speaker.SideLeft, gain);
+    } else if wanted == Speaker.BackRight {
+        route(a, layout, from, Speaker.SideRight, gain);
+    } else if wanted == Speaker.Back {
+        route(a, layout, from, Speaker.BackLeft, gain * half_power);
+        route(a, layout, from, Speaker.BackRight, gain * half_power);
+    }
+    // Bass: small speakers cannot play it anyway, and it would only make the rest quieter.
+}
+
+// ---------------------------------------------------------------------------------------
+// Samples
+// ---------------------------------------------------------------------------------------
+var sample_bytes: u8[9] = {1, 1, 2, 3, 4, 4, 8, 1, 1};
+
+// One byte of telephony (ITU-T G.711): a sign, a power of two, and 4 bits between that and the next.
+[optimize(OptimizeMinSize)] fn expand(byte: u8, is_a_law: bool): f32 {
+    var code = convert(u32, byte) ^ (is_a_law ? 0x55 : 0xFF);
+    var power = code >> 4 & 7;
+    var step = (code & 15) * 2 + 1;
+    var size = is_a_law ? bits(i32, power != 0 ? (step + 32) << (power - 1) : step) * 8
+        : bits(i32, ((step + 32) << power) - 33) * 4;
+    return convert(f32, byte >> 7 != 0 ? size : -size) / 32768.0; // Positive values have a 1 in both.
+}
+
+// A number that no later step can overflow with.
+[optimize(OptimizeMinSize)] fn tame(input: f32): f32 {
+    var value = input == input ? input : 0.0; // Not a number
+    value = value < Loudest ? value : Loudest;
+    return value > -Loudest ? value : -Loudest;
+}
+
+// Reads one channel. `stride` is in bytes.
+[optimize(OptimizeMinSize)] fn load(input: u8*, format: u32, big_endian: bool, stride: usize, count: u32, out: f32*): void {
+    var data = input;
+    var size = convert(u32, sample_bytes[format]);
+    if format == SampleFormat.F32 && !big_endian { // What browsers have, so it is worth a faster way
+        for (var i: u32 = 0; i < count; i++) {
+            out[i] = tame(*bits(f32*, data));
+            data += stride;
+        }
+        return;
+    }
+    for (var i: u32 = 0; i < count; i++) {
+        var word: u64 = 0; // All types begin at the highest bit.
+        for (var b: u32 = 0; b < size; b++) {
+            word |= convert(u64, data[big_endian ? b : size - 1 - b]) << (56 - 8 * b);
+        }
+        var high = convert(u32, word >> 32);
+        var value: f32 = 0.0;
+        if format == SampleFormat.F32 {
+            value = bits(f32, high);
+        } else if format == SampleFormat.F64 {
+            value = convert(f32, bits(f64, word));
+        } else if format == SampleFormat.ALaw || format == SampleFormat.ULaw {
+            value = expand(data[0], format == SampleFormat.ALaw);
+        } else {
+            value = convert(f32, bits(i32, format == SampleFormat.U8 ? high ^ (convert(u32, 1) << 31) : high))
+                / 2147483648.0;
+        }
+        out[i] = tame(value);
+        data += stride;
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The queue in front of the codec
+// ---------------------------------------------------------------------------------------
+// Room for `count` more samples in each channel. False if memory ran out.
+[optimize(OptimizeMinSize)] fn reserve(a: Audio*, count: u32): bool {
+    if a.tail + count <= a.capacity { return true; }
+    var used = a.tail - a.head;
+    if used + count > a.capacity {
+        var capacity = (used + count) * 2;
+        var queue = alloc(f32, convert(usize, capacity) * a.channels);
+        if queue == null { return false; }
+        for (var c: u32 = 0; c < a.channels && used != 0; c++) {
+            copy(queue + c * capacity, a.queue + c * a.capacity + a.head, convert(usize, used) * 4);
+        }
+        free(a.queue);
+        a.queue = queue;
+        a.capacity = capacity;
+    } else {
+        for (var c: u32 = 0; c < a.channels; c++) {
+            copy(a.queue + c * a.capacity, a.queue + c * a.capacity + a.head, convert(usize, used) * 4);
+        }
+    }
+    a.head = 0;
+    a.tail = used;
+    return true;
+}
+
+// Move the available planar samples into the packet queue without an intermediate buffer.
+[optimize(OptimizeMinSize)] fn drain_resampler(a: Audio*): bool {
+    loop {
+        var count = resampler_available(&a.converter);
+        if count == 0 { return true; }
+        if !reserve(a, count) { return false; }
+        if resampler_pull(&a.converter, a.queue + a.tail, a.capacity, count) != count { return false; }
+        a.tail += count;
+        a.total += count;
+    }
+}
+
+// Round up only once across source changes. Rounding every short clip separately
+// would delay what follows.
+[optimize(OptimizeMinSize)] fn end_source(a: Audio*): i32 {
+    var fine = true;
+    if a.source_rate != 0 && a.source_rate != a.rate {
+        fine = resampler_finish(&a.converter, &a.ahead) && drain_resampler(a);
+        resampler_close(&a.converter);
+    }
+    a.source_rate = 0;
+    return fine ? Status.Ok : Status.ErrorMemory;
+}
+
+// What the following samples are. Needed before the first ones, and may change at any time. speakers is
+// the channel mask of a WAV file. The usual one is taken if it is 0 or does not fit.
+[optimize(OptimizeMinSize)] export fn hme_audio_source(a: Audio*, rate: u32, channels: u32, speaker_mask: u32): i32 {
+    if rate < 1000 || rate > 1000000 || channels == 0 || channels > AudioMaxChannels || a.finished {
+        return Status.ErrorArgument;
+    }
+    if rate != a.source_rate {
+        var result = end_source(a);
+        if result < 0 { return result; }
+        if rate != a.rate && !resampler_open(&a.converter, rate, a.rate, a.channels, Block, resample_quality()) {
+            return Status.ErrorMemory;
+        }
+        a.source_rate = rate;
+    }
+
+    // What the resampler holds is mixed already, so other channels leave no gap.
+    a.source_channels = channels;
+    var speakers = speaker_mask;
+    if (speakers & ~KnownSpeakers) != 0 || popcount32(speakers) != channels {
+        speakers = usual_speakers[channels - 1];
+    }
+    a.mix = default;
+    var layout = a.codec == AudioCodec.Aac ? &aac_layouts[a.channels - 1][0] : &opus_layouts[a.channels - 1][0];
+    var rest = speakers;
+    for (var c: u32 = 0; c < channels; c++) {
+        var wanted = ctz32(rest);
+        var side_left = convert(u32, Speaker.SideLeft);
+        if (wanted == Speaker.BackLeft || wanted == Speaker.BackRight) && (speakers >> side_left) == 0 {
+            wanted += side_left - convert(u32, Speaker.BackLeft); // The only two behind the listener are the sides of 5.1.
+        }
+        route(a, layout, c, channels == 1 ? Speaker.Mono : convert(Speaker, wanted), 1.0);
+        rest &= rest - 1;
+    }
+    return Status.Ok;
+}
+
+// Planar data has all samples of the first channel, then all of the second, and so on.
+[optimize(OptimizeMinSize)] export fn hme_audio_add(a: Audio*, data: u8*, frames: u32, format: u32, planar: u32, big_endian: u32): i32 {
+    if format >= SampleFormat.Count || a.source_rate == 0 || a.finished { return Status.ErrorArgument; }
+    var size = convert(usize, sample_bytes[format]);
+    var stride: usize = planar != 0 ? size : size * a.source_channels;
+    var next: usize = planar != 0 ? size * frames : size;
+    var loaded: f32[Block];
+    var at: u32 = 0;
+    while at < frames {
+        var count = frames - at < Block ? frames - at : Block;
+        var out: f32* = null;
+        var span: u32 = 0;
+        if a.source_rate != a.rate {
+            span = a.converter.span;
+            out = resampler_input(&a.converter, 0);
+            var room = resampler_space(&a.converter);
+            count = count < room ? count : room;
+        } else {
+            if !reserve(a, count) { return Status.ErrorMemory; }
+            span = a.capacity;
+            out = a.queue + a.tail;
+        }
+        for (var c: u32 = 0; c < a.channels; c++) {
+            fill(out + c * span, 0, convert(usize, count) * 4);
+        }
+        for (var from: u32 = 0; from < a.source_channels; from++) {
+            load(data + from * next + at * stride, format, big_endian != 0, stride, count, &loaded[0]);
+            for (var c: u32 = 0; c < a.channels; c++) {
+                var gain = a.mix[c][from];
+                var sum = out + c * span;
+                for (var i: u32 = 0; i < count && gain != 0.0; i++) {
+                    sum[i] += loaded[i] * gain;
+                }
+            }
+        }
+        at += count;
+        if a.source_rate != a.rate {
+            if !resampler_push(&a.converter, count) || !drain_resampler(a) { return Status.ErrorMemory; }
+        } else {
+            a.tail += count;
+            a.total += count;
+        }
+    }
+    return Status.Ok;
+}
+
+// No more samples follow.
+[optimize(OptimizeMinSize)] export fn hme_audio_finish(a: Audio*): i32 {
+    var result: i32 = Status.Ok;
+    if !a.finished { result = end_source(a); }
+    a.finished = true;
+    return result;
+}
+
+// ---------------------------------------------------------------------------------------
+// Packets
+// ---------------------------------------------------------------------------------------
+var aac_rates: u32[9] = {48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000};
+
+// The track gets a rate that the codec has and that keeps everything of `rate`, 1 to 8 channels, and
+// about `bitrate` bits per second. Null if an argument is out of range or memory ran out.
+[optimize(OptimizeMinSize)] export fn hme_audio_create(codec: u32, rate: u32, channels: u32, bitrate: u32): Audio* {
+    if codec > AudioCodec.Opus || rate < 1000 || rate > 1000000 || channels == 0 || channels > AudioMaxChannels {
+        return null;
+    }
+    var a = alloc(Audio, 1);
+    if a == null { return null; }
+    *a = default;
+    a.codec = codec;
+    a.channels = channels;
+    if codec == AudioCodec.Aac {
+        if channels == 4 || channels == 7 { a.channels++; }
+        // The lowest rate that keeps everything. Above 48 kHz, that would be spent on what nobody hears.
+        a.rate = rate > 48000 && rate % 11025 == 0 ? 44100 : aac_rates[0];
+        for (var i: usize = 0; i < countof(aac_rates); i++) {
+            a.rate = aac_rates[i] >= rate ? aac_rates[i] : a.rate;
+        }
+        a.frame = AacFrame;
+        a.aac = aac_create(a.rate, a.channels, bitrate);
+        if a.aac != null {
+            a.delay = aac_delay(a.aac);
+            a.config_size = aac_config(a.aac, &a.config[0]);
+            a.packet = alloc(u8, aac_max_packet(a.aac));
+        }
+    } else {
+        a.rate = 48000;
+        a.frame = OpusFrame;
+        a.opus = opus_create(channels, bitrate);
+        if a.opus != null {
+            a.delay = opus_delay(a.opus);
+            a.config_size = opus_config(a.opus, rate, &a.config[0]);
+            a.packet = alloc(u8, opus_max_packet(a.opus));
+        }
+    }
+    if a.packet == null {
+        hme_audio_destroy(a);
+        return null;
+    }
+    return a;
+}
+
+var Destroyed: u32 = 4294967295; // config_size of an Audio that hme_audio_destroy has freed
+
+// Destroying an Audio twice is an error of the host, which would break the heap. The second call returns instead, as
+// long as the block was not given out again in between: destroy clears what it frees and marks the Audio (a config_size
+// that a live one never has) before freeing it.
+[optimize(OptimizeMinSize)] export fn hme_audio_destroy(a: Audio*): void {
+    if a == null || a.config_size == Destroyed { return; }
+    aac_destroy(a.aac);
+    opus_destroy(a.opus);
+    free(a.packet);
+    resampler_close(&a.converter);
+    free(a.queue);
+    a.aac = null;
+    a.opus = null;
+    a.packet = null;
+    a.queue = null;
+    a.config_size = Destroyed;
+    free(a);
+}
+
+// Encodes the next packet. Returns its size, or 0 if that takes more samples, or a negative Status.
+[optimize(OptimizeMinSize)] export fn hme_audio_encode(a: Audio*): i32 {
+    var waiting = a.tail - a.head;
+    if waiting < a.frame {
+        // The codec is late, so the last samples come out only after some silence.
+        if !a.finished || a.total == 0 || a.encoded >= a.total + a.delay { return 0; }
+        if !reserve(a, a.frame - waiting) { return Status.ErrorMemory; }
+        for (var c: u32 = 0; c < a.channels; c++) {
+            fill(a.queue + c * a.capacity + a.tail, 0, convert(usize, a.frame - waiting) * 4);
+        }
+        a.tail += a.frame - waiting;
+    }
+    var samples: f32*[8];
+    for (var c: u32 = 0; c < a.channels; c++) {
+        samples[c] = a.queue + c * a.capacity + a.head;
+    }
+    a.head += a.frame;
+    var left = a.total + a.delay - a.encoded;
+    a.duration = a.finished && left < a.frame ? convert(u32, left) : a.frame;
+    a.encoded += a.frame;
+    var size = a.aac != null ? aac_encode(a.aac, &samples[0], a.packet) : opus_encode(a.opus, &samples[0], a.packet);
+    return bits(i32, size);
+}
+
+[optimize(OptimizeMinSize)] export fn hme_audio_output(a: Audio*): u8* { return a.packet; }
+// Samples in the last packet, at the rate of the track. The very last packet may have fewer.
+[optimize(OptimizeMinSize)] export fn hme_audio_duration(a: Audio*): u32 { return a.duration; }
+// What hme_muxer_audio needs.
+[optimize(OptimizeMinSize)] export fn hme_audio_config(a: Audio*): u8* { return &a.config[0]; }
+[optimize(OptimizeMinSize)] export fn hme_audio_config_size(a: Audio*): u32 { return a.config_size; }
+[optimize(OptimizeMinSize)] export fn hme_audio_rate(a: Audio*): u32 { return a.rate; }
+[optimize(OptimizeMinSize)] export fn hme_audio_channels(a: Audio*): u32 { return a.channels; }
+[optimize(OptimizeMinSize)] export fn hme_audio_delay(a: Audio*): u32 { return a.delay; }

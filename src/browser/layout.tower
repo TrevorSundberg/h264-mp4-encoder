@@ -1,0 +1,38 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// How the GPU converters (WebGL2 in webgl.tower, WebGPU in converters.tower) lay out an I420 frame, for their shaders
+// and for the code that reads the result back. Shader code as well as ordinary code, so nothing here may need the
+// JavaScript bridge.
+import tower;
+
+// Bytes per row of luma in what comes back from the GPU, which works on eight pixels at once. Rows of
+// chroma take half.
+fn stride_of(width: u32): u32 { return (width + 7) / 8 * 8; }
+
+// Rows of each plane of chroma. Both planes together take as many rows of what comes back.
+fn chroma_rows_of(height: u32): u32 { return (height + 1) / 2; }
+
+// Bytes of the frame without the padding of its rows.
+fn frame_bytes(width: u32, height: u32): usize {
+    return convert(usize, width) * height + 2 * convert(usize, (width + 1) / 2) * chroma_rows_of(height);
+}
+
+// Bytes of what comes back from the GPU, with the padding of its rows.
+fn padded_bytes(width: u32, height: u32): usize {
+    return convert(usize, stride_of(width)) * (height + chroma_rows_of(height));
+}
+
+// Removes the padding of the rows, in place: luma, and then two planes of chroma with half as many
+// rows of half the length. Each row moves to the front, so a row never overwrites one not yet moved.
+fn compact_rows(data: u8*, width: u32, height: u32): void {
+    var stride = convert(usize, stride_of(width));
+    var source: usize = 0;
+    var target: usize = 0;
+    for (var row: u32 = 0; row < height + 2 * chroma_rows_of(height); row++) {
+        var half: u32 = row < height ? 1 : 2;
+        var length = convert(usize, (width + half - 1) / half);
+        copy(data + target, data + source, length);
+        source += stride / half;
+        target += length;
+    }
+}

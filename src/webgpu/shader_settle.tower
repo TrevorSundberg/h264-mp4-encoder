@@ -1,0 +1,115 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// settle: chooses among the 64 vectors that the pass before has tried, so that the vectors take few bits.
+import tower;
+import library.float_vectors;
+import library.vector_lanes;
+import library.vector_bits;
+import library.graphics.shader_modules;
+import shader_common;
+import shader_motion_common;
+
+// The difference of each is coded from the median of the ones to the left, above, and above to
+// the right. A macroblock considers its own bits and those of all that depend on it. Those with
+// the same x + 3y modulo 5 do not depend on each other, and choose at the same time. The first 5
+// steps are about full pixels, and from step 10 on it is known which macroblocks are intra.
+
+/// Macroblocks of a row that choose at the same time: ceil(COLUMNS / 5).
+[override] var SETTLE_SHARE: u32;
+
+fn vector_of(p: i32_2): i32_2 {
+    if p.x < 0 || p.y < 0 || p.x >= bits(i32, COLUMNS) || p.y >= bits(i32, ROWS) { return splat2i(0); }
+    var mb = bits(u32, p.y) * COLUMNS + bits(u32, p.x);
+    return unpack_vector(search[COUNT * 2 + mb]);
+}
+fn predicted(a: i32_2, b: i32_2, c: i32_2, y: i32): i32_2 {
+    if y == 0 { return a; }
+    return median(a, b, c);
+}
+// What macroblocks around this one have, and between what limits their medians follow its vector.
+// Everything is the same for both directions, so the 64 vectors only take 8 + 8 steps.
+struct Around {
+    own: i32_2; right: i32_2; right_low: i32_2; right_high: i32_2; below: i32_2; below_low: i32_2; below_high: i32_2;
+    aside: i32_2; aside_low: i32_2; aside_high: i32_2; exists: f32_3;
+}
+fn bits_of(v: i32_4): f32_4 { return convert_lanes(f32_4, first_leading_bit(abs(v)) * 2 + 3); }
+fn rate(a: Around, d: u32, v: i32_4): f32_4 {
+    return bits_of(v - lane(a.own, d))
+        + bits_of(splat4i(lane(a.right, d)) - clamp(v, splat4i(lane(a.right_low, d)), splat4i(lane(a.right_high, d)))) * a.exists.x
+        + bits_of(splat4i(lane(a.below, d)) - clamp(v, splat4i(lane(a.below_low, d)), splat4i(lane(a.below_high, d)))) * a.exists.y
+        + bits_of(splat4i(lane(a.aside, d)) - clamp(v, splat4i(lane(a.aside_low, d)), splat4i(lane(a.aside_high, d)))) * a.exists.z;
+}
+fn halves(at: u32): u32_4 { return {costs[at] & 0xffff, costs[at] >> 16, costs[at + 1] & 0xffff, costs[at + 1] >> 16}; }
+fn offset_of(x: i32, y: i32): i32_2 { return {x, y}; }
+
+[compute(64, 1, 1)]
+fn settle(invocation: ComputeInvocation): void {
+    var id = invocation.global_id;
+    var y = id.x / SETTLE_SHARE;
+    var x = id.x % SETTLE_SHARE * 5 + (wave.x + y * 2) % 5;
+    if y >= ROWS || x >= COLUMNS { return; }
+    var position: u32_2 = {x, y};
+    var p = bits_lanes(i32_2, position);
+    var mb = y * COLUMNS + x;
+    if wave.x >= 10 && motion[mb * 4] == NO_VECTOR { return; }
+    var step: i32 = wave.x < 5 ? 4 : 1;
+    var first = unpack_vector(search[COUNT + mb]) - 3 * step;
+
+    var left = vector_of(p + offset_of(-1, 0));
+    var above = vector_of(p + offset_of(0, -1));
+    var is_last = x + 1 == COLUMNS;
+    var own = predicted(left, above, vector_of(p + (is_last ? offset_of(-1, -1) : offset_of(1, -1))), p.y);
+    var is_still = x == 0 || y == 0 || left == splat2i(0) || above == splat2i(0);
+    var skipped = is_still ? splat2i(0) : own;
+    var right = vector_of(p + offset_of(1, 0));
+    var aside = vector_of(p + offset_of(-1, 1));
+    var right_b = vector_of(p + offset_of(1, -1));
+    var right_c = vector_of(p + (x + 2 >= COLUMNS ? offset_of(0, -1) : offset_of(2, -1)));
+    var below_c = is_last ? left : right;
+    var aside_a = vector_of(p + offset_of(-2, 1));
+    var far = splat2i(y == 0 ? 65536 : 0);
+    var exists: f32_3 = {!is_last ? 1.0 : 0.0, y + 1 < ROWS ? 1.0 : 0.0, y + 1 < ROWS && x > 0 ? 1.0 : 0.0};
+    var around: Around = {
+        own: own, right: right, right_low: min(right_b, right_c) - far, right_high: max(right_b, right_c) + far,
+        below: vector_of(p + offset_of(0, 1)), below_low: min(aside, below_c), below_high: max(aside, below_c),
+        aside: aside, aside_low: min(aside_a, left), aside_high: max(aside_a, left), exists: exists,
+    };
+
+    var places: i32_4 = {0, 1, 2, 3};
+    var weight = frame.lambda * 0.8;
+    var low_x = rate(around, 0, places * step + first.x);
+    var high_x = rate(around, 0, (places + 4) * step + first.x);
+    var low_y = rate(around, 1, places * step + first.y);
+    var high_y = rate(around, 1, (places + 4) * step + first.y);
+    var least: f32 = 1e9;
+    var chosen: u32 = 27; // The middle
+    for (var row: u32 = 0; row < 8; row++) {
+        var a = halves(mb * 32 + row * 4);
+        var b = halves(mb * 32 + row * 4 + 2);
+        var row_bits = (row < 4 ? lane(low_y, row % 4) : lane(high_y, row % 4)) + 3.0;
+        var lows = select_lanes(convert_lanes(f32_4, a) + (low_x + row_bits) * weight, splat4f(1e9), equal_lanes(a, splat4u(65535)));
+        var highs = select_lanes(convert_lanes(f32_4, b) + (high_x + row_bits) * weight, splat4f(1e9), equal_lanes(b, splat4u(65535)));
+        var half = min(lows, highs);
+        var most = min(min(half.x, half.y), min(half.z, half.w));
+        if most < least {
+            least = most;
+            var is_low = equal_lanes(lows, splat4f(most));
+            var is_high = equal_lanes(highs, splat4f(most));
+            chosen = row * 8 + (is_low.x ? 0 : is_low.y ? 1 : is_low.z ? 2 : is_low.w ? 3 : is_high.x ? 4 : is_high.y ? 5 : is_high.z ? 6 : 7);
+        }
+    }
+    // A macroblock without a difference is skipped if nothing else is left, which takes one bit.
+    var place = (skipped - first) / step;
+    if all(greater_equal_lanes(place, splat2i(0))) && all(less_lanes(place, splat2i(8))) && place * step == skipped - first {
+        var i = bits(u32, place.y * 8 + place.x);
+        var cost = (costs[mb * 32 + i / 2] >> (i % 2 * 16)) & 0xffff;
+        var across_bits = place.x < 4 ? lane(low_x, bits(u32, place.x % 4)) : lane(high_x, bits(u32, place.x % 4));
+        var down_bits = place.y < 4 ? lane(low_y, bits(u32, place.y % 4)) : lane(high_y, bits(u32, place.y % 4));
+        var total = across_bits + down_bits - vector_bits(skipped - own) + 1.0;
+        if cost != 65535 && convert(f32, cost) + weight * total < least { chosen = i; }
+    }
+    var choice: u32_2 = {chosen % 8, chosen / 8};
+    var v = pack_vector(first + bits_lanes(i32_2, choice) * step);
+    search[COUNT * 2 + mb] = v;
+    for (var i: u32 = 0; i < 4; i++) { motion[mb * 4 + i] = v; }
+}

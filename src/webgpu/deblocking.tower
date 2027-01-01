@@ -1,0 +1,214 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The order in which the shader `deblock` filters the edges in and around a macroblock.
+import tower;
+import library.c_integers;
+
+/// 0 for a vertical and 1 for a horizontal edge, its place, the first line, and the number of lines.
+var LUMA_STEP_COUNT: usize = 30;
+var LUMA_STEPS: i8[4][30] = {
+    {0, -4, -8, 8}, {1, -4, -8, 8}, // Above to the left
+    {0, 0, -8, 8}, {0, 4, -8, 8}, {0, 8, -8, 8}, {0, 12, -8, 8}, {1, -4, 0, 16}, // Above
+    {0, 16, -8, 8}, // Above to the right
+    {0, -4, 0, 16}, {1, 0, -8, 8}, {1, 4, -8, 8}, {1, 8, -8, 8}, {1, 12, -8, 8}, // To the left
+    {0, 0, 0, 16}, {0, 4, 0, 16}, {0, 8, 0, 16}, {0, 12, 0, 16}, {1, 0, 0, 16}, {1, 4, 0, 16}, {1, 8, 0, 16}, {1, 12, 0, 16},
+    {0, 16, 0, 16}, // To the right
+    {0, -4, 16, 8}, {1, 16, -8, 8}, {1, 20, -8, 8}, // Below to the left
+    {0, 0, 16, 8}, {0, 4, 16, 8}, {0, 8, 16, 8}, {0, 12, 16, 8}, {1, 16, 0, 16} // Below
+};
+/// Filters of chroma change only the two pixels at the edge, so that less of the window matters.
+var CHROMA_STEP_COUNT: usize = 14;
+var CHROMA_STEPS: i8[4][14] = {
+    {0, 0, -2, 2}, {0, 4, -2, 2}, {0, 8, -2, 2},
+    {1, 0, -2, 2}, {1, 4, -2, 2},
+    {0, 0, 0, 8}, {0, 4, 0, 8}, {1, 0, 0, 8}, {1, 4, 0, 8}, {0, 8, 0, 8},
+    {1, 8, -2, 2}, {0, 0, 8, 2}, {0, 4, 8, 2}, {1, 8, 0, 8}
+};
+
+/// Parts of a plan: at most 124 (all edges), as bits of four words.
+var PART_WORDS: usize = 4;
+var MAX_PARTS: usize = 128;
+/// Places in the window: 28x32 luma pixels, then each plane of chroma, 16x12 from 896 and from 1088 on, of
+/// which the reads of a horizontal edge reach one row beyond.
+var PLACES: usize = 1312;
+
+struct Part {
+    word: u32;
+    /// The parts that must be filtered before this one.
+    before: u32[PART_WORDS];
+    /// How many parts wait for this one, at most, one after the other.
+    depth: i32;
+    /// -1 until it has one.
+    round: i32;
+}
+
+struct Planner {
+    parts: Part[MAX_PARTS];
+    count: usize;
+    /// For each place, the parts of the current split that read it, and those that write it.
+    readers: u32[PART_WORDS][PLACES];
+    writers: u32[PART_WORDS][PLACES];
+}
+
+/// a / b rounded down, for a positive b.
+fn floor_divide(a: i32, b: i32): i32 {
+    var quotient = a / b;
+    return a % b != 0 && a < 0 ? quotient - 1 : quotient;
+}
+
+fn bits_or(into: u32*, from: u32*): void {
+    for (var i: usize = 0; i < PART_WORDS; i++) { into[i] |= from[i]; }
+}
+
+fn bit_set(bits: u32*, index: usize): void { bits[index >> 5] |= convert(u32, 1) << convert(u32, index & 31); }
+fn bit_test(bits: u32*, index: usize): bool { return (bits[index >> 5] >> convert(u32, index & 31) & 1) != 0; }
+
+/// The place of a pixel of the window, by its distance across the edge and along it.
+fn place(direction: i32, across: i32, along: i32, stride: i32, base: i32, corner_x: i32, corner_y: i32): usize {
+    var x = direction != 0 ? along : across;
+    var y = direction != 0 ? across : along;
+    return convert(usize, base + (y - corner_y) * stride + x - corner_x);
+}
+
+/// Splits the steps into parts of four lines, each with the parts before it that touch the same pixels.
+fn split(planner: Planner*, steps: i8*, step_count: usize, outer_only: bool, stride: i32, base: i32, corner_x: i32,
+    corner_y: i32, unit: i32, reach: i32): void {
+    fill(bits(u8*, &planner.readers[0][0]), 0, sizeof(decltype(planner.readers)));
+    fill(bits(u8*, &planner.writers[0][0]), 0, sizeof(decltype(planner.writers)));
+    for (var s: usize = 0; s < step_count; s++) {
+        var direction = convert(i32, steps[s * 4]);
+        var edge = convert(i32, steps[s * 4 + 1]);
+        var first = convert(i32, steps[s * 4 + 2]);
+        var count = convert(i32, steps[s * 4 + 3]);
+        var is_outer = edge % (unit * 4) == 0;
+        if outer_only && !is_outer { continue; }
+        var spread = reach + (is_outer ? 1 : 0);
+        for (var line = first; line < first + count; line += 4) {
+            var lines = min(4, first + count - line);
+            var index = planner.count;
+            var part = &planner.parts[index];
+            *part = default;
+            part.round = -1;
+            // Those placed before that write what this one reads, or read what it writes
+            for (var i = 0; i < lines; i++) {
+                for (var k = -spread; k < spread; k++) {
+                    bits_or(&part.before[0], &planner.writers[place(direction, edge + k, line + i, stride, base, corner_x, corner_y)][0]);
+                }
+                for (var k = 1 - spread; k < spread - 1; k++) {
+                    bits_or(&part.before[0], &planner.readers[place(direction, edge + k, line + i, stride, base, corner_x, corner_y)][0]);
+                }
+            }
+            for (var i = 0; i < lines; i++) {
+                for (var k = -spread; k < spread; k++) {
+                    bit_set(&planner.readers[place(direction, edge + k, line + i, stride, base, corner_x, corner_y)][0], index);
+                }
+                for (var k = 1 - spread; k < spread - 1; k++) {
+                    bit_set(&planner.writers[place(direction, edge + k, line + i, stride, base, corner_x, corner_y)][0], index);
+                }
+            }
+            var x = direction != 0 ? line : edge;
+            var y = direction != 0 ? edge : line;
+            var block = direction * 56 + (floor_divide(y, unit) + 2) * 7 + floor_divide(x, unit) + 2;
+            var word = convert(i32, place(direction, edge, line, stride, base, corner_x, corner_y)) + direction * 2048
+                + (base != 0 ? 4096 : 0) + (base != 0 && lines == 4 ? 8192 : 0) + block * 16384;
+            part.word = bits(u32, word);
+            planner.count++;
+        }
+    }
+}
+
+/**
+ * Splits the steps of the deblocking filter into parts of four lines, and puts those that do not
+ * touch the same pixels into rounds of 16, with every part after the ones that it depends on.
+ * A part is a word: the first pixel after the edge in its first line (11 bits), whether the edge is
+ * horizontal, chroma, and whether chroma has four lines here and not two, then the edge of a block
+ * that it belongs to (7 bits, see `deblocking_edges`). Rounds are filled up with zeros. Writes them to
+ * `out` and returns how many words there are.
+ */
+fn plan(outer_only: bool, out: u32*): usize {
+    var planner = alloc(Planner, 1);
+    defer free(planner);
+    planner.count = 0;
+    split(planner, &LUMA_STEPS[0][0], LUMA_STEP_COUNT, outer_only, 28, 0, -8, -8, 4, 3);
+    split(planner, &CHROMA_STEPS[0][0], CHROMA_STEP_COUNT, outer_only, 16, 896, -4, -2, 2, 2);
+    split(planner, &CHROMA_STEPS[0][0], CHROMA_STEP_COUNT, outer_only, 16, 1088, -4, -2, 2, 2);
+    var count = planner.count;
+    // Those that most others wait for go first.
+    for (var index = count; index > 0; index--) {
+        var part = &planner.parts[index - 1];
+        for (var other: usize = 0; other < index - 1; other++) {
+            if bit_test(&part.before[0], other) {
+                planner.parts[other].depth = max(planner.parts[other].depth, part.depth + 1);
+            }
+        }
+    }
+    var placed: u32[4] = {0, 0, 0, 0};
+    var assigned: usize = 0;
+    var words: usize = 0;
+    for (var round = 0; assigned < count; round++) {
+        // Ready: those whose parts before have rounds before this one.
+        var deepest = -1;
+        for (var index: usize = 0; index < count; index++) {
+            var part = &planner.parts[index];
+            var ready = part.round < 0;
+            for (var i: usize = 0; i < PART_WORDS; i++) {
+                if (part.before[i] & ~placed[i]) != 0 { ready = false; }
+            }
+            if ready { deepest = max(deepest, part.depth); part.round = -2; }
+        }
+        // The 16 deepest, in their order where they are as deep
+        var chosen: usize = 0;
+        for (var depth = deepest; depth >= 0 && chosen < 16; depth--) {
+            for (var index: usize = 0; index < count && chosen < 16; index++) {
+                var part = &planner.parts[index];
+                if part.round == -2 && part.depth == depth {
+                    part.round = round;
+                    out[words + chosen] = part.word;
+                    chosen++;
+                }
+            }
+        }
+        for (var index: usize = 0; index < count; index++) {
+            var part = &planner.parts[index];
+            if part.round == -2 { part.round = -1; }
+            if part.round == round { bit_set(&placed[0], index); }
+        }
+        for (var i = chosen; i < 16; i++) { out[words + i] = 0; }
+        words += 16;
+        assigned += chosen;
+    }
+    return words;
+}
+
+/// The rounds of a plan in which a part filters an edge of the block `edge`, as bits.
+fn edge_rounds(parts: u32*, count: usize, edge: u32): u32 {
+    var mask: u32 = 0;
+    for (var i: usize = 0; i < count; i++) {
+        var word = parts[i];
+        var first = word >> 14;
+        var is_here = word != 0 && (first == edge || ((word & 8192) != 0 && first + ((word & 2048) != 0 ? 1 : 7) == edge));
+        if is_here { mask |= convert(u32, 1) << convert(u32, i >> 4); }
+    }
+    return mask;
+}
+
+/// Words that deblocking_table writes at most.
+var DEBLOCKING_MAX_WORDS: usize = 1024;
+
+/**
+ * Vertical edges before each of 7x8 blocks, then the horizontal ones: the rounds in which a part of the plan
+ * for all edges filters them, and from bit 16 on those of the plan for macroblocks where only the edges
+ * between macroblocks need a filter, which are most of them. Then both plans. Writes it all to `out` and
+ * returns the number of words; *rounds is the number of rounds of the plan for all edges.
+ */
+fn deblocking_table(out: u32*, rounds: u32*): usize {
+    var all = out + 112;
+    var all_count = plan(false, all);
+    var outer = all + all_count;
+    var outer_count = plan(true, outer);
+    for (var edge: u32 = 0; edge < 112; edge++) {
+        out[edge] = edge_rounds(all, all_count, edge) | (edge_rounds(outer, outer_count, edge) << 16);
+    }
+    *rounds = convert(u32, all_count / 16);
+    return 112 + all_count + outer_count;
+}

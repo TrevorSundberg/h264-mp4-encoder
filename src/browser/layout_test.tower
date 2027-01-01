@@ -1,0 +1,62 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Tests of layout.tower: the sizes of converted frames, and the removal of padding against a simple copy of each row
+// from one buffer into another.
+import tower;
+import library.testing;
+import library.js.testing;
+import layout;
+
+// Copies the rows without their padding: the expected result of compact_rows.
+fn copy_rows_reference(from: u8*, to: u8*, width: u32, height: u32): void {
+    var stride = stride_of(width);
+    if stride == width {
+        copy(to, from, padded_bytes(width, height));
+        return;
+    }
+    var source: usize = 0;
+    var target: usize = 0;
+    for (var row: u32 = 0; row < height + 2 * chroma_rows_of(height); row++) {
+        var half: u32 = row < height ? 1 : 2;
+        // Half the width, rounded up.
+        var length = convert(usize, width / half + (width % half == 0 ? 0 : 1));
+        copy(to + target, from + source, length);
+        source += convert(usize, stride / half);
+        target += length;
+    }
+}
+
+fn sizes_test(t: Test*): void {
+    assert(stride_of(640) == 640 && stride_of(641) == 648 && stride_of(1366) == 1368 && stride_of(1) == 8, "stride_of");
+    assert(chroma_rows_of(360) == 180 && chroma_rows_of(361) == 181 && chroma_rows_of(1) == 1, "chroma_rows_of");
+    // The planes of an I420 frame: an odd size has a chroma column and row more.
+    assert(frame_bytes(640, 360) == 640 * 360 * 3 / 2, "frame of an even size");
+    assert(frame_bytes(641, 361) == 641 * 361 + 2 * 321 * 181, "frame of an odd size");
+    assert(padded_bytes(641, 361) == 648 * (361 + 181), "what comes back");
+}
+
+fn padding_test(t: Test*): void {
+    // The sizes that the browser tests use and more: every row length modulo 8 and both parities of height.
+    var sizes: u32[24] = {640, 362, 642, 360, 644, 360, 646, 358, 648, 358, 650, 356, 652, 354, 654, 354, 641, 361, 647, 358, 1, 1, 7, 3};
+    for (var i = 0; i < 12; i++) {
+        var width = sizes[i * 2];
+        var height = sizes[i * 2 + 1];
+        var size = padded_bytes(width, height);
+        var data = alloc(u8, size);
+        var wanted = alloc(u8, size);
+        defer free(data);
+        defer free(wanted);
+        for (var at: usize = 0; at < size; at++) { data[at] = convert(u8, (at * 7 + at / 251) & 255); }
+        copy_rows_reference(data, wanted, width, height);
+        compact_rows(data, width, height);
+        var bytes = frame_bytes(width, height);
+        var same = true;
+        for (var at: usize = 0; at < bytes; at++) { same = same && data[at] == wanted[at]; }
+        assert(same, "compact_rows removes the padding as copyRows did");
+    }
+}
+
+fn register(context: usize): void {
+    test("sizes of frames", sizes_test, 0);
+    test("compact_rows removes the padding", padding_test, 0);
+}

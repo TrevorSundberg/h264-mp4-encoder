@@ -1,0 +1,300 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// A device can be lost between any two turns of startup or readback. A fake adapter lets us
+// choose the turn. Keep only weak references to its devices and one pipeline of each compilation.
+import tower;
+import library.js;
+import library.js.node;
+import library.js_async;
+import ..src.webgpu.device;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.frames;
+import .support.package;
+
+enum Stop: u32 { None, AlreadyLost, TooSmall, Compile, Verify, Read }
+
+struct Gpu {
+    gc: JsValue;
+    devices: JsValue;
+    pipelines: JsValue;
+    lose: JsValue;
+    stop: Stop;
+    resolve: JsValue;
+    reject: JsValue;
+}
+
+var gpu: Gpu = default;
+
+fn resolved(value: JsValue): JsValue { return js_global("Promise").call1("resolve", value); }
+
+fn pause(): JsValue {
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var promise = js_promise(&resolve, &reject);
+    gpu.stop = Stop.None;
+    gpu.resolve = resolve.keep();
+    gpu.reject = reject.keep();
+    return promise;
+}
+
+fn wait_until_paused(): void {
+    for (var i = 0; gpu.resolve.failed() && i < 200; i++) { wait(sleep(5.0)); }
+    assert_ok(!gpu.resolve.failed(), "the encoder reached the pending operation");
+}
+
+fn resume(value: JsValue, reject: bool): void {
+    var callback = reject ? gpu.reject : gpu.resolve;
+    callback.invoke1(value).must();
+    gpu.resolve.release();
+    gpu.reject.release();
+    gpu.resolve = js_failed();
+    gpu.reject = js_failed();
+}
+
+fn lose(): void {
+    gpu.lose.invoke1(js_parse('{ reason: "destroyed", message: "forced" }')).must();
+    gpu.lose.release();
+    gpu.lose = js_failed();
+}
+
+fn nothing(context: usize, arg: JsValue): JsValue { return js_undefined(); }
+fn object(context: usize, arg: JsValue): JsValue { return js_object(); }
+
+fn pipeline(context: usize, descriptor: JsValue): JsValue {
+    if gpu.stop == Stop.Compile { return pause(); }
+    var result = js_object();
+    if descriptor.get("label").equals("intra") { gpu.pipelines.push(js_new1("WeakRef", result).must()); }
+    return resolved(result);
+}
+
+fn pop_error(context: usize, arg: JsValue): JsValue {
+    return gpu.stop == Stop.Verify ? pause() : resolved(js_null());
+}
+
+fn map_async(context: usize, arg: JsValue): JsValue {
+    if gpu.stop == Stop.Read { return pause(); }
+    return js_throw_error(JsErrorKind.Error, "unexpected readback");
+}
+
+fn buffer(context: usize, arg: JsValue): JsValue {
+    return js_object().with("destroy", js_function(nothing, 0)).with("mapAsync", js_function(map_async, 0));
+}
+
+fn texture(context: usize, arg: JsValue): JsValue {
+    return js_object().with("destroy", js_function(nothing, 0)).with("createView", js_function(object, 0));
+}
+
+fn compute_pass(context: usize, arg: JsValue): JsValue {
+    var noop = js_function(nothing, 0);
+    return js_object().with("setPipeline", noop).with("setBindGroup", noop).with("dispatchWorkgroups", noop)
+        .with("dispatchWorkgroupsIndirect", noop).with("end", noop);
+}
+
+fn commands(context: usize, arg: JsValue): JsValue {
+    var noop = js_function(nothing, 0);
+    return js_object().with("copyBufferToBuffer", noop).with("clearBuffer", noop).with("finish", js_function(object, 0))
+        .with("beginComputePass", js_function(compute_pass, 0));
+}
+
+fn limits(): JsValue {
+    return js_parse('{ maxStorageBufferBindingSize: 100000000, maxBufferSize: 100000000, maxComputeWorkgroupsPerDimension: 65535, maxTextureDimension2D: 8192 }');
+}
+
+fn request_device(context: usize, arg: JsValue): JsValue {
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var lost = js_promise(&resolve, &reject);
+    gpu.lose = resolve.keep();
+    var size = limits();
+    if gpu.stop == Stop.TooSmall { size.set_number("maxBufferSize", 0.0); }
+    var create = js_function(object, 0);
+    var noop = js_function(nothing, 0);
+    var queue = js_object().with("writeBuffer", noop).with("writeTexture", noop).with("submit", noop);
+    var device = js_object().with("lost", lost).with("limits", size).with("queue", queue)
+        .with("createBuffer", js_function(buffer, 0)).with("createTexture", js_function(texture, 0))
+        .with("createBindGroup", create).with("createBindGroupLayout", create).with("createPipelineLayout", create)
+        .with("createShaderModule", create).with("createComputePipelineAsync", js_function(pipeline, 0))
+        .with("pushErrorScope", noop).with("popErrorScope", js_function(pop_error, 0))
+        .with("createCommandEncoder", js_function(commands, 0));
+    gpu.devices.push(js_new1("WeakRef", device).must());
+    if gpu.stop == Stop.AlreadyLost { lose(); }
+    return resolved(device);
+}
+
+fn request_adapter(context: usize, arg: JsValue): JsValue {
+    return resolved(js_object().with("info", js_object()).with("limits", limits())
+        .with("requestDevice", js_function(request_device, 0)));
+}
+
+fn open_size(stop: Stop, width: usize): JsValue {
+    gpu.stop = stop;
+    var options = js_parse('{ backend: "webgpu", height: 16, frameRate: 30 }');
+    options.set("width", js_usize(width));
+    return hme().call1("createH264MP4WorkerEncoder", options).must();
+}
+
+fn open(stop: Stop): JsValue { return open_size(stop, 16); }
+
+fn live(refs: JsValue): u32 {
+    var scope = js_scope_open();
+    defer scope.close();
+    var count: u32 = 0;
+    for (var i: u32 = 0; i < refs.length(); i++) {
+        if !refs.at(i).call0("deref").must().is_undefined() { count++; }
+    }
+    return count;
+}
+
+fn expect_live(devices: u32, pipelines: u32): void {
+    // WeakRef.deref() itself keeps the target alive until the next turn.
+    for (var i = 0; i < 100; i++) {
+        wait(sleep(10.0));
+        gpu.gc.invoke0().must();
+        if live(gpu.devices) == devices && live(gpu.pipelines) == pipelines { return; }
+    }
+    assert_equal(js_usize(live(gpu.devices)), js_usize(devices), js_literal("live GPU devices"));
+    assert_equal(js_usize(live(gpu.pipelines)), js_usize(pipelines), js_literal("live GPU pipelines"));
+}
+
+fn shared_cache(t: Test*): void {
+    var devices = gpu.devices.length();
+    var pipelines = gpu.pipelines.length();
+    for (var i: u32 = 1; i <= 4; i++) {
+        wait(open(Stop.None)).call0("delete").must();
+        expect_live(1, 1);
+        wait(open(Stop.None)).call0("delete").must();
+        assert_ok(gpu.devices.length() == devices + i, "reuse the live device");
+        assert_ok(gpu.pipelines.length() == pipelines + i, "reuse the cached pipelines");
+        lose();
+        expect_live(0, 0);
+    }
+}
+
+fn startup_rejected(t: Test*): void {
+    assert_rejects(open(Stop.TooSmall), js_regex("too large for this graphics card", ""), js_undefined());
+    lose();
+    expect_live(0, 0);
+}
+
+fn lost_before_start(t: Test*): void {
+    // The open promise still delivers the record after device.lost has fired.
+    var pipelines = gpu.pipelines.length();
+    assert_rejects(open(Stop.AlreadyLost), js_regex("forced", ""), js_undefined());
+    assert_ok(gpu.pipelines.length() == pipelines, "no work on an already lost device");
+    expect_live(0, 0);
+}
+
+fn lost_during_start(t: Test*): void {
+    for (var i = 0; i < 2; i++) {
+        var pending = open(i == 0 ? Stop.Compile : Stop.Verify);
+        wait_until_paused();
+        lose();
+        wait(sleep(0.0));
+        // The replacement can be used before the old startup resumes.
+        wait(open(Stop.None)).call0("delete").must();
+        expect_live(2, 2);
+        resume(i == 0 ? js_object() : js_null(), false);
+        assert_rejects(pending, js_regex("forced", ""), js_undefined());
+        expect_live(1, 1);
+        lose();
+        expect_live(0, 0);
+    }
+}
+
+fn retry_compile(t: Test*): void {
+    var devices = gpu.devices.length();
+    var pending = open(Stop.Compile);
+    wait_until_paused();
+    resume(js_new1("Error", js_literal("compile refused")), true);
+    assert_rejects(pending, js_regex("compile refused", ""), js_undefined());
+    expect_live(1, 0);
+    wait(open(Stop.None)).call0("delete").must();
+    assert_ok(gpu.devices.length() == devices + 1, "retry failed compilation on the same device");
+    expect_live(1, 1);
+    lose();
+    expect_live(0, 0);
+}
+
+fn late_rejection(t: Test*): void {
+    var pending = open(Stop.Compile);
+    wait_until_paused();
+    // Evict the pending compilation and replace it with a successful one for the same size.
+    for (var i: usize = 1; i <= MAX_COMPILED; i++) {
+        wait(open_size(Stop.None, 16 + 2 * i)).call0("delete").must();
+    }
+    wait(open(Stop.None)).call0("delete").must();
+    var pipelines = gpu.pipelines.length();
+    resume(js_new1("Error", js_literal("old compilation refused")), true);
+    assert_rejects(pending, js_regex("old compilation refused", ""), js_undefined());
+    wait(open(Stop.None)).call0("delete").must();
+    assert_ok(gpu.pipelines.length() == pipelines, "keep the newer compilation at the same size");
+    lose();
+    expect_live(0, 0);
+}
+
+fn shared_loss(t: Test*): void {
+    var first = wait(open(Stop.None));
+    var second = wait(open(Stop.None));
+    expect_live(1, 1);
+    lose();
+    wait(sleep(0.0));
+    assert_rejects(first.call0("finalize"), js_regex("forced", ""), js_undefined());
+    assert_rejects(second.call0("finalize"), js_regex("forced", ""), js_undefined());
+    // The callers still have both objects when the device is collected.
+    expect_live(0, 0);
+    first.call0("delete").must();
+    second.call0("delete").must();
+}
+
+fn failure_message(context: usize, error: JsValue): JsValue { return error.get("message"); }
+
+fn lost_during_read(t: Test*): void {
+    for (var i = 0; i < 2; i++) {
+        var encoder = wait(open(Stop.Read));
+        var frame = js_object().with("data", pattern(16, 16, 0)).with("format", js_literal("rgba"));
+        wait(encoder.call1("addFrame", frame));
+        var result = encoder.call0("finalize").then(null, failure_message, 0);
+        wait_until_paused();
+        var error = js_new1("Error", js_literal("readback failed"));
+        if i == 0 {
+            // The listener destroys the encoder while readback still holds it.
+            lose();
+            assert_match(wait(result), "forced", "", js_undefined());
+            expect_live(1, 1);
+            resume(error, true);
+        } else {
+            // The read failed first. The listener waiting for its reason must get it too.
+            resume(error, true);
+            wait(sleep(0.0));
+            lose();
+            assert_match(wait(result), "forced", "", js_undefined());
+        }
+        encoder.call0("delete").must();
+        expect_live(0, 0);
+    }
+}
+
+fn register(): void {
+    package_open();
+    wait(package_load(js_literal("h264-mp4-encoder/webgpu")));
+    js_node_builtin("node:v8").call1("setFlagsFromString", js_literal("--expose-gc")).must();
+    gpu.gc = js_node_builtin("node:vm").call1("runInNewContext", js_literal("gc")).must().keep();
+    gpu.devices = js_array().keep();
+    gpu.pipelines = js_array().keep();
+    var adapter = js_object().with("requestAdapter", js_function(request_adapter, 0));
+    var navigator = js_object().with("gpu", adapter);
+    js_global("Object").call3("defineProperty", js_global_this(), js_literal("navigator"),
+        js_object().with("configurable", js_bool(true)).with("value", navigator)).must();
+    test("WebGPU shares the device and programs until loss, then releases both", shared_cache, 0);
+    test("WebGPU releases a lost device after rejected startup", startup_rejected, 0);
+    test("WebGPU rejects a device lost before startup resumes", lost_before_start, 0);
+    test("WebGPU survives loss during compilation and verification while a new encoder starts", lost_during_start, 0);
+    test("WebGPU drops a rejected compilation and retries on the same device", retry_compile, 0);
+    test("WebGPU keeps a newer compilation when the one it replaced fails", late_rejection, 0);
+    test("WebGPU notifies every active encoder before releasing a lost device", shared_loss, 0);
+    test("WebGPU loss before and after a failed readback releases the device", lost_during_read, 0);
+}
+
+export fn test_main(host: u32): u32 { return run_test_file(host, register); }

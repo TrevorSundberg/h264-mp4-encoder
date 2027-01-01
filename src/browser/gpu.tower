@@ -1,0 +1,404 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// An optional step in Chromium between capturing a canvas and sending it to a worker. There,
+// capturing is quick, but VideoFrame.copyTo makes workers wait for each other. So one more worker,
+// shared by all encoders of the page, converts the frames on the GPU (see converters.tower). Until it
+// is ready, and whenever anything goes wrong with it, the captured VideoFrame itself is sent on, as if
+// this file did not exist.
+//
+// The shared worker and its clients belong to the realm (the services converterConnect, converterPost and
+// converterDisconnect); a GpuPath belongs to one encoder. The realm holds the callbacks of a GpuPath only through
+// WeakRefs, so that they do not keep a dropped encoder alive.
+import tower;
+import library.js;
+import library.queue;
+import library.vector;
+import .api.js_helpers;
+import .api.thread;
+import embedded.worker as worker_source;
+
+// Captured frames that wait to be converted, or for an earlier one. Each takes four bytes per pixel on the GPU.
+var Backlog: usize = 5;
+// Reads that show how long they take. No more are started at once before that, and until the converter is ready.
+var FirstReads: u32 = 3;
+// Smaller frames come back as quickly without a shader.
+var GpuMinPixels: u32 = 640 * 360;
+// Milliseconds beyond that which the workers have to lose before the converter is asked for.
+var GpuPatience: f64 = 10.0;
+// Milliseconds until the worker is stopped after its last encoder. The next one may follow soon.
+var Linger: i32 = 2000;
+
+// Milliseconds that suffice for a frame that is in ordinary memory, as with `willReadFrequently`. A
+// shader would only be slower. In Chrome, those took 2 to 4 at 1080p, and all others at least 7.
+fn plain_copy(pixels: u32): f64 { return 1.0 + convert(f64, pixels) * 2e-6; }
+
+// ---------------------------------------------------------------------------------------
+// Realm side: the shared worker
+// ---------------------------------------------------------------------------------------
+
+// One encoder's part of the shared worker: WeakRefs to its functions opened(isUsable) and
+// converted(data). Kept.
+struct ConverterClient {
+    id: u32;
+    opened: JsValue;
+    converted: JsValue;
+}
+
+struct ConverterHub {
+    // In the order they connected, as a Map keeps them.
+    clients: vector(ConverterClient);
+    next_id: u32;
+    // The shared worker, or null.
+    thread: Thread*;
+    // The timer that stops the worker (kept), or undefined.
+    stopping: JsValue;
+    // Set after the worker failed as a whole. It would fail again.
+    is_broken: bool;
+}
+
+fn new_converter_hub(): ConverterHub* {
+    var hub = alloc(ConverterHub, 1);
+    *hub = default;
+    vector_init(ConverterClient, &hub.clients);
+    hub.stopping = js_undefined();
+    return hub;
+}
+
+fn converter_hub(): ConverterHub* { return comptime(new_converter_hub()); }
+
+fn hub_find(hub: ConverterHub*, id: u32): i32 {
+    for (var i: usize = 0; i < hub.clients.length; i++) {
+        if hub.clients.data[i].id == id { return convert(i32, i); }
+    }
+    return -1;
+}
+
+// The client whose id is the JavaScript value `key`: -1 if there is none.
+fn hub_find_key(hub: ConverterHub*, key: JsValue): i32 {
+    if !key.is_number() { return -1; }
+    var number = key.number();
+    if !(number >= 0.0 && number < 4294967296.0) || number != js_trunc(number) { return -1; }
+    return hub_find(hub, convert(u32, number));
+}
+
+// Stops the shared worker. The realm keeps no handle of a worker that is gone.
+fn hub_stop(): void {
+    var hub = converter_hub();
+    if hub.thread != null {
+        hub.thread.terminate();
+        hub.thread.forget();
+    }
+    hub.thread = null;
+}
+
+fn hub_stop_timer(context: usize, argument: JsValue): JsValue {
+    hub_stop();
+    return js_undefined();
+}
+
+// Calls the client's function `weak` (a WeakRef) with `argument`, unless its encoder is gone. The
+// result is failed if the function throws.
+fn hub_notify(weak: JsValue, argument: JsValue): JsValue {
+    var target = weak.call0("deref");
+    if target.failed() || target.is_undefined() { return target.failed() ? target : js_undefined(); }
+    return target.invoke1(argument);
+}
+
+fn hub_message(thread: Thread*, message: JsValue): JsValue {
+    var hub = converter_hub();
+    var index = hub_find_key(hub, message.get("id"));
+    if index < 0 { return js_undefined(); }
+    var client = hub.clients.data[index];
+    var type = message.get("type");
+    if type.equals("opened") { return hub_notify(client.opened, message.get("isUsable")); }
+    return hub_notify(client.converted, message.get("data"));
+}
+
+fn hub_error(context: usize, error: JsValue): JsValue {
+    var hub = converter_hub();
+    hub.is_broken = true;
+    hub_stop();
+    // Every client hears that it cannot be used, and disconnects itself on the way.
+    var ids = alloc(u32, hub.clients.length + 1);
+    defer free(ids);
+    var count = hub.clients.length;
+    for (var i: usize = 0; i < count; i++) { ids[i] = hub.clients.data[i].id; }
+    for (var i: usize = 0; i < count; i++) {
+        var index = hub_find(hub, ids[i]);
+        if index < 0 { continue; }
+        var notified = hub_notify(hub.clients.data[index].opened, js_bool(false));
+        if notified.failed() { return notified; }
+    }
+    return js_undefined();
+}
+
+// Connects the encoder whose `worker` option is `source` (the built-in script when it is falsy): the id of its
+// connection, or undefined if the worker failed as a whole before. Failed if the worker cannot start. The realm service
+// converterConnect.
+fn converter_connect(source: JsValue, opened: JsValue, converted: JsValue): JsValue {
+    var hub = converter_hub();
+    if hub.is_broken { return js_undefined(); }
+    if js_global_this().call1("clearTimeout", hub.stopping).failed() { return js_failed(); }
+    if hub.thread == null {
+        var script = source.truthy() ? js_undefined() : js_string(worker_source.data(), worker_source.length());
+        hub.thread = thread_spawn(source, script, hub_message, hub_error, 0);
+        if hub.thread == null { return js_failed(); }
+    }
+    var opened_reference = js_new1("WeakRef", opened);
+    var converted_reference = js_new1("WeakRef", converted);
+    if opened_reference.failed() || converted_reference.failed() { return js_failed(); }
+    var id = hub.next_id;
+    hub.next_id++;
+    if !vector_push(ConverterClient, &hub.clients, {id: id, opened: opened_reference.keep(), converted: converted_reference.keep()}) {
+        return js_throw_error(JsErrorKind.Error, "Out of memory");
+    }
+    return js_usize(id);
+}
+
+// postMessage(message, transfer) on the shared worker. The realm service converterPost.
+fn converter_post(message: JsValue, transfer: JsValue): JsValue {
+    var hub = converter_hub();
+    if hub.thread == null { return js_undefined(); }
+    if !hub.thread.post(message, transfer) { return js_failed(); }
+    return js_undefined();
+}
+
+// Ends a connection; the last one stops the worker after a while. The realm service converterDisconnect.
+fn converter_disconnect(id: u32): JsValue {
+    var hub = converter_hub();
+    var index = hub_find(hub, id);
+    if index < 0 { return js_undefined(); }
+    var client = hub.clients.data[index];
+    client.opened.release();
+    client.converted.release();
+    for (var i = convert(usize, index); i + 1 < hub.clients.length; i++) { hub.clients.data[i] = hub.clients.data[i + 1]; }
+    hub.clients.length--;
+    if hub.thread != null {
+        var message = js_message("close");
+        message.set_number("id", convert(f64, id));
+        if !hub.thread.post(message, js_array()) { return js_failed(); }
+    }
+    if hub.clients.length == 0 {
+        var timer = js_global_this().call2("setTimeout", js_function(hub_stop_timer, 0), js_int(Linger));
+        if timer.failed() { return timer; }
+        hub.stopping.release();
+        hub.stopping = timer.keep();
+    }
+    return js_undefined();
+}
+
+// ---------------------------------------------------------------------------------------
+// Encoder side
+// ---------------------------------------------------------------------------------------
+
+// Whether it is 8-bit sRGB. A worker reads anything else in its own way, which the shader does not imitate. The
+// VideoFrame's format and colorSpace are both read first; false if anything throws (pending).
+fn is_plain(frame: JsValue): bool {
+    var format = frame.get("format");
+    if format.failed() { return false; }
+    var space = frame.get("colorSpace");
+    if !(format.equals("RGBX") || format.equals("BGRX")) { return false; }
+    return space.get("primaries").equals("bt709") && space.get("transfer").equals("iec61966-2-1");
+}
+
+struct GpuPath {
+    realm: JsValue;
+    // The encoder's `worker` option. Kept.
+    worker: JsValue;
+    width: u32;
+    height: u32;
+    matrix: u32;
+    // Returns a buffer for an I420 frame.
+    create_output: function(JsValue, usize);
+    context: usize;
+    is_idle: bool;
+    // Whether there was a frame to convert at all, so that nobody else gets a worker.
+    is_wanted: bool;
+    // The id of the connection, or undefined.
+    connection: JsValue;
+    is_ready: bool;
+    plain: f64;
+    measurements: u32;
+    fastest: f64;
+    excess: f64;
+    has_held_up: bool;
+    // One resolving function for each frame that is being converted. Kept.
+    waiting: queue(JsValue);
+    // The functions that the realm calls (through WeakRefs) while connected. Kept.
+    opened: JsValue;
+    converted: JsValue;
+    // One for the encoder until GpuPath_release, and one for each frame on its way.
+    references: u32;
+}
+
+// Whether navigator has userAgentData, which only Chromium has.
+fn has_user_agent_data(): bool {
+    var navigator = js_global("navigator");
+    return !navigator.is_nullish() && navigator.has("userAgentData");
+}
+
+// If not `allowed`, frames only pass through. `create_output(context)` returns a buffer for an I420 frame.
+fn gpu_path_create(realm: JsValue, allowed: bool, width: u32, height: u32, matrix: u32, worker: JsValue,
+                   create_output: function(JsValue, usize), context: usize): GpuPath* {
+    var path = alloc(GpuPath, 1);
+    *path = default;
+    path.realm = realm.dup().keep();
+    path.worker = worker.dup().keep();
+    path.width = width;
+    path.height = height;
+    path.matrix = matrix;
+    path.create_output = create_output;
+    path.context = context;
+    // Only Chromium was measured, and its colors compared.
+    path.is_idle = allowed && width * height >= GpuMinPixels && has_user_agent_data();
+    path.connection = js_undefined();
+    path.plain = plain_copy(width * height);
+    path.fastest = js_infinity();
+    queue_init(JsValue, &path.waiting);
+    path.opened = js_function(gpu_opened, bits(usize, path)).keep();
+    path.converted = js_function(gpu_converted, bits(usize, path)).keep();
+    path.references = 1;
+    return path;
+}
+
+fn gpu_path_unref(path: GpuPath*): void {
+    path.references--;
+    // Still connected without destroy(): the realm may call it.
+    if path.references > 0 || !path.connection.is_undefined() { return; }
+    var resolve = js_undefined();
+    while queue_pop(JsValue, &path.waiting, &resolve) { resolve.release(); }
+    queue_dispose(JsValue, &path.waiting);
+    path.realm.release();
+    path.worker.release();
+    path.connection.release();
+    path.opened.release();
+    path.converted.release();
+    free(path);
+}
+
+// The encoder no longer uses it; it is freed once no frame is on its way and it is not connected
+// (destroy() disconnects it).
+fn GpuPath_release(path: GpuPath*): void { gpu_path_unref(path); }
+
+// Disconnects from the shared worker. Failed if posting "close" throws.
+fn GpuPath_destroy(path: GpuPath*): JsValue {
+    path.is_ready = false;
+    if !path.connection.is_undefined() {
+        if path.realm.call1("converterDisconnect", path.connection).failed() { return js_failed(); }
+    }
+    path.connection.release();
+    path.connection = js_undefined();
+    var resolve = js_undefined();
+    while queue_pop(JsValue, &path.waiting, &resolve) {
+        var resolved = resolve.invoke0();
+        resolve.release();
+        if resolved.failed() { return resolved; }
+    }
+    return js_undefined();
+}
+
+fn gpu_opened(context: usize, is_usable: JsValue): JsValue {
+    var path = bits(GpuPath*, context);
+    path.is_ready = is_usable.truthy();
+    if !path.is_ready { return path.destroy(); }
+    return js_undefined();
+}
+
+fn gpu_converted(context: usize, data: JsValue): JsValue {
+    var path = bits(GpuPath*, context);
+    if !data.truthy() { return path.destroy(); }
+    var resolve = js_undefined();
+    if queue_pop(JsValue, &path.waiting, &resolve) {
+        var resolved = resolve.invoke1(data);
+        resolve.release();
+        if resolved.failed() { return resolved; }
+    }
+    return js_undefined();
+}
+
+// To be called with the time a worker took to read a canvas, and whether the caller is held up.
+// Failed if the converting worker cannot start.
+fn GpuPath_measured(path: GpuPath*, milliseconds: f64, is_held_up: bool): JsValue {
+    if !path.is_wanted { return js_undefined(); }
+    path.measurements++;
+    path.fastest = js_min(path.fastest, milliseconds); // The first one is slow everywhere.
+    path.excess += js_max(0.0, milliseconds - path.plain);
+    path.has_held_up = path.has_held_up || is_held_up;
+    if !path.is_idle || !path.has_held_up || path.measurements < FirstReads || path.fastest < path.plain
+        || path.excess < GpuPatience {
+        return js_undefined();
+    }
+    path.is_idle = false;
+    var id = path.realm.call3("converterConnect", path.worker, path.opened, path.converted);
+    if id.failed() || id.is_undefined() { return id; } // Undefined after the worker failed as a whole.
+    path.connection = id.keep();
+    var message = js_message("open");
+    message.set("id", id);
+    message.set_number("width", convert(f64, path.width));
+    message.set_number("height", convert(f64, path.height));
+    message.set_literal("colorSpace", path.matrix == 0 ? "bt601" : "bt709");
+    // The worker starts with this message (Tower library/js/worker.mjs): the glue module, whose converters it runs.
+    message.set("module", js_module());
+    message.set_literal("entry", "hme_converter_receive");
+    return path.realm.call2("converterPost", message, js_array());
+}
+
+struct GpuFrame {
+    path: GpuPath*;
+    source: JsValue;
+}
+
+fn gpu_frame_back(context: usize, data: JsValue): JsValue {
+    var frame = bits(GpuFrame*, context);
+    var source = frame.source;
+    var path = frame.path;
+    free(frame);
+    defer gpu_path_unref(path);
+    // The result must belong to this callback's scope; the kept handle goes.
+    var result = source.dup();
+    source.release();
+    if !data.truthy() { return result; }
+    var closed = result.call0("close");
+    if closed.failed() { return closed; }
+    var captured = js_object();
+    captured.set("data", data);
+    captured.set_literal("format", "i420");
+    captured.set_bool("reuse", true);
+    return captured;
+}
+
+// Returns the frame converted if possible (a promise of it), or otherwise as it is.
+fn GpuPath_convert(path: GpuPath*, source: JsValue, is_canvas: bool): JsValue {
+    if !is_canvas || !source.has("colorSpace") { return source; }
+    if !is_plain(source) { return js_pending() ? js_failed() : source; }
+    path.is_wanted = true;
+    if !path.is_ready { return source; }
+    var frame = source.call0("clone");
+    if frame.failed() { return frame; }
+    var output = path.create_output(path.context);
+    if output.failed() { return output; }
+    var message = js_message("convert");
+    message.set("id", path.connection);
+    message.set("frame", frame);
+    message.set("output", output);
+    var transfer = js_array();
+    transfer.push(frame);
+    transfer.push(output);
+    if path.realm.call2("converterPost", message, transfer).failed() { return js_failed(); }
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var promise = js_promise(&resolve, &reject);
+    queue_push(JsValue, &path.waiting, resolve.keep());
+    var back = alloc(GpuFrame, 1);
+    back.path = path;
+    back.source = source.dup().keep();
+    path.references++;
+    return promise.then(gpu_frame_back, null, bits(usize, back));
+}
+
+// Whether the caller should go on, with so many frames that no worker has read yet.
+fn GpuPath_has_room(path: GpuPath*, unread: f64): bool {
+    var is_undecided = !path.connection.is_undefined() ? !path.is_ready
+        : path.is_idle && path.is_wanted && path.measurements < FirstReads;
+    return path.waiting.length < Backlog && !(is_undecided && unread > convert(f64, FirstReads));
+}

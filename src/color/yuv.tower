@@ -1,0 +1,39 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The integer arithmetic of RGB to limited-range YUV, shared by the CPU (src/color/color.tower) and the shaders of
+// the WebGL2 and WebGPU converters. It is shader code as well as ordinary code: no pointers and no allocation, so
+// the shader backends translate it and the wasm build inlines it, and both compute the same bytes.
+//
+// Q15 rows: luma = (row . rgb + LumaBias) >> 15, chroma = (row . sum of a 2x2 block + ChromaBias) >> 17. Luma rows
+// sum to 219/255 and chroma rows to 0, so white maps to exactly 235 and every gray to neutral chroma. The products
+// are written out, as GLSL ES has no integer dot. Pixels in B, G, R order use the rows with x and z swapped.
+import tower;
+import library.float_vectors;
+import .module.hme;
+
+struct ColorRows {
+    y: vec(i32, 3);
+    u: vec(i32, 3);
+    v: vec(i32, 3);
+}
+
+// The rows of one matrix; anything but BT.601 means BT.709.
+fn color_rows(matrix: u32): ColorRows {
+    if matrix == Matrix.Bt601 {
+        return {y: {8414, 16520, 3208}, u: {-4857, -9535, 14392}, v: {14392, -12052, -2340}};
+    }
+    return {y: {5983, 20127, 2032}, u: {-3298, -11094, 14392}, v: {14392, -13072, -1320}};
+}
+
+var LumaBias: i32 = (16 << 15) + (1 << 14);
+var ChromaBias: i32 = (128 << 17) + (1 << 16); // Two extra bits because chroma sums four pixels.
+
+// Luma of one pixel, 16 to 235.
+fn luma_of(rgb: vec(i32, 3), row: vec(i32, 3)): i32 {
+    return (rgb.x * row.x + rgb.y * row.y + rgb.z * row.z + LumaBias) >> 15;
+}
+
+// Chroma of the sum of four pixels, 16 to 240.
+fn chroma_of(sum: vec(i32, 3), row: vec(i32, 3)): i32 {
+    return (sum.x * row.x + sum.y * row.y + sum.z * row.z + ChromaBias) >> 17;
+}

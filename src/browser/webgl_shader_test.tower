@@ -1,0 +1,175 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The WebGL2 converter's fragment shader (webgl_shader.tower), run on the CPU for every texel of its
+// output, against hme_convert_rgb of src/color/color.tower: the GPU and the CPU make the same frame.
+import tower;
+import library.testing;
+import library.js.testing;
+import library.float_vectors;
+import library.graphics.shader_modules;
+import webgl_shader;
+import layout;
+import .color.color as cpu_color;
+import .module.hme;
+
+// Numbers from 0 to 255 that are the same every time.
+fn next_byte(state: u32*): u8 {
+    *state = *state * 1103515245 + 12345;
+    return convert(u8, (*state >> 16) & 255);
+}
+
+// The frame that hme_convert_rgb makes of RGBA `pixels`: width x height luma, then both chroma planes.
+fn expected_frame(pixels: u8*, width: u32, height: u32, matrix: u32): u8* {
+    var even_width = width + (width & 1);
+    var even_height = height + (height & 1);
+    var luma = alloc(u8, convert(usize, even_width) * even_height);
+    var u = alloc(u8, convert(usize, even_width / 2) * (even_height / 2));
+    var v = alloc(u8, convert(usize, even_width / 2) * (even_height / 2));
+    defer free(luma);
+    defer free(u);
+    defer free(v);
+    var planes: Planes = {y: luma, u: u, v: v, y_stride: even_width, uv_stride: even_width / 2};
+    cpu_color.hme_convert_rgb(pixels, width, height, Format.Rgba, matrix, &planes);
+    var frame = alloc(u8, frame_bytes(width, height));
+    for (var row: u32 = 0; row < height; row++) {
+        copy(frame + convert(usize, row) * width, luma + convert(usize, row) * even_width, convert(usize, width));
+    }
+    var chroma_width = (width + 1) / 2;
+    var chroma_height = chroma_rows_of(height);
+    var at = convert(usize, width) * height;
+    for (var plane = 0; plane < 2; plane++) {
+        var source = plane == 0 ? u : v;
+        for (var row: u32 = 0; row < chroma_height; row++) {
+            copy(frame + at, source + convert(usize, row) * (even_width / 2), convert(usize, chroma_width));
+            at += convert(usize, chroma_width);
+        }
+    }
+    return frame;
+}
+
+// The picture as the texture of unit 0: normalized as an RGBA8 texture is, with the lowest row first
+// when `flipped` (a canvas's own framebuffer). The shader may read past the last column of a row.
+fn set_texture(pixels: u8*, width: u32, height: u32, flipped: bool): vec(f32, 4)* {
+    var count = convert(usize, width) * height;
+    var texels = alloc(vec(f32, 4), count + 16);
+    fill(texels, 0, (count + 16) * sizeof(vec(f32, 4)));
+    for (var row: u32 = 0; row < height; row++) {
+        var source = flipped ? height - 1 - row : row;
+        for (var x: u32 = 0; x < width; x++) {
+            var p = pixels + (convert(usize, source) * width + x) * 4;
+            texels[convert(usize, row) * width + x] = {
+                convert(f32, p[0]) / 255.0, convert(f32, p[1]) / 255.0, convert(f32, p[2]) / 255.0, convert(f32, p[3]) / 255.0
+            };
+        }
+    }
+    image = {width: width, height: height, texels: texels};
+    return texels;
+}
+
+// What the fragment shader writes for every texel of the output (stride_of(width) / 4 columns, a row
+// per row of luma and per two rows of chroma), with the padding removed.
+fn fragment_frame(width: u32, height: u32): u8* {
+    var columns = stride_of(width) / 4;
+    var rows = height + chroma_rows_of(height);
+    var data = alloc(u8, convert(usize, columns) * rows * 4);
+    for (var y: u32 = 0; y < rows; y++) {
+        for (var x: u32 = 0; x < columns; x++) {
+            var input: FragmentInput = {position: {convert(f32, x) + 0.5, convert(f32, y) + 0.5, 0.0, 1.0}};
+            var texel = convert_rows(input);
+            var at = (convert(usize, y) * columns + x) * 4;
+            data[at] = convert(u8, texel.r);
+            data[at + 1] = convert(u8, texel.g);
+            data[at + 2] = convert(u8, texel.b);
+            data[at + 3] = convert(u8, texel.a);
+        }
+    }
+    compact_rows(data, width, height);
+    return data;
+}
+
+fn texel_bytes_test(t: Test*): void {
+    // A byte through texelFetch and back, as the shader computes it, is the byte.
+    for (var value: u32 = 0; value < 256; value++) {
+        var normalized = convert(f32, value) / 255.0;
+        assert(convert(u32, normalized * 255.0 + 0.5) == value, "a texel keeps its byte");
+    }
+}
+
+fn same_frames_test(t: Test*): void {
+    var sizes: u32[16] = {16, 8, 17, 9, 24, 6, 10, 4, 9, 5, 1, 1, 7, 3, 33, 17};
+    var state: u32 = 7;
+    for (var i = 0; i < 8; i++) {
+        var width = sizes[i * 2];
+        var height = sizes[i * 2 + 1];
+        var count = convert(usize, width) * height;
+        var pixels = alloc(u8, count * 4);
+        defer free(pixels);
+        for (var at: usize = 0; at < count * 4; at++) { pixels[at] = next_byte(&state); }
+        for (var variant = 0; variant < 4; variant++) {
+            var matrix: u32 = variant % 2 == 0 ? Matrix.Bt709 : Matrix.Bt601;
+            var flipped = variant >= 2;
+            WIDTH = convert(i32, width);
+            HEIGHT = convert(i32, height);
+            MATRIX = matrix;
+            UPSIDE_DOWN = flipped;
+            TRANSPARENT = false;
+            var texels = set_texture(pixels, width, height, flipped);
+            var got = fragment_frame(width, height);
+            var wanted = expected_frame(pixels, width, height, matrix);
+            var same = true;
+            for (var at: usize = 0; at < frame_bytes(width, height); at++) { same = same && got[at] == wanted[at]; }
+            assert(same, "the fragment shader converts as hme_convert_rgb does");
+            free(texels);
+            free(got);
+            free(wanted);
+        }
+    }
+}
+
+fn transparent_frame_test(t: Test*): void {
+    // A canvas without premultiplied alpha: blended with black first, (channel * alpha + 127) / 255.
+    var width: u32 = 13;
+    var height: u32 = 7;
+    var count = convert(usize, width) * height;
+    var pixels = alloc(u8, count * 4);
+    var blended = alloc(u8, count * 4);
+    defer free(pixels);
+    defer free(blended);
+    var state: u32 = 99;
+    for (var at: usize = 0; at < count * 4; at++) { pixels[at] = next_byte(&state); }
+    for (var at: usize = 0; at < count * 4; at += 4) {
+        var alpha = convert(u32, pixels[at + 3]);
+        for (var c: usize = 0; c < 3; c++) { blended[at + c] = convert(u8, (convert(u32, pixels[at + c]) * alpha + 127) / 255); }
+        blended[at + 3] = 255;
+    }
+    WIDTH = convert(i32, width);
+    HEIGHT = convert(i32, height);
+    MATRIX = Matrix.Bt709;
+    UPSIDE_DOWN = true;
+    TRANSPARENT = true;
+    var texels = set_texture(pixels, width, height, true);
+    var got = fragment_frame(width, height);
+    var wanted = expected_frame(blended, width, height, Matrix.Bt709);
+    var same = true;
+    for (var at: usize = 0; at < frame_bytes(width, height); at++) { same = same && got[at] == wanted[at]; }
+    assert(same, "transparent parts are blended with black");
+    free(texels);
+    free(got);
+    free(wanted);
+}
+
+fn covering_triangle_test(t: Test*): void {
+    // One triangle that covers everything.
+    var a = cover({vertex_index: 0, instance_index: 0});
+    var b = cover({vertex_index: 1, instance_index: 0});
+    var c = cover({vertex_index: 2, instance_index: 0});
+    assert(a.r == -1.0 && a.g == -1.0 && b.r == 3.0 && b.g == -1.0 && c.r == -1.0 && c.g == 3.0, "the corners");
+    assert(a.b == 0.0 && a.a == 1.0, "z and w");
+}
+
+fn register(context: usize): void {
+    test("a texel keeps its byte", texel_bytes_test, 0);
+    test("the fragment shader makes the frames of hme_convert_rgb", same_frames_test, 0);
+    test("transparent parts are blended with black", transparent_frame_test, 0);
+    test("one triangle covers everything", covering_triangle_test, 0);
+}

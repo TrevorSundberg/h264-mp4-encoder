@@ -1,0 +1,238 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Whatever goes wrong in the worker encoder, every promise settles and Node can exit.
+import tower;
+import library.js;
+import library.js.node;
+import library.js_async;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.frames;
+import .support.package;
+
+var width = 128;
+var height = 96;
+
+struct FailureTests { frames: JsValue; }
+var failure_tests: FailureTests = default;
+
+fn frame(i: u32): JsValue { return failure_tests.frames.at(i); }
+
+fn open(settings: JsValue): JsValue {
+    var options = js_object().with("width", js_int(width)).with("height", js_int(height)).with("workers", js_int(2))
+        .with("groupOfPictures", js_int(5)).assign(settings);
+    return hme().call1("createH264MP4WorkerEncoder", options);
+}
+
+// Fails, instead of waiting forever, if the promise does not settle.
+fn settles(promise: JsValue): JsValue {
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var late = js_promise(&resolve, &reject);
+    var timer = js_global_this().call3("setTimeout", reject, js_int(30000), js_new1("Error", js_literal("The promise never settled")));
+    var race = js_global("Promise").call1("race", js_array2(promise, late));
+    return race.call1("finally", js_global("clearTimeout").call2("bind", js_null(), timer));
+}
+
+// value?.[name]
+fn optional(value: JsValue, name: u8*): JsValue { return value.is_nullish() ? js_undefined() : value.get(name); }
+
+fn all_settled(promises: JsValue): JsValue { return js_global("Promise").call1("allSettled", promises); }
+
+fn throwing_on_data(t: Test*): void {
+    var encoder = wait(open(js_object().with("onData", thrower("disk full"))));
+    var promises = js_array();
+    for (var i: u32 = 0; i < 40; i++) { promises.push(encoder.call1("addFrame", frame(i))); }
+    promises.push(encoder.call0("finalize"));
+    var results = wait(settles(all_settled(promises)));
+    var last = results.call1("at", js_int(-1));
+    assert_deep_equal(js_array2(last.get("status"), optional(last.get("reason"), "message")), js_parse('["rejected", "disk full"]'), js_undefined());
+    assert_rejects(settles(encoder.call1("addFrame", frame(0))), error_message("disk full"), js_undefined());
+    assert_rejects(settles(encoder.call0("finalize")), error_message("disk full"), js_undefined());
+    encoder.call0("delete").must();
+}
+
+// onData() { if (++pieces === 9) throw new Error("late"); }
+fn late_failure(context: usize, unused: JsValue): JsValue {
+    var pieces = bits(u32*, context);
+    *pieces += 1;
+    if *pieces == 9 { return js_throw(js_new1("Error", js_literal("late"))); }
+    return js_undefined();
+}
+
+fn last_piece_throws(t: Test*): void {
+    var pieces: u32 = 0;
+    var encoder = wait(open(js_object().with("onData", js_function(late_failure, bits(usize, &pieces)))));
+    for (var i: u32 = 0; i < 40; i++) { wait(encoder.call1("addFrame", frame(i))); }
+    assert_rejects(settles(encoder.call0("finalize")), error_message("late"), js_undefined());
+    encoder.call0("delete").must();
+}
+
+fn bad_frame_alone(t: Test*): void {
+    var encoder = wait(open(js_object()));
+    var promises = js_array();
+    promises.push(encoder.call1("addFrame", frame(0)));
+    promises.push(encoder.call1("addFrame", js_object().with("data", js_new1("Uint8Array", js_int(3))).with("format", js_literal("rgba"))));
+    promises.push(encoder.call1("addFrame", js_null()));
+    promises.push(encoder.call1("addFrame", frame(1)));
+    var results = wait(settles(all_settled(promises)));
+    assert_deep_equal(js_pluck(results, "status"), js_parse('["fulfilled", "rejected", "rejected", "fulfilled"]'), js_undefined());
+    assert_ok(wait(settles(encoder.call0("finalize"))).get("length").truthy(), "finalize gives a file");
+    encoder.call0("delete").must();
+}
+
+fn delete_halfway(t: Test*): void {
+    var encoder = wait(open(js_parse('{ maxQueuedFrames: 2 }')));
+    var promises = js_array();
+    for (var i: u32 = 0; i < 40; i++) { promises.push(encoder.call1("addFrame", frame(i))); }
+    promises.push(encoder.call0("finalize"));
+    encoder.call0("delete").must();
+    var results = wait(settles(all_settled(promises)));
+    assert_equal(optional(results.call1("at", js_int(-1)).get("reason"), "message"), js_literal("The encoder was deleted"), js_undefined());
+    var deleted: u32 = 0;
+    var count = results.length();
+    for (var i: u32 = 0; i < count; i++) {
+        if optional(results.at(i).get("reason"), "message").equals("The encoder was deleted") { deleted++; }
+    }
+    assert_ok(deleted > 30, "more than 30 were rejected because the encoder was deleted");
+}
+
+fn nonsensical_queue(t: Test*): void {
+    var values = js_parse('[NaN, "many", -1, 0]');
+    for (var v: u32 = 0; v < 4; v++) {
+        var opened = settle(open(js_object().with("maxQueuedFrames", values.at(v))));
+        if opened.failed() {
+            var error = js_exception();
+            assert_match(error.get("message"), "maxQueuedFrames", "", js_undefined());
+            continue;
+        }
+        // try { await settles(encoder.addFrame(frames[0])); } finally { encoder.delete(); }
+        var added = settle(settles(opened.call1("addFrame", frame(0))));
+        var failure = added.failed() ? js_exception() : js_undefined();
+        opened.call0("delete").must();
+        if added.failed() {
+            js_throw(failure);
+            js_rethrow();
+        }
+    }
+}
+
+fn correct_frame_rate(t: Test*): void {
+    var encoder = wait(open(js_object()));
+    wait(encoder.call1("addFrame", frame(0)));
+    encoder.set_number("frameRate", 0.0 / 0.0);
+    assert_rejects(settles(encoder.call0("finalize")), error_message("frameRate must be greater than 0, not NaN"), js_undefined());
+    encoder.set_number("frameRate", 30.0);
+    assert_ok(wait(settles(encoder.call0("finalize"))).get("length").truthy(), "finalize gives a file");
+    encoder.call0("delete").must();
+}
+
+fn beyond_level(t: Test*): void {
+    var message = "Cannot create a 8176x8176 encoder: too large, or out of memory";
+    var encoder = wait(hme().call0("createH264MP4Encoder"));
+    encoder.assign(js_parse('{ width: 8176, height: 8176 }')).must();
+    assert_throws(encoder.call0("initialize"), error_message(message), js_undefined());
+    encoder.call0("delete").must();
+    assert_rejects(settles(open(js_parse('{ width: 8176, height: 8176 }'))), error_message(message), js_undefined());
+}
+
+// Runs one of the scenarios below in its own process, which must end by itself: { code, output }.
+fn run(scenario: i32): JsValue {
+    var process = js_global("process");
+    var module = test_build_path("node/failure_test.wasm");
+    var arguments = js_array3(test_launcher(), module, js_literal("--scenario"));
+    arguments.push(js_int(scenario).to_string());
+    var environment = js_object().spread(process.get("env")).with("HME_SNAPSHOT", package_project());
+    var options = js_object().with("stdio", js_parse('["ignore", "pipe", "pipe"]')).with("env", environment);
+    var child = js_node_builtin("node:child_process").call3("spawn", process.get("execPath"), arguments, options).must();
+    var output = js_array();
+    child.get("stdout").call2("on", js_literal("data"), collector(output));
+    child.get("stderr").call2("on", js_literal("data"), collector(output));
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var exited = js_promise(&resolve, &reject);
+    child.call2("on", js_literal("exit"), resolve);
+    var result = settle(js_global("Promise").call1("race", js_array2(exited, sleep_value(60000.0, js_literal("late")))));
+    var text = js_global("Buffer").call1("concat", output).call0("toString");
+    if result.equals("late") {
+        child.call0("kill");
+        js_throw(js_new1("Error", fmt("The process did not exit. Output: {}").v(text).js()));
+        js_rethrow();
+    }
+    return js_object().with("code", result).with("output", text.call0("trim"));
+}
+
+fn exits_after_finalize(t: Test*): void {
+    assert_deep_equal(run(1), js_parse('{ code: 0, output: "true" }'), js_undefined());
+}
+fn exits_after_delete(t: Test*): void {
+    assert_deep_equal(run(2), js_parse('{ code: 0, output: "done" }'), js_undefined());
+}
+fn exits_after_failure(t: Test*): void {
+    assert_deep_equal(run(3), js_parse('{ code: 0, output: "disk full" }'), js_undefined());
+}
+
+fn register(): void {
+    package_open();
+    var frames = patterns(width, height, 40);
+    var sources = js_array();
+    for (var i: u32 = 0; i < 40; i++) { sources.push(js_object().with("data", frames.at(i)).with("format", js_literal("rgba"))); }
+    failure_tests.frames = sources.keep();
+    test("a throwing onData rejects addFrame and finalize", throwing_on_data, 0);
+    test("onData that throws only for the last piece rejects finalize", last_piece_throws, 0);
+    test("a bad frame among good ones rejects alone", bad_frame_alone, 0);
+    test("delete halfway rejects everything that is pending", delete_halfway, 0);
+    test("a nonsensical maxQueuedFrames is refused, or at least never hangs", nonsensical_queue, 0);
+    test("finalize with a bad frameRate can be corrected, as in the synchronous encoder", correct_frame_rate, 0);
+    test("a size beyond the largest H.264 level", beyond_level, 0);
+    test("Node exits after finalize, without delete", exits_after_finalize, 0);
+    test("Node exits after delete halfway", exits_after_delete, 0);
+    test("Node exits after a failure, without delete", exits_after_failure, 0);
+}
+
+// ---------------------------------------------------------------- the programs of the last tests
+// What a user's program does, started with --scenario N. Each returns no exit code, so that the
+// launcher lets Node end by itself, as a program ends when the package leaves nothing running.
+
+fn scenario_fiber(context: usize, unused: JsValue): JsValue {
+    package_open();
+    var console = js_global("console");
+    var frame_object = js_object().with("data", js_new1("Uint8Array", js_int(128 * 96 * 4))).with("format", js_literal("rgba"));
+    var scenario = context;
+    if scenario == 1 {
+        var encoder = wait(hme().call1("createH264MP4WorkerEncoder", js_parse('{ width: 128, height: 96, workers: 3 }')));
+        wait(encoder.call1("addFrame", frame_object));
+        console.call1("log", js_bool(wait(encoder.call0("finalize")).get_number("length") > 0.0));
+    } else if scenario == 2 {
+        var encoder = wait(hme().call1("createH264MP4WorkerEncoder", js_parse('{ width: 128, height: 96, workers: 3 }')));
+        var pending = js_array();
+        var nothing = js_function(scenario_nothing, 0);
+        for (var i = 0; i < 50; i++) { pending.push(encoder.call1("addFrame", frame_object).call1("catch", nothing)); }
+        encoder.call0("delete").must();
+        wait(js_global("Promise").call1("all", pending));
+        console.call1("log", js_literal("done"));
+    } else {
+        var options = js_parse('{ width: 128, height: 96, workers: 3, groupOfPictures: 1 }').with("onData", thrower("disk full"));
+        var encoder = wait(hme().call1("createH264MP4WorkerEncoder", options));
+        // try { ... } catch (error) { console.log(error.message); }
+        var failed = false;
+        for (var i = 0; i < 50 && !failed; i++) {
+            if settle(encoder.call1("addFrame", frame_object)).failed() { failed = true; }
+        }
+        if !failed && settle(encoder.call0("finalize")).failed() { failed = true; }
+        if failed { console.call1("log", js_exception().get("message")); }
+    }
+    return js_undefined();
+}
+
+fn scenario_nothing(context: usize, unused: JsValue): JsValue { return js_undefined(); }
+
+export fn test_main(host: u32): u32 {
+    var argv = js_value(host).get("argv");
+    if argv.at(0).equals("--scenario") {
+        test_set_host(js_value(host));
+        return js_async(scenario_fiber, convert(usize, argv.at(1).i32())).handle;
+    }
+    return run_test_file(host, register);
+}

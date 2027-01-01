@@ -1,7 +1,7 @@
 {
   "name": "h264-mp4-encoder",
-  "version": "2.0.0",
-  "description": "Fast H.264 MP4 encoding with AAC or Opus sound in the browser and Node, in pure WebAssembly with SIMD and worker threads.",
+  "version": "2.1.0",
+  "description": "Fast H.264 MP4 encoding with AAC or Opus sound in the browser and Node, in pure WebAssembly with SIMD and worker threads. Written in Tower.",
   "main": "./dist/index.js",
   "module": "./dist/index.mjs",
   "types": "./dist/index.d.ts",
@@ -45,16 +45,22 @@
   "files": [
     "dist",
     "embuild/dist",
+    "src/**/*.tower",
+    "src/**/README*",
+    "!src/**/*_test.tower",
+    "!src/generated",
     "THIRD_PARTY_LICENSES.md"
   ],
   "scripts": {
     "build": "node scripts/build.mjs --cli",
-    "build:native": "node scripts/build-native.mjs --cli",
-    "test": "node test/run.mjs node",
-    "test:browser": "node test/run.mjs browser",
-    "test:sanitizers": "sh scripts/sanitize.sh",
-    "test:bundlers": "npm install --prefix test/bundlers --no-audit --no-fund && node test/run.mjs bundlers",
-    "test:all": "npm test && npm run test:browser && npm run test:bundlers"
+    "build:native": "node scripts/build.mjs --native --cli",
+    "bench:browser": "node build/bench/browser_driver.mjs",
+    "test": "node build/test/run.mjs node",
+    "test:browser": "node build/test/run.mjs browser",
+    "test:sanitizers": "node scripts/build.mjs --tool scripts/sanitize.tower",
+    "test:bundlers": "npm install --prefix test/bundlers --no-audit --no-fund && node build/test/run.mjs bundlers",
+    "test:all": "npm test && npm run test:browser && npm run test:bundlers",
+    "prepublishOnly": "node scripts/build.mjs --check"
   },
   "repository": {
     "type": "git",
@@ -73,7 +79,8 @@
     "avc",
     "audio",
     "aac",
-    "opus"
+    "opus",
+    "tower"
   ],
   "author": "Trevor Sundberg",
   "license": "MIT",
@@ -81,9 +88,12 @@
     "url": "https://github.com/TrevorSundberg/h264-mp4-encoder/issues"
   },
   "homepage": "https://github.com/TrevorSundberg/h264-mp4-encoder#readme",
+  "allowScripts": {
+    "esbuild@0.28.2": true
+  },
   "devDependencies": {
-    "@types/node": "^26.6.12",
     "@vue/reactivity": "^3.5.48",
+    "binaryen": "132.0.0",
     "esbuild": "^0.28.2",
     "playwright-core": "^1.66.1",
     "typescript": "^7.1.2"

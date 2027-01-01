@@ -1,0 +1,556 @@
+// SIMD kernels of the H.264 encoder: transforms, quantization and reconstruction.
+//
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md). Based on minih264, see THIRD_PARTY_LICENSES.md.
+import tower;
+import library.simd128;
+import library.sse2;
+import library.optimization;
+import .types;
+import library.c_integers;
+import common;
+import intra;
+
+// The 4x4 Hadamard transform in place
+fn hadamard_4x4(x: i16*): void {
+    var a = mm_loadl_epi64(bits(m128i*, x));
+    var b = mm_loadl_epi64(bits(m128i*, x + 4));
+    var c = mm_loadl_epi64(bits(m128i*, x + 8));
+    var d = mm_loadl_epi64(bits(m128i*, x + 12));
+
+    var u0 = mm_add_epi16(a, c);
+    var u1 = mm_sub_epi16(a, c);
+    var u2 = mm_add_epi16(b, d);
+    var u3 = mm_sub_epi16(b, d);
+    var v0 = mm_add_epi16(u0, u2);
+    var v3 = mm_sub_epi16(u0, u2);
+    var v1 = mm_add_epi16(u1, u3);
+    var v2 = mm_sub_epi16(u1, u3);
+
+    //    v0: a0 a1 a2 a3
+    //    v1: b0 ......
+    //    v2: c0 ......
+    //    v3: d0 d1 .. d3
+    //
+    var t0 = mm_unpacklo_epi16(v0, v1);    // a0, b0, a1, b1, a2, b2, a3, b3
+    var t2 = mm_unpacklo_epi16(v2, v3);    // c0, d0, c1, d1, c2, d2, c3, d3
+    a = mm_unpacklo_epi32(t0, t2);    // a0, b0, c0, d0, a1, b1, c1, d1
+    c = mm_unpackhi_epi32(t0, t2);    // a2, b2, c2, d2, a3, b3, c3, d3
+    u0 = mm_add_epi16(a, c); // u0 u2
+    u1 = mm_sub_epi16(a, c); // u1 u3
+    v0 = mm_unpacklo_epi64(u0, u1); // u0 u1
+    v1 = mm_unpackhi_epi64(u0, u1); // u2 u3
+    u0 = mm_add_epi16(v0, v1); // v0 v1
+    u1 = mm_sub_epi16(v0, v1); // v3 v2
+
+    v1 = mm_shuffle_epi32(u1, 0x4e); // u2 u3      01001110
+    mm_store_si128(bits(m128i*, x), u0);
+    mm_store_si128(bits(m128i*, x + 8), v1);
+}
+
+// q[k].dq[0] = qval[k] * dequant for k below n, all in 16 bits
+fn dequant_dc(q: QuantizedBlock*, qval: i16*, dequant: i32, n: i32): void {
+    loop {
+        q.dq[0] = wrap_i16(convert(i32, *qval) * convert(i32, wrap_i16(dequant)));
+        q++;
+        qval++;
+        n--;
+        if n == 0 { break; }
+    }
+}
+
+fn quant_dc(qval: i16*, deq: i16*, quant: i16, n: i32, round_q18: i32): void {
+    var r_minus = (1 << 18) - round_q18;
+    loop {
+        var v = convert(i32, *qval);
+        var r = v < 0 ? r_minus : round_q18;
+        var value = wrap_i16((v * convert(i32, quant) + r) >> 18);
+        *qval = value;
+        *deq = value;
+        qval++;
+        deq++;
+        n--;
+        if n == 0 { break; }
+    }
+}
+
+// The 2x2 Hadamard transform in place
+fn hadamard_2x2(x: i16*): void {
+    var a = convert(i32, x[0]);
+    var b = convert(i32, x[1]);
+    var c = convert(i32, x[2]);
+    var d = convert(i32, x[3]);
+    // As butterflies: each sum and difference of a pair is taken once
+    var s0 = a + b;
+    var d0 = a - b;
+    var s1 = c + d;
+    var d1 = c - d;
+    x[0] = wrap_i16(s0 + s1);  // a + b + c + d
+    x[1] = wrap_i16(d0 + d1);  // a - b + c - d
+    x[2] = wrap_i16(s0 - s1);  // a + b - c - d
+    x[3] = wrap_i16(d0 - d1);  // a - b - c + d
+}
+
+// The 16 DC coefficients of intra 16x16 luma are the 16 values before q
+fn quant_luma_dc(q: QuantizedBlock*, deq: i16*, qdat: u16*): void {
+    var tmp = bits(i16*, q) - 16;
+    hadamard_4x4(tmp);
+    quant_dc(tmp, deq, bits(i16, qdat[0]), 16, 0x20000);
+    hadamard_4x4(tmp);
+    // The dequantizer is a multiple of 4 for QP 10 and up, so the shift loses nothing
+    dequant_dc(q, tmp, convert(i32, qdat[1] >> 2), 16);
+}
+
+fn quant_chroma_dc(q: QuantizedBlock*, deq: i16*, qdat: u16*): i32 {
+    var tmp = bits(i16*, q) - 16;
+    hadamard_2x2(tmp);
+    quant_dc(tmp, deq, wrap_i16(convert(i32, qdat[0]) << 1), 4, 0xAAAA);
+    hadamard_2x2(tmp);
+    dequant_dc(q, tmp, convert(i32, qdat[1] >> 1), 4);
+    return (tmp[0] | tmp[1] | tmp[2] | tmp[3]) != 0 ? 1 : 0;
+}
+
+// The transform of residuals works on two horizontally adjacent 4x4 blocks at a time, with the zero tests done on the
+// coefficients while they are in registers. Vector i holds row i of the left block in lanes 0-3 and of the right block
+// in lanes 4-7.
+
+// r points to the four vectors.
+[optimize(OptimizeAlwaysInline)]
+fn transpose_2x4x4(r: v128*): void {
+    var a = i16x8_shuffle(r[0], r[1], 0, 8, 1, 9, 2, 10, 3, 11);
+    var b = i16x8_shuffle(r[0], r[1], 4, 12, 5, 13, 6, 14, 7, 15);
+    var c = i16x8_shuffle(r[2], r[3], 0, 8, 1, 9, 2, 10, 3, 11);
+    var d = i16x8_shuffle(r[2], r[3], 4, 12, 5, 13, 6, 14, 7, 15);
+    var e = i32x4_shuffle(a, c, 0, 4, 1, 5);
+    var f = i32x4_shuffle(a, c, 2, 6, 3, 7);
+    var g = i32x4_shuffle(b, d, 0, 4, 1, 5);
+    var h = i32x4_shuffle(b, d, 2, 6, 3, 7);
+    r[0] = i64x2_shuffle(e, g, 0, 2);
+    r[1] = i64x2_shuffle(e, g, 1, 3);
+    r[2] = i64x2_shuffle(f, h, 0, 2);
+    r[3] = i64x2_shuffle(f, h, 1, 3);
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn forward_pass(r: v128*): void {
+    var t0 = i16x8_add(r[0], r[3]);
+    var t1 = i16x8_sub(r[0], r[3]);
+    var t2 = i16x8_add(r[1], r[2]);
+    var t3 = i16x8_sub(r[1], r[2]);
+    r[0] = i16x8_add(t0, t2);
+    r[1] = i16x8_add(i16x8_add(t1, t1), t3);
+    r[2] = i16x8_sub(t0, t2);
+    r[3] = i16x8_sub(t1, i16x8_add(t3, t3));
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn inverse_pass(r: v128*): void {
+    var e0 = i16x8_add(r[0], r[2]);
+    var e1 = i16x8_sub(r[0], r[2]);
+    var e2 = i16x8_sub(i16x8_shr(r[1], 1), r[3]);
+    var e3 = i16x8_add(i16x8_shr(r[3], 1), r[1]);
+    r[0] = i16x8_add(e0, e3);
+    r[1] = i16x8_add(e1, e2);
+    r[2] = i16x8_sub(e1, e2);
+    r[3] = i16x8_sub(e0, e3);
+}
+
+// The same with one block in lanes 0-3
+[optimize(OptimizeAlwaysInline)]
+fn transpose_4x4(r: v128*): void {
+    var a = i16x8_shuffle(r[0], r[1], 0, 8, 1, 9, 2, 10, 3, 11);
+    var b = i16x8_shuffle(r[2], r[3], 0, 8, 1, 9, 2, 10, 3, 11);
+    r[0] = i32x4_shuffle(a, b, 0, 4, 1, 5);
+    r[2] = i32x4_shuffle(a, b, 2, 6, 3, 7);
+    r[1] = i64x2_shuffle(r[0], r[0], 1, 1);
+    r[3] = i64x2_shuffle(r[2], r[2], 1, 1);
+}
+
+struct Quantizer {
+    even: v128;         // {multiplier, 1} for coefficients 0-3 and 4-7
+    odd: v128;
+    dequant: v128;
+    round: v128;
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn load_quantizer(qdat: u16*): Quantizer {
+    var one = i16x8_const_splat(1);
+    var q = v128_load(&qdat[OFFS_QUANT_VECT]);
+    var z: Quantizer;
+    z.even = i16x8_shuffle(q, one, 0, 8, 1, 9, 2, 10, 3, 11);
+    z.odd = i16x8_shuffle(q, one, 4, 12, 5, 13, 6, 14, 7, 15);
+    z.dequant = v128_load(&qdat[OFFS_DEQUANT_VECT]);
+    z.round = v128_load16_splat(&qdat[OFFS_RND_INTER]);
+    return z;
+}
+
+// (src*q + round) >> 16 where the rounding of negative numbers is 65535 - round. As a signed 16-bit
+// factor of a dot product that is ~round, 65536 too little: the sign mask puts the missing 1 back.
+[optimize(OptimizeAlwaysInline)]
+fn quantize_lanes(src: v128, z: Quantizer*): v128 {
+    var sign = i16x8_shr(src, 15);
+    var round = v128_xor(z.round, sign);
+    var lo = i32x4_dot_i16x8(i16x8_shuffle(src, round, 0, 8, 1, 9, 2, 10, 3, 11), z.even);
+    var hi = i32x4_dot_i16x8(i16x8_shuffle(src, round, 4, 12, 5, 13, 6, 14, 7, 15), z.odd);
+    return i16x8_sub(i16x8_narrow_i32x4(i32x4_shr(lo, 16), i32x4_shr(hi, 16)), sign);
+}
+
+// Quantizes one block. ignore masks the DC out of the returned flag.
+[optimize(OptimizeAlwaysInline)]
+fn quantize_block(q: QuantizedBlock*, lo: v128, hi: v128, z: Quantizer*, ignore: v128): i32 {
+    lo = quantize_lanes(lo, z);
+    hi = quantize_lanes(hi, z);
+    v128_store(&q.qv[0], lo);
+    v128_store(&q.qv[8], hi);
+    v128_store(&q.dq[0], i16x8_mul(lo, z.dequant));
+    v128_store(&q.dq[8], i16x8_mul(hi, z.dequant));
+    return v128_any_true(v128_or(v128_andnot(lo, ignore), hi)) ? 1 : 0;
+}
+
+// One 4x4 block
+[optimize(OptimizeAlwaysInline)]
+fn transform_4x4(inp: v128, pred: v128, q: QuantizedBlock*, z: Quantizer*): i32 {
+    var r: v128[4];
+    r[0] = i16x8_sub(u16x8_extend_low_u8x16(inp), u16x8_extend_low_u8x16(pred));
+    r[2] = i16x8_sub(u16x8_extend_high_u8x16(inp), u16x8_extend_high_u8x16(pred));
+    r[1] = i64x2_shuffle(r[0], r[0], 1, 1);
+    r[3] = i64x2_shuffle(r[2], r[2], 1, 1);
+    forward_pass(&r[0]);
+    transpose_4x4(&r[0]);
+    forward_pass(&r[0]);
+    var lo = i64x2_shuffle(r[0], r[1], 0, 2);
+    var hi = i64x2_shuffle(r[2], r[3], 0, 2);
+    return quantize_block(q, lo, hi, z, i64x2_const_splat(0));
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn transform_add_4x4(pred: v128, q: QuantizedBlock*): v128 {
+    var r: v128[4];
+    r[0] = v128_load(&q.dq[0]);
+    r[2] = v128_load(&q.dq[8]);
+    r[1] = i64x2_shuffle(r[0], r[0], 1, 1);
+    r[3] = i64x2_shuffle(r[2], r[2], 1, 1);
+    inverse_pass(&r[0]);
+    transpose_4x4(&r[0]);
+    r[0] = i16x8_add(r[0], i16x8_const_splat(32));
+    inverse_pass(&r[0]);
+    var lo = i16x8_shr(i64x2_shuffle(r[0], r[1], 0, 2), 6);
+    var hi = i16x8_shr(i64x2_shuffle(r[2], r[3], 0, 2), 6);
+    return u8x16_narrow_i16x8(i16x8_add(lo, u16x8_extend_low_u8x16(pred)), i16x8_add(hi, u16x8_extend_high_u8x16(pred)));
+}
+
+// No coefficient of a 4x4 block exceeds the sum of its absolute differences times 1, 2 or 4, depending on
+// its position. Below this limit all of them pass the zero test, which makes the transform unnecessary.
+[optimize(OptimizeAlwaysInline)]
+fn flat_limit(thr: u16*): i32 {
+    return min(min(convert(i32, thr[0]), convert(i32, thr[1] >> 1)), convert(i32, thr[5] >> 2));
+}
+
+// Transforms two horizontally adjacent blocks. Rows 0 and 1 of both go to q[0].dq, rows 2 and 3 to q[1].dq;
+// quantize_pair sorts them, as most blocks are dropped before that.
+[optimize(OptimizeAlwaysInline)]
+fn transform_pair(r: v128*, inp: Pixel*, pr: Pixel*, inp_stride: i32, q: QuantizedBlock*): void {
+    r[0] = i16x8_sub(u16x8_load8x8(inp), u16x8_load8x8(pr));
+    r[1] = i16x8_sub(u16x8_load8x8(&inp[inp_stride]), u16x8_load8x8(&pr[16]));
+    r[2] = i16x8_sub(u16x8_load8x8(&inp[2 * inp_stride]), u16x8_load8x8(&pr[32]));
+    r[3] = i16x8_sub(u16x8_load8x8(&inp[3 * inp_stride]), u16x8_load8x8(&pr[48]));
+    forward_pass(r);
+    transpose_2x4x4(r);
+    forward_pass(r);
+    v128_store(&q[0].dq[0], r[0]);
+    v128_store(&q[0].dq[8], r[1]);
+    v128_store(&q[1].dq[0], r[2]);
+    v128_store(&q[1].dq[8], r[3]);
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn zero_levels(q: QuantizedBlock*): void {
+    v128_store(&q.qv[0], i64x2_const_splat(0));
+    v128_store(&q.qv[8], i64x2_const_splat(0));
+}
+
+// Quantizes the blocks of a pair that are in coded (bit 0: left, bit 1: right). Returns bit 1 for a nonzero
+// left block and bit 0 for a nonzero right one, the order of the block mask.
+[optimize(OptimizeAlwaysInline)]
+fn quantize_pair(q: QuantizedBlock*, coded: u32, z: Quantizer*, ignore: v128): i32 {
+    var r0 = v128_load(&q[0].dq[0]);
+    var r1 = v128_load(&q[0].dq[8]);
+    var r2 = v128_load(&q[1].dq[0]);
+    var r3 = v128_load(&q[1].dq[8]);
+    var nz = 0;
+    if (coded & 1) != 0 {
+        nz = quantize_block(q, i64x2_shuffle(r0, r1, 0, 2), i64x2_shuffle(r2, r3, 0, 2), z, ignore) << 1;
+    } else {
+        zero_levels(q);
+    }
+    if (coded & 2) != 0 {
+        nz |= quantize_block(q + 1, i64x2_shuffle(r0, r1, 1, 3), i64x2_shuffle(r2, r3, 1, 3), z, ignore);
+    } else {
+        zero_levels(q + 1);
+    }
+    return nz;
+}
+
+struct ZeroThresholdRows {
+    even: v128;         // zero thresholds of rows 0 and 2, and of rows 1 and 3
+    odd: v128;
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn load_threshold_rows(thr: u16*): ZeroThresholdRows {
+    return { even: v128_load64_splat(thr), odd: v128_load64_splat(&thr[4]) };
+}
+
+// The differences of four rows of 16 pixels, summed in pairs of lanes
+[optimize(OptimizeAlwaysInline)]
+fn sad_4x16(inb: Pixel*, inp_stride: i32, pr: Pixel*): v128 {
+    var sum = u16x8_extadd_pairwise_u8x16(abs_diff_u8(v128_load(inb), v128_load(pr)));
+    sum = add_sad_row(sum, v128_load(&inb[inp_stride]), v128_load(&pr[16]));
+    sum = add_sad_row(sum, v128_load(&inb[2 * inp_stride]), v128_load(&pr[32]));
+    sum = add_sad_row(sum, v128_load(&inb[3 * inp_stride]), v128_load(&pr[48]));
+    return i32x4_extadd_pairwise_i16x8(sum);
+}
+
+// Transforms a pair of blocks and returns, per block, whether all its coefficients pass both zero tests
+[optimize(OptimizeAlwaysInline)]
+fn transform_small_pair(inb: Pixel*, pr: Pixel*, inp_stride: i32, q: QuantizedBlock*, thr1: ZeroThresholdRows*, thr2: ZeroThresholdRows*): v128 {
+    var r: v128[4];
+    transform_pair(&r[0], inb, pr, inp_stride, q);
+    var even = i16x8_max(i16x8_abs(r[0]), i16x8_abs(r[2]));
+    var odd = i16x8_max(i16x8_abs(r[1]), i16x8_abs(r[3]));
+    return i32x4_eq(i64x2_const_splat(0), i8x16_narrow_i16x8(
+        v128_or(i16x8_gt(even, thr1.even), i16x8_gt(odd, thr1.odd)),
+        v128_or(i16x8_gt(even, thr2.even), i16x8_gt(odd, thr2.odd))));
+}
+
+// Inter luma. sad is a hint: the difference of the whole macroblock if known, else 0.
+fn transform_inter(inp: Pixel*, pred: Pixel*, inp_stride: i32, q: QuantizedBlock*, qdat: u16*, sad: i32): i32 {
+    var limit = flat_limit(qdat + OFFS_THR_2_OFF);
+    var busy: u32 = 15;     // 8x8 blocks that need the transform
+    var coded: u32 = 0;     // 4x4 blocks that need levels
+    var nz_block_mask = 0;
+
+    if sad < 16 * limit {
+        busy = 0;
+        for (var i: i32 = 0; i < 2; i++) {
+            var inb: Pixel* = inp + 8 * i * inp_stride;
+            var pr: Pixel* = pred + 8 * 16 * i;
+            var sum: v128[2];
+            sum[0] = sad_4x16(inb, inp_stride, pr);
+            sum[1] = sad_4x16(inb + 4 * inp_stride, inp_stride, pr + 4 * 16);
+            var k = i32x4_bitmask(i32x4_gt(i16x8_max(sum[0], sum[1]), i32x4_splat(limit)));
+            busy |= (((k & 3) != 0 ? 1 : 0) | (((k & 12) != 0 ? 1 : 0) << 1)) << bits(u32, 2 * i);
+        }
+        if busy == 0 { return 0; }
+    }
+
+    {
+        var thr1 = load_threshold_rows(qdat + OFFS_THR_1_OFF);
+        var thr2 = load_threshold_rows(qdat + OFFS_THR_2_OFF);
+        for (var i: i32 = 0; i < 4; i++) {
+            var first = (i & 1) * 2 + (i >> 1) * 8;
+            var inb: Pixel* = inp + (i & 1) * 8 + (i >> 1) * 8 * inp_stride;
+            var pr: Pixel* = pred + (i & 1) * 8 + (i >> 1) * 8 * 16;
+            var small: v128[2];
+            if ((busy >> bits(u32, i)) & 1) == 0 { continue; }
+            // The pairs of rows 0-3 and 4-7
+            small[0] = transform_small_pair(inb, pr, inp_stride, q + first, &thr1, &thr2);
+            small[1] = transform_small_pair(inb + 4 * inp_stride, pr + 4 * 16, inp_stride, q + first + 4, &thr1, &thr2);
+            // An 8x8 block without any larger coefficient is dropped as a whole
+            var zero = i16x8_bitmask(i16x8_narrow_i32x4(small[0], small[1]));
+            if (zero & 0xCC) != 0xCC {
+                coded |= (~zero & 0x33) << bits(u32, first);
+            }
+        }
+    }
+    if coded == 0 { return 0; }   // the levels are not read then
+
+    {
+        var z = load_quantizer(qdat);
+        for (var i: i32 = 0; i < 16; i += 2) {
+            nz_block_mask <<= 2;
+            if ((coded >> bits(u32, i)) & 3) != 0 {
+                nz_block_mask |= quantize_pair(q + i, coded >> bits(u32, i), &z, i64x2_const_splat(0));
+            } else {
+                zero_levels(q + i);
+                zero_levels(q + i + 1);
+            }
+        }
+    }
+    return nz_block_mask;
+}
+
+// Intra 16x16 luma, or chroma: the DC coefficients go to the 16 values before q
+fn transform_blocks(inp: Pixel*, pred: Pixel*, inp_stride: i32, mode: i32, q: QuantizedBlock*, qdat: u16*): i32 {
+    var ignore = i16x8_const(-1, 0, 0, 0, 0, 0, 0, 0);
+    var side = mode >> 1;
+    var count = side * side;
+    var dc = bits(i16*, q) - 16;
+    var coded: u32 = 0;
+    var nz_block_mask = 0;
+
+    {
+        var thr1 = load_threshold_rows(qdat + OFFS_THR_1_OFF);
+        var i = 0;
+        while i < count {
+            for (var x: i32 = 0; x < side; x += 2) {
+                var r: v128[4];
+                transform_pair(&r[0], inp + 4 * x, pred + 4 * x, inp_stride, q + i);
+                dc[i] = i16x8_extract_lane(r[0], 0);
+                dc[i + 1] = i16x8_extract_lane(r[0], 4);
+                if mode != QDQ_MODE_INTRA_16 {
+                    var even = i16x8_max(i16x8_abs(v128_and(r[0], i16x8_const(0, -1, -1, -1, 0, -1, -1, -1))), i16x8_abs(r[2]));
+                    var odd = i16x8_max(i16x8_abs(r[1]), i16x8_abs(r[3]));
+                    var small = v128_or(i16x8_gt(even, thr1.even), i16x8_gt(odd, thr1.odd));
+                    coded |= (~i64x2_bitmask(i64x2_eq(small, i64x2_const_splat(0))) & 3) << bits(u32, i);
+                }
+                i += 2;
+            }
+            inp += 4 * inp_stride;
+            pred += 4 * 16;
+        }
+    }
+    if mode == QDQ_MODE_INTRA_16 {
+        coded = 0xFFFF;
+    }
+    if coded == 0 {
+        for (var i: i32 = 0; i < 4; i++) {
+            zero_levels(q + i);
+        }
+        return 0;
+    }
+
+    {
+        var z = load_quantizer(qdat);
+        for (var i: i32 = 0; i < count; i += 2) {
+            nz_block_mask = (nz_block_mask << 2) | quantize_pair(q + i, coded >> bits(u32, i), &z, ignore);
+        }
+    }
+    return nz_block_mask;
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn transform_sub_quant_dequant(inp: Pixel*, pred: Pixel*, inp_stride: i32, mode: i32, q: QuantizedBlock*, qdat: u16*): i32 {
+    if mode == QDQ_MODE_INTRA_4 {
+        var z = load_quantizer(qdat);
+        return transform_4x4(load_4x4(inp, inp_stride), load_4x4(pred, 16), q, &z);
+    }
+    if mode == QDQ_MODE_INTER {
+        return transform_inter(inp, pred, inp_stride, q, qdat, 0);
+    }
+    return transform_blocks(inp, pred, inp_stride, mode, q, qdat);
+}
+
+// Adds a residual to 8 predicted pixels
+[optimize(OptimizeAlwaysInline)]
+fn add_row(out: Pixel*, pred: Pixel*, residual: v128): void {
+    residual = i16x8_add(residual, u16x8_load8x8(pred));
+    v128_store64_lane(out, u8x16_narrow_i16x8(residual, residual), 0);
+}
+
+fn transform_add_blocks(out: Pixel*, out_stride: i32, pred: Pixel*, q: QuantizedBlock*, side: i32, mask: u32): void {
+    for (var y: i32 = 0; y < side; y++) {
+        for (var x: i32 = 0; x < side; x += 2) {
+            var p: Pixel* = pred + 4 * x;
+            var d: Pixel* = out + 4 * x;
+            if (mask >> 30) != 0 {
+                // The coefficients of a block that is not coded are undefined
+                var left = i64x2_splat(convert(i64, bits(i32, mask)) >> 63);
+                var right = i64x2_splat(convert(i64, bits(i32, mask << 1)) >> 63);
+                var a = v128_and(v128_load(&q[0].dq[0]), left);
+                var b = v128_and(v128_load(&q[0].dq[8]), left);
+                var c = v128_and(v128_load(&q[1].dq[0]), right);
+                var e = v128_and(v128_load(&q[1].dq[8]), right);
+                var r: v128[4];
+                r[0] = i64x2_shuffle(a, c, 0, 2);
+                r[1] = i64x2_shuffle(a, c, 1, 3);
+                r[2] = i64x2_shuffle(b, e, 0, 2);
+                r[3] = i64x2_shuffle(b, e, 1, 3);
+                inverse_pass(&r[0]);
+                transpose_2x4x4(&r[0]);
+                r[0] = i16x8_add(r[0], i16x8_const_splat(32));
+                inverse_pass(&r[0]);
+                add_row(d, p, i16x8_shr(r[0], 6));
+                add_row(d + out_stride, p + 16, i16x8_shr(r[1], 6));
+                add_row(d + 2 * out_stride, p + 32, i16x8_shr(r[2], 6));
+                add_row(d + 3 * out_stride, p + 48, i16x8_shr(r[3], 6));
+            } else {
+                // Bottom row first: when both arms end with the store of the bottom row, the compiler merges those
+                // stores behind the `if` and moves the vector arm's row through a scalar register, which is slower.
+                *bits(u64*, d + 3 * out_stride) = *bits(u64*, p + 48);
+                *bits(u64*, d + 2 * out_stride) = *bits(u64*, p + 32);
+                *bits(u64*, d + out_stride) = *bits(u64*, p + 16);
+                *bits(u64*, d) = *bits(u64*, p);
+            }
+            q += 2;
+            mask <<= 2;
+        }
+        out += 4 * out_stride;
+        pred += 4 * 16;
+    }
+}
+
+// Which chroma planes have a residual that may survive quantization, bit 0 for U and bit 1 for V. The bound on the
+// AC coefficients is that of flat_limit. The DC ones are at most the difference of the whole plane; the test is
+// the rounding of quant_chroma_dc. pred holds both planes side by side.
+fn chroma_busy(inp: Pixel**, stride_u: i32, stride_v: i32, pred: Pixel*, qdat: u16*): i32 {
+    var u = inp[0];
+    var v = inp[1];
+    var sum: v128[2];
+    for (var k: i32 = 0; k < 2; k++) {
+        sum[k] = i64x2_const_splat(0);
+        for (var i: i32 = 0; i < 4; i++) {
+            sum[k] = add_sad_row(sum[k], v128_load64_lane(v, v128_load64_zero(u), 1), v128_load(pred));
+            u += stride_u;
+            v += stride_v;
+            pred += 16;
+        }
+        sum[k] = i32x4_extadd_pairwise_i16x8(sum[k]);
+    }
+    var plane = i32x4_add(sum[0], sum[1]);
+    plane = i32x4_add(plane, i32x4_shuffle(plane, plane, 1, 0, 3, 2));
+    plane = i32x4_gt(i32x4_mul(plane, i32x4_splat(convert(i32, qdat[0]) << 1)), i32x4_const_splat((1 << 18) - 1 - 0xAAAA));
+    plane = v128_or(plane, i32x4_gt(i16x8_max(sum[0], sum[1]), i32x4_splat(flat_limit(qdat + OFFS_THR_1_OFF))));
+    var i = i32x4_bitmask(plane);
+    return ((i & 3) != 0 ? 1 : 0) | (((i & 12) != 0 ? 1 : 0) << 1);
+}
+
+// Copies the prediction of both chroma planes, which lie side by side
+fn copy_chroma(dec: YuvPlanes*, pred: Pixel*): void {
+    var u = dec.yuv[1];
+    var v = dec.yuv[2];
+    var stride_u = dec.stride[1];
+    var stride_v = dec.stride[2];
+    for (var i: i32 = 0; i < 8; i++) {
+        var row = v128_load(pred);
+        v128_store64_lane(u, row, 0);
+        v128_store64_lane(v, row, 1);
+        u += stride_u;
+        v += stride_v;
+        pred += 16;
+    }
+}
+
+// Chroma without AC coefficients: the residual of a block is one number
+fn add_dc_8x8(out: Pixel*, out_stride: i32, pred: Pixel*, q: QuantizedBlock*): void {
+    for (var i: i32 = 0; i < 2; i++) {
+        var dc = i64x2_shuffle(i16x8_splat(q[0].dq[0]), i16x8_splat(q[1].dq[0]), 0, 2);
+        dc = i16x8_shr(i16x8_add(dc, i16x8_const_splat(32)), 6);
+        for (var k: i32 = 0; k < 4; k++) {
+            add_row(out, pred, dc);
+            out += out_stride;
+            pred += 16;
+        }
+        q += 2;
+    }
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn transform_add(out: Pixel*, out_stride: i32, pred: Pixel*, q: QuantizedBlock*, side: i32, mask: i32): void {
+    if side == 1 {
+        var v = load_4x4(pred, 16);
+        store_4x4(out, out_stride, mask < 0 ? transform_add_4x4(v, q) : v);
+    } else {
+        transform_add_blocks(out, out_stride, pred, q, side, bits(u32, mask));
+    }
+}

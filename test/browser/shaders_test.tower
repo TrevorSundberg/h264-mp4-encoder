@@ -1,0 +1,226 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import library.js_async;
+import library.bytes;
+import library.bytes_types;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.package;
+import .support.ffmpeg;
+import .support.browsers;
+import library.js.test_server;
+import harness;
+
+// The shaders of the backend "webgpu", without the package around them: ffmpeg, an independent
+// decoder, must show exactly the pixels that the encoder predicts the next frame from. The bodies
+// that run in the page are in page/shaders_page.tower, whose module has the WebGPU encoder, its
+// device and the container of the sources compiled in.
+
+struct Shaders { browser: JsValue; server: Server*; page: Page; errors: JsValue; }
+var shaders: Shaders = default;
+
+// A frame of whole macroblocks, cut to its real size, equals `frame`.
+fn crop_equals(whole: JsValue, width: i32, height: i32, frame: JsValue): bool {
+    var source: ByteBuffer = default;
+    defer bytes_dispose(&source);
+    whole.bytes_into(&source);
+    var w = (width + 15) / 16 * 16;
+    var h = (height + 15) / 16 * 16;
+    var rows: ByteBuffer = default;
+    defer bytes_dispose(&rows);
+    var at = 0;
+    var halves: i32[3] = {1, 2, 2};
+    for (var p = 0; p < 3; p++) {
+        var half = halves[p];
+        for (var y = 0; y < height / half; y++) {
+            var from = at + (y * w) / half;
+            bytes_append(&rows, source.data + convert(usize, from), convert(usize, width / half));
+        }
+        at += (w * h) / half / half;
+    }
+    var decoded: ByteBuffer = default;
+    defer bytes_dispose(&decoded);
+    frame.bytes_into(&decoded);
+    return rows.length == decoded.length && bytes_compare(rows.data, rows.length, decoded.data, decoded.length) == 0;
+}
+
+fn on_shader_page_error(context: usize, error: JsValue): JsValue {
+    shaders.errors.push(error.to_string());
+    return js_undefined();
+}
+fn on_shader_console(context: usize, message: JsValue): JsValue {
+    var type = message.call0("type");
+    if type.equals("error") || type.equals("warning") { shaders.errors.push(message.call0("text")); }
+    return js_undefined();
+}
+
+// gpuTest(title, options, run): nothing may go wrong in the page.
+var ShaderBody: type = function(void, Test*, usize);
+struct ShaderTest { body: ShaderBody; context: usize; }
+fn run_shader_test(t: Test*): void {
+    var spec = bits(ShaderTest*, t.context);
+    shaders.errors.set_number("length", 0.0);
+    spec.body(t, spec.context);
+    assert_deep_equal(shaders.errors, js_array(), js_undefined());
+}
+fn shader_test(title: u8*, skipping: u8*, body: ShaderBody, context: usize): void {
+    var spec = alloc(ShaderTest, 1);
+    *spec = {body: body, context: context};
+    test_options(title, skipping, 0.0, run_shader_test, bits(usize, spec));
+}
+
+fn decoded_frames(file: JsValue, width: i32, height: i32): JsValue {
+    return decode(save(bytes_from_base64(file), "h264"), width, height);
+}
+
+struct Sized { width: i32; height: i32; quantizer: i32; least: f64; }
+fn sized(t: Test*, context: usize): void {
+    var spec = bits(Sized*, context);
+    var result = Page_run(&shaders.page, "shaders_sized", js_array3(js_int(spec.width), js_int(spec.height), js_int(spec.quantizer)));
+    var frames = decoded_frames(result.get("file"), spec.width, spec.height);
+    assert_equal_int(convert(i64, frames.length()), 12, js_undefined());
+    for (var i: u32 = 0; i < frames.length(); i++) {
+        var frame = frames.at(i);
+        assert_ok_with(crop_equals(bytes_from_base64(result.get("recons").at(i)), spec.width, spec.height, frame), fmt("frame {} differs").u(convert(u64, i)).js());
+        var quality = psnr(frame, bytes_from_base64(result.get("sources").at(i)));
+        assert_ok_with(quality > spec.least, fmt("frame {} has {} dB").u(convert(u64, i)).fixed(quality, 1).js());
+    }
+}
+
+fn frames_as_expected(file: JsValue, recons: JsValue): void {
+    var frames = decoded_frames(file, 320, 180);
+    for (var i: u32 = 0; i < frames.length(); i++) {
+        assert_ok_with(crop_equals(bytes_from_base64(recons.at(i)), 320, 180, frames.at(i)), fmt("frame {} differs").u(convert(u64, i)).js());
+    }
+}
+
+fn wanders_test(t: Test*, context: usize): void {
+    var result = Page_run(&shaders.page, "shaders_wanders", js_undefined());
+    var sizes = result.get("sizes");
+    var key = sizes.at(0).number();
+    var before = sizes.at(1).number();
+    var after = sizes.at(2).number();
+    assert_ok_with(after - before < key / 50.0, fmt("a frame without changes takes {} bytes, and the first one {}").n(after - before).n(key).js());
+    frames_as_expected(result.get("file"), result.get("recons"));
+}
+
+fn noise_test(t: Test*, context: usize): void {
+    var result = Page_run(&shaders.page, "shaders_noise", js_undefined());
+    assert_ok(result.get("file").length() > 4 * 320 * 180, null);
+    frames_as_expected(result.get("file"), result.get("recons"));
+}
+
+fn canvases_test(t: Test*, context: usize): void {
+    var result = Page_run(&shaders.page, "shaders_canvases", js_undefined());
+    var entries = js_global("Object").call1("entries", result);
+    var different = js_array();
+    for (var i: u32 = 0; i < entries.length(); i++) { if !entries.at(i).at(1).truthy() { different.push(entries.at(i)); } }
+    assert_deep_equal(different, js_array(), js_undefined());
+    assert_equal_int(convert(i64, entries.length()), 6, js_undefined());
+}
+
+fn same_file_test(t: Test*, context: usize): void {
+    var page_function = bits(u8*, context);
+    assert_equal(Page_run(&shaders.page, page_function, js_undefined()), js_bool(true), js_undefined());
+}
+
+fn saved_methods_test(t: Test*, context: usize): void {
+    var result = Page_run(&shaders.page, "shaders_saved_methods", js_undefined());
+    var destroyed = js_literal("The encoder was destroyed");
+    var wanted = js_object()
+        .with("addWhilePending", destroyed).with("addAfterReuse", destroyed)
+        .with("encodeWhilePending", destroyed).with("encodeAfterReuse", destroyed)
+        .with("readWhilePending", destroyed).with("readAfterReuse", destroyed)
+        .with("replacement", js_bool(true));
+    assert_deep_equal(result, wanted, js_undefined());
+}
+
+fn mp4_test(t: Test*, context: usize): void {
+    var result = Page_run(&shaders.page, "shaders_mp4", js_undefined());
+    var keys = js_array();
+    for (var i = 0; i < 12; i++) { keys.push(js_bool(i % 5 == 0)); }
+    assert_deep_equal(result.get("keys"), keys, js_undefined());
+    var played = result.get("played");
+    assert_equal(played.get("error"), js_undefined(), js_undefined());
+    assert_deep_equal(played.get("size"), js_parse("[320, 180]"), js_undefined());
+    var points = result.get("points");
+    var pixels = played.get("pixels");
+    for (var i: u32 = 0; i < pixels.length(); i++) {
+        var color = pixels.at(i);
+        for (var c: u32 = 0; c < color.length(); c++) {
+            var difference = color.at(c).number() - points.at(i).at(c).number();
+            assert_ok_with(difference >= -5.0 && difference <= 5.0, fmt("{} instead of {}").v(color).v(points.at(i)).js());
+        }
+    }
+    if needs_ffmpeg() != null { return; }
+    var path = save(bytes_from_base64(result.get("file")), "mp4");
+    var stream = probe(path).get("streams").at(0);
+    var wanted = js_parse('["Constrained Baseline", 320, 180, "12"]');
+    var actual = js_array();
+    actual.push(stream.get("profile"));
+    actual.push(stream.get("width"));
+    actual.push(stream.get("height"));
+    actual.push(stream.get("nb_frames"));
+    assert_deep_equal(actual, wanted, js_undefined());
+    assert_equal_int(convert(i64, decode(path, 320, 180).length()), 12, js_undefined());
+}
+
+fn close_shaders(t: Test*): void {
+    if shaders.server == null { return; }
+    js_await(shaders.browser.call0("close"));
+    Server_close(shaders.server);
+}
+
+fn shader_tests(context: usize): void {
+    after(close_shaders, 0);
+    // A single column skips every other diagonal. With six columns and three rows the two
+    // endpoint ranges overlap, and each end needs both horizontal and vertical dispatches.
+    var sized_cases: i32[27] = {320, 180, 24, 320, 180, 10, 320, 180, 51, 34, 50, 30, 16, 16, 24, 2, 2, 30, 1282, 98, 33,
+        14, 66, 24, 82, 34, 24};
+    var least: f64[9] = {36.0, 42.0, 15.0, 30.0, 30.0, 20.0, 28.0, 30.0, 30.0};
+    for (var k = 0; k < 9; k++) {
+        var spec = alloc(Sized, 1);
+        *spec = {width: sized_cases[k * 3], height: sized_cases[k * 3 + 1], quantizer: sized_cases[k * 3 + 2], least: least[k]};
+        var title = fmt("ffmpeg shows what the encoder expects at {}x{} with a quantizer of {}").i(spec.width).i(spec.height).i(spec.quantizer).text();
+        shader_test(title, needs_ffmpeg(), sized, bits(usize, spec));
+    }
+    shader_test("only what changes is searched, and the rest takes almost no bits", needs_ffmpeg(), wanders_test, 0);
+    shader_test("frames of noise, which need a second trip to the GPU", needs_ffmpeg(), noise_test, 0);
+    shader_test("every kind of canvas gives the file of the same pixels as I420", null, canvases_test, 0);
+    shader_test("a canvas in BT.601 gives the file of the same pixels as I420", null, same_file_test, bits(usize, "shaders_bt601"));
+    shader_test("transparent canvases are blended with black", null, same_file_test, bits(usize, "shaders_transparent"));
+    shader_test("frames in flight do not change the file", null, same_file_test, bits(usize, "shaders_in_flight"));
+    shader_test("saved methods cannot use a destroyed encoder or its replacement", null, saved_methods_test, 0);
+    shader_test("an MP4 of it plays, with the right colors", null, mp4_test, 0);
+}
+
+fn register(): void {
+    package_open();
+    var browser = launch(test_checkout(), "chrome");
+    var skipping: u8* = null;
+    if browser.is_string() {
+        skipping = js_copy_text(browser);
+    } else {
+        shaders.browser = browser.keep();
+        shaders.server = serve(test_mounts(), null, 0);
+        shaders.page.page = wait(browser.call0("newPage")).keep();
+        shaders.page.errors = js_array().keep();
+        shaders.page.closed = false;
+        shaders.errors = js_array().keep();
+        wait(shaders.page.page.call1("goto", fmt("{}/page/index.html?module=page_shaders").v(shaders.server.origin).js()));
+        wait(shaders.page.page.call1("waitForFunction", page_ready()));
+        var has_gpu = Page_run(&shaders.page, "shaders_has_gpu", js_undefined()).truthy();
+        if has_gpu {
+            shaders.page.page.call2("on", js_literal("pageerror"), js_function(on_shader_page_error, 0));
+            shaders.page.page.call2("on", js_literal("console"), js_function(on_shader_console, 0));
+        } else {
+            skipping = "There is no WebGPU";
+        }
+    }
+    describe_options("shaders", skipping, 300000.0, shader_tests, 0);
+}
+
+export fn test_main(host: u32): u32 { return run_test_file(host, register); }

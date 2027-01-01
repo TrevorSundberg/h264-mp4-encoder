@@ -1,0 +1,1681 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The engine of createH264MP4WorkerEncoder, one for each encoder, in the realm instance. It encodes groups of pictures
+// in parallel. Each group starts with a key frame and refers to nothing outside itself, so separate workers with
+// separate memories can encode them. This needs neither SharedArrayBuffer nor the cross-origin isolation headers that
+// come with it.
+//
+// worker_encoder.tower checks the options and loads the core module; here the workers are started and the object that the
+// caller gets is built. The container runs in the realm instance (realm_native), not in a core instance of its own,
+// because WebKit makes only the first few memories of a process fast, and the workers need those. All state lives here
+// and none on the object, so it keeps working behind a Proxy. Each function that the engine gives JavaScript carries the
+// engine's id (encoders.tower). Each async method is a chain of promise continuations.
+//
+// The engine is freed when its work has ended: after finalize(), delete() or a failure, once no promise needs it
+// (engine_over). The object keeps working without it, from what its functions hold (build_encoder). So the realm keeps
+// nothing of an encoder that is done, whether or not the caller deletes it or JavaScript collects it.
+import tower;
+import {text_length} from library.byte_span;
+import library.js;
+import library.vector;
+import library.bytes;
+import library.bytes_types;
+import js_helpers;
+import nullish_errors;
+import protocol;
+import thread;
+import settings;
+import native;
+import loader;
+import container;
+import audio;
+import encoders;
+import .browser.canvas;
+import .browser.gpu;
+import .browser.page_canvas;
+import embedded.worker as worker_source;
+import .module.hme;
+
+/** Raw audio that may wait for its worker. */
+fn max_unheard_bytes(): f64 { return 16.0 * 1024.0 * 1024.0; }
+
+/**
+ * What is known about each frame before it is encoded. `sounds`: how many sounds a fragment must have before it ends
+ * here.
+ */
+struct Note {
+    duration: JsValue;
+    sounds: f64;
+}
+
+/** An encoded frame that waits for an earlier one from another worker. */
+struct Packet {
+    used: bool;
+    index: f64;
+    data: JsValue;
+    is_key: bool;
+    sets: JsValue;
+    /** Whether data and sets are kept: only once the packet waits beyond the message that brought it. */
+    kept: bool;
+}
+
+/** Engine.message_rate when the message holds no rate. */
+fn MessageRateNone(): u32 { return 0xFFFFFFFF; }
+
+/** What encodes the video; `backend` holds the same as a string for the getter. */
+enum BackendKind: u32 { Wasm, WebCodecs, WebGpu }
+
+/** The class of a frame source, as Object.prototype.toString names it. */
+enum SourceKind: u32 { Other, HtmlCanvas, OffscreenCanvas, ImageBitmap, VideoFrame, ImageData }
+
+/** The conditions that `wait` waits for. */
+enum Until: u32 { Ready, Answers, Queued, Room, Heard, Done }
+
+struct Waiting {
+    until: Until;
+    /** For Answers, how many replies. For Room, how many unread frames. */
+    count: f64;
+    resolve: JsValue;
+    reject: JsValue;
+}
+
+/** The state of one worker encoder, until its work has ended. */
+struct Engine {
+    /** The id of the engine in encoders.tower, and the context of its callbacks (the id with 0). */
+    id: u32;
+    context: usize;
+    /** What the methods and `backend` need once the engine has gone: { backend, failure, finished } (kept). */
+    after: JsValue;
+    /** Until the caller has the object. */
+    opening: bool;
+    stopped: bool;
+    /** Promises of the caller that still call the engine back, whatever happened to it: it stays until they have. */
+    pending: u32;
+    realm: JsValue;
+    options: JsValue;
+    settings: JsValue;
+    /** The core module, for the workers. */
+    core: JsValue;
+    /** For the backend "webgpu": the registered createWebGpuEncoder, from the realm. */
+    webgpu: JsValue;
+    /** The text of the worker script, for workers without the `worker` option. */
+    script: JsValue;
+    width: f64;
+    height: f64;
+    wanted_backend: JsValue;
+    uses_shaders: bool;
+    group_of_pictures: f64;
+    max_queued: f64;
+    max_unread: f64;
+    count: f64;
+    /** Holds the whole video, so it is let go as soon as nobody needs it. */
+    container: Container*;
+    /** The container that a finalize() still finishes after the engine failed or was deleted. */
+    finishing: Container*;
+    /**
+     * Calls into the container that have not returned. The caller's code runs inside some (onData, the getters of a
+     * track or chunk) and may delete the encoder, so the outermost lets go of what that dropped, when it returns.
+     */
+    busy: u32;
+    /** The container that was dropped while a call into it ran. */
+    dropped: Container*;
+    /** The first failure; undefined while there is none. */
+    failure: JsValue;
+    finished: bool;
+    added: f64;
+    sent: f64;
+    taken: f64;
+    written: f64;
+    /** Encoded frames waiting for an earlier one from another worker, by index modulo the capacity. */
+    packets: Packet*;
+    packet_capacity: usize;
+    /** Notes of frames `notes_base` on. */
+    notes: vector(Note);
+    notes_base: f64;
+    /**
+     * Buffers of raw frames, reused because allocating megabytes per frame is slow: a JavaScript array (kept), and
+     * their sizes, which cannot change while they wait there.
+     */
+    pool: JsValue;
+    pool_sizes: vector(f64);
+    waiting: vector(Waiting);
+    threads: vector(Thread*);
+    /** A supplied worker URL or factory may give each worker its own behavior. Keep their creation order. */
+    custom_workers: bool;
+    choice: JsValue;
+    answers: vector(JsValue);
+    shaders: JsValue;
+    /** Encodes audio. It starts with the first sound. */
+    sound_thread: Thread*;
+    sounds_sent: f64;
+    sounds_done: f64;
+    /** Bytes of raw audio that are not encoded yet. */
+    unheard: f64;
+    ready: f64;
+    /** Captured frames that wait for their own pixels, or for those of an earlier one. */
+    late: i32;
+    last: JsValue;
+    gpu: GpuPath*;
+    canvases: PageCapture*;
+    is_webkit: bool;
+    /** The caller's groupOfPictures, or its default, for the browser's encoder. */
+    browser_group: JsValue;
+    /** See set_backend. */
+    backend_kind: BackendKind;
+    /** globalThis.Promise, looked up once. */
+    promise: JsValue;
+    /**
+     * The rate of the last frame, { speed, quantizationParameter, kbps, frameRate }, while it stays valid (see
+     * current_rate). Values that are objects are checked at every frame, as their conversions run.
+     */
+    rate: JsValue;
+    has_rate: bool;
+    /** Whether settings.onData is set: read again after each piece, which onData may change through `this`. */
+    has_on_data: bool;
+    /** Whether the caller can reach the settings other than through the object's setters: given an onData, it can. */
+    shares_settings: bool;
+    /** Whether onData has had the settings (settings.tower; the container sets it, shares_settings already tells). */
+    exposed: bool;
+    /** addFrame calls that have not returned: the caller's getters may call it again. */
+    adding: u32;
+    /** For reading short strings. */
+    scratch: ByteBuffer;
+    /** The message "frame", reused: postMessage copies a message at once. And a transfer list of one value. */
+    frame_message: JsValue;
+    transfer_one: JsValue;
+    /** Whether the message holds a group, and the version of the kept rate that it holds (0: another object). */
+    message_has_group: bool;
+    message_rate: u32;
+    /** Counts the rates that were kept, from 1. */
+    rate_version: u32;
+    /** The version of the kept rate that each thread got last (0: another one): it keeps it for the next frames. */
+    thread_rates: vector(u32);
+    /** The pixel format of the last raw frame (failed before the first), and its index. */
+    format_name: JsValue;
+    format_index: i32;
+    /**
+     * { data, format, reuse } of raw pixels, reused while frames are sent as they are captured (postMessage copies
+     * them at once), with the index of the format it holds (-1: none yet) and its reuse.
+     */
+    captured: JsValue;
+    captured_format: i32;
+    captured_reuse: bool;
+    /** Whether engine.captured asks its worker to blend the pixels with black. */
+    captured_blend: bool;
+}
+
+/** globalThis.Promise, looked up once for all engines of the realm (permanent). */
+struct PromiseClass { value: JsValue; }
+
+fn new_promise_class(): PromiseClass* {
+    var cache = alloc(PromiseClass, 1);
+    cache.value = js_undefined();
+    return cache;
+}
+
+fn promise_class(): JsValue {
+    var cache = comptime(new_promise_class());
+    if cache.value.is_undefined() { cache.value = js_global("Promise").permanent(); }
+    return cache.value;
+}
+
+/** The engine of a callback's context; null once the engine has been freed. */
+fn engine_of(context: usize): Engine* { return bits(Engine*, encoder_state(context_id(context))); }
+
+fn set_backend(engine: Engine*, kind: BackendKind): void {
+    engine.backend_kind = kind;
+    engine.after.set_literal("backend", kind == BackendKind.Wasm ? "wasm" : kind == BackendKind.WebCodecs ? "webcodecs" : "webgpu");
+}
+
+// ---------------------------------------------------------------------------------------
+// Buffers, packets and notes
+// ---------------------------------------------------------------------------------------
+
+/** A reused buffer where possible: the last one that came back, nearly always. */
+fn take_buffer(engine: Engine*, size: f64): JsValue {
+    var count = engine.pool_sizes.length;
+    if count != 0 && engine.pool_sizes.data[count - 1] == size {
+        engine.pool_sizes.length = count - 1;
+        return engine.pool.call0("pop");
+    }
+    for (var i: usize = 0; i + 1 < count; i++) {
+        if engine.pool_sizes.data[i] == size {
+            for (var j = i + 1; j < count; j++) { engine.pool_sizes.data[j - 1] = engine.pool_sizes.data[j]; }
+            engine.pool_sizes.length = count - 1;
+            return engine.pool.call2("splice", js_int(convert(i32, i)), js_int(1)).at(0);
+        }
+    }
+    return js_new1("ArrayBuffer", js_number(size));
+}
+
+/** Makes the output of the GPU paths: a buffer for an I420 frame. */
+fn create_yuv(context: usize): JsValue {
+    var engine = engine_of(context);
+    if engine == null { return js_undefined(); }
+    return take_buffer(engine, convert(f64, frame_size(convert(u32, engine.width), convert(u32, engine.height), Format.I420)));
+}
+
+fn packet_slot(engine: Engine*, index: f64): Packet* {
+    return &engine.packets[convert(usize, convert(u64, index)) & (engine.packet_capacity - 1)];
+}
+
+/** False if memory ran out. */
+fn packets_set(engine: Engine*, index: f64, data: JsValue, is_key: bool, sets: JsValue): bool {
+    if index < engine.written { return true; }
+    if engine.packet_capacity == 0 || index - engine.written >= convert(f64, engine.packet_capacity) {
+        var capacity = engine.packet_capacity == 0 ? 64 : engine.packet_capacity;
+        while index - engine.written >= convert(f64, capacity) { capacity *= 2; }
+        var old = engine.packets;
+        var old_capacity = engine.packet_capacity;
+        var packets = alloc(Packet, capacity);
+        if packets == null { return false; }
+        fill(bits(u8*, packets), 0, capacity * sizeof(Packet));
+        engine.packets = packets;
+        engine.packet_capacity = capacity;
+        for (var i: usize = 0; i < old_capacity; i++) {
+            if old[i].used { *packet_slot(engine, old[i].index) = old[i]; }
+        }
+        free(old);
+    }
+    var slot = packet_slot(engine, index);
+    if slot.used && slot.kept {
+        slot.data.release();
+        slot.sets.release();
+    }
+    slot.used = true;
+    slot.index = index;
+    slot.data = data;
+    slot.is_key = is_key;
+    slot.sets = sets;
+    slot.kept = false;
+    return true;
+}
+
+/** Keeps the packet of index if it still waits once its message has been handled. */
+fn packets_keep(engine: Engine*, index: f64): void {
+    var slot = packets_find(engine, index);
+    if slot == null || slot.kept { return; }
+    slot.data = slot.data.keep();
+    slot.sets = slot.sets.keep();
+    slot.kept = true;
+}
+
+fn packets_find(engine: Engine*, index: f64): Packet* {
+    if engine.packet_capacity == 0 { return null; }
+    var slot = packet_slot(engine, index);
+    return slot.used && slot.index == index ? slot : null;
+}
+
+fn packets_clear(engine: Engine*): void {
+    for (var i: usize = 0; i < engine.packet_capacity; i++) {
+        var slot = &engine.packets[i];
+        if slot.used && slot.kept {
+            slot.data.release();
+            slot.sets.release();
+        }
+        slot.used = false;
+    }
+}
+
+fn note_at(engine: Engine*, index: f64): Note* {
+    return &engine.notes.data[convert(usize, index - engine.notes_base)];
+}
+
+fn notes_push(engine: Engine*, duration: JsValue, sounds: f64): void {
+    // Notes of written frames are no longer needed.
+    var done = convert(usize, engine.written - engine.notes_base);
+    if done >= 1024 && done * 2 >= engine.notes.length {
+        for (var i: usize = 0; i < done; i++) { engine.notes.data[i].duration.release(); }
+        var count = engine.notes.length - done;
+        copy(bits(u8*, engine.notes.data), bits(u8*, &engine.notes.data[done]), count * sizeof(Note));
+        engine.notes.length = count;
+        engine.notes_base = engine.notes_base + convert(f64, done);
+    }
+    var note: Note = {duration: duration.dup().keep(), sounds: sounds};
+    vector_push(&engine.notes, note);
+}
+
+// ---------------------------------------------------------------------------------------
+// Waiting, failing and stopping
+// ---------------------------------------------------------------------------------------
+
+/** Let the next worker start reading a canvas while the first still has frames to read.
+ * The queue already budgets 1.5 bytes per pixel for every frame, including those awaiting
+ * readback. Charge the remaining 2.5 to the raw pixel budget. Reserve one whole RGBA frame
+ * for the next submission, which can go through before addFrame waits. */
+fn canvas_unread(engine: Engine*): f64 {
+    var limit = engine.max_unread;
+    var group = engine.group_of_pictures;
+    if engine.count < 2.0 || group <= limit || engine.backend_kind != BackendKind.Wasm { return limit; }
+    var capacity = js_floor((limit - 1.0) * 4.0 / 2.5);
+    // Stored rows round up to 16 pixels, and heights to two rows. Even with padding and
+    // one extra submission, stay within the 512 MiB queue plus 128 MiB raw budget.
+    var pixels = (engine.width + 15.0) * (engine.height + 1.0);
+    var bytes = pixels * (1.5 * engine.max_queued + 2.5 * group + 4.0);
+    return group <= capacity && bytes <= 640.0 * 1024.0 * 1024.0 ? group : limit;
+}
+
+fn holds(engine: Engine*, waiting: Waiting*): bool {
+    match waiting.until {
+        Until.Ready => { return engine.ready == engine.count; }
+        Until.Answers => { return convert(f64, engine.answers.length) == waiting.count; }
+        Until.Queued => { return engine.added - engine.written <= engine.max_queued; }
+        Until.Room => {
+            // A browser may hold frames back until the end, so do not wait for those it has accepted.
+            return (engine.backend_kind == BackendKind.WebCodecs || engine.added - engine.written <= engine.max_queued)
+                && engine.added - engine.taken <= js_min(waiting.count, engine.max_queued)
+                && engine.gpu.has_room(engine.added - engine.taken);
+        }
+        Until.Heard => { return engine.unheard <= max_unheard_bytes(); }
+        Until.Done => { return engine.written == engine.added && engine.sounds_done == engine.sounds_sent; }
+        _ => { return false; }
+    }
+}
+
+/** Resolves once `until` holds, and rejects if anything fails first. */
+fn wait(engine: Engine*, until: Until, count: f64): JsValue {
+    if engine.failure.truthy() { return js_rejected(engine.failure); }
+    var waiting: Waiting = {until: until, count: count, resolve: js_undefined(), reject: js_undefined()};
+    if holds(engine, &waiting) { return engine.promise.call1("resolve", js_undefined()); }
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var promise = js_promise(&resolve, &reject);
+    waiting.resolve = resolve.keep();
+    waiting.reject = reject.keep();
+    vector_push(&engine.waiting, waiting);
+    return promise;
+}
+
+fn wake(engine: Engine*): void {
+    var i = engine.waiting.length;
+    while i > 0 {
+        i--;
+        if i >= engine.waiting.length { continue; }
+        var waiting = engine.waiting.data[i];
+        if holds(engine, &waiting) {
+            for (var j = i + 1; j < engine.waiting.length; j++) { engine.waiting.data[j - 1] = engine.waiting.data[j]; }
+            engine.waiting.length--;
+            waiting.resolve.invoke0();
+            waiting.resolve.release();
+            waiting.reject.release();
+        }
+    }
+}
+
+fn stop(engine: Engine*): void {
+    engine.stopped = true;
+    if engine.gpu != null { engine.gpu.destroy(); }
+    if engine.canvases != null { engine.canvases.destroy(); }
+    js_exception();
+    if !engine.shaders.is_undefined() { engine.shaders.call0("destroy"); }
+    foreach (var thread in &engine.threads) { thread.terminate(); }
+    if engine.sound_thread != null { engine.sound_thread.terminate(); }
+    if engine.pool_sizes.length != 0 {
+        engine.pool.set_number("length", 0.0);
+        engine.pool_sizes.length = 0;
+    }
+    packets_clear(engine);
+    js_exception();
+}
+
+/** Drops the container, unless a finalize() still finishes it. A call into it keeps it until the outermost returns. */
+fn drop_container(engine: Engine*): void {
+    var container = engine.container;
+    engine.container = null;
+    if container == null || container == engine.finishing { return; }
+    if engine.busy > 0 {
+        engine.dropped = container;
+        return;
+    }
+    container.destroy();
+}
+
+/**
+ * The end of a call into the container (`engine.busy++` before it) that gave `result`. The outermost lets go of
+ * what the caller's code dropped meanwhile, keeping the call's exception.
+ */
+fn leave(engine: Engine*, result: JsValue): JsValue {
+    engine.busy--;
+    var dropped = engine.dropped;
+    if engine.busy > 0 || dropped == null { return result; }
+    var pending = js_pending();
+    var error = pending ? js_exception() : js_undefined();
+    engine.dropped = null;
+    dropped.destroy();
+    js_exception();
+    return pending ? js_throw(error) : result;
+}
+
+/** Throws the TypeError of a call of `name` on the container that delete() dropped. */
+fn no_container(name: u8*): JsValue {
+    return js_throw(nullish_read_error("container", name, false));
+}
+
+fn fail(engine: Engine*, error: JsValue): void {
+    if engine.failure.is_nullish() {
+        engine.failure.release();
+        engine.failure = error.dup().keep();
+    }
+    drop_container(engine);
+    stop(engine);
+    var count = engine.waiting.length;
+    var waiting = engine.waiting.data;
+    engine.waiting.data = null;
+    engine.waiting.length = 0;
+    engine.waiting.capacity = 0;
+    for (var i: usize = 0; i < count; i++) {
+        waiting[i].reject.invoke1(engine.failure);
+        waiting[i].resolve.release();
+        waiting[i].reject.release();
+    }
+    free(waiting);
+    rest(engine);
+}
+
+/**
+ * Frees the engine if its work has ended, in a turn of its own: what called this may still use the engine, and so may
+ * the methods below it on the stack.
+ */
+fn rest(engine: Engine*): void {
+    if is_over(engine) { js_resolved(js_undefined()).then(engine_over, null, engine.context); }
+}
+
+/**
+ * Whether the engine has stopped and every later call gives an error (check_open). A falsy failure is none, although
+ * onData can throw one: such an encoder is still open until finalize() or delete().
+ */
+fn is_over(engine: Engine*): bool {
+    return engine.stopped && !engine.opening && engine.pending == 0 && (engine.finished || engine.failure.truthy());
+}
+
+/** The end of a callback that `engine.pending` counted. */
+fn called_back(engine: Engine*): void {
+    engine.pending--;
+    rest(engine);
+}
+
+fn engine_over(context: usize, value: JsValue): JsValue {
+    var engine = engine_of(context);
+    if engine == null || !is_over(engine) { return js_undefined(); }
+    engine.after.set("failure", engine.failure);
+    engine.after.set_bool("finished", engine.finished);
+    engine_free(engine);
+    js_exception();
+    return js_undefined();
+}
+
+fn fail_callback(context: usize, error: JsValue): JsValue {
+    var engine = engine_of(context);
+    if engine != null { fail(engine, error); }
+    return js_undefined();
+}
+
+/** Throws the failure, or that the video is finished: a failed value, or undefined if it is open. */
+fn ensure_open(engine: Engine*): JsValue { return check_open(engine.failure, engine.finished); }
+
+fn check_open(failure: JsValue, finished: bool): JsValue {
+    if failure.truthy() { return js_throw(failure); }
+    if finished { return js_throw_error(JsErrorKind.Error, "The video is already finished"); }
+    return js_undefined();
+}
+
+// ---------------------------------------------------------------------------------------
+// Messages of the threads
+// ---------------------------------------------------------------------------------------
+
+/** Adds the frames that are complete to the video, in their order. */
+fn write(engine: Engine*): JsValue {
+    // A key frame ends a fragment, so it waits for the sound that was added before it.
+    loop {
+        var packet = packets_find(engine, engine.written);
+        if packet == null { break; }
+        // The frame has its note, unless it came back before addFrame noted it.
+        if engine.written - engine.notes_base >= convert(f64, engine.notes.length) {
+            return js_throw(nullish_read_error("notes[written]", packet.is_key ? "sounds" : "duration", false));
+        }
+        var note = note_at(engine, engine.written);
+        if packet.is_key && note.sounds > engine.sounds_done { break; }
+        var data = packet.data;
+        var sets = packet.sets;
+        var is_key = packet.is_key;
+        var kept = packet.kept;
+        var duration = note.duration;
+        packet.used = false;
+        // A key frame may end a fragment: onData then runs as a method of the settings, which it may change.
+        var may_call = is_key && engine.has_on_data;
+        engine.busy++;
+        var written = leave(engine, write_packet(engine, data, sets, is_key, duration));
+        if kept {
+            data.release();
+            sets.release();
+        }
+        if written.failed() { return written; }
+        if may_call { engine.has_on_data = engine.settings.get("onData").truthy(); }
+        engine.written = engine.written + 1.0;
+    }
+    return js_undefined();
+}
+
+/** Sets the parameter sets if the packet brings some, then adds the frame, which may call onData. */
+fn write_packet(engine: Engine*, data: JsValue, sets: JsValue, is_key: bool, duration: JsValue): JsValue {
+    var has_sets = sets.truthy();
+    if engine.container == null { return no_container(has_sets ? "setVideo" : "addVideo"); }
+    if has_sets {
+        var set = engine.container.set_video(sets.get("sps"), sets.get("pps"));
+        if set.failed() { return set; }
+    }
+    return engine.container.add_video(data, is_key, duration);
+}
+
+fn add_sounds(engine: Engine*, packets: JsValue): JsValue {
+    var count = packets.length();
+    for (var i: u32 = 0; i < count; i++) {
+        var packet = packets.at(i);
+        var data = packet.get("data");
+        var seconds = packet.get_number("duration");
+        if engine.container == null { return no_container("addSound"); }
+        engine.container.add_sound(data, seconds);
+    }
+    if js_pending() { return js_failed(); }
+    return js_undefined();
+}
+
+// Failed only for an exception that does not end the video (of gpu.measured, or of adding a sound): the message handler
+// then throws it, and the encoder goes on.
+fn receive(engine: Engine*, thread: Thread*, message: JsValue): JsValue {
+    if engine.failure.truthy() { return js_undefined(); }
+    var type = message.get("type");
+    engine.scratch.length = 0;
+    type.utf8(&engine.scratch);
+    var packet_index = -1.0;
+    if scratch_is(engine, "packet") {
+        var sets = message.get("sets");
+        packet_index = message.get_number("index");
+        if !packets_set(engine, packet_index, message.get("data"), message.get("isKey").truthy(), sets) {
+            fail(engine, js_error(JsErrorKind.Error, "Out of memory"));
+            return js_undefined();
+        }
+    } else if scratch_is(engine, "taken") {
+        engine.taken = engine.taken + 1.0;
+        var buffer = message.get("buffer");
+        if !buffer.is_undefined() {
+            vector_push(&engine.pool_sizes, convert(f64, buffer.byte_length()));
+            engine.pool.push(buffer);
+        }
+        var copy_time = message.get("copyTime");
+        if copy_time.truthy() {
+            // Starting the converting worker can throw (the `worker` function, for example). The handler then throws
+            // that, and the frames go on as they are, without the converter.
+            var measured = engine.gpu.measured(copy_time.number(), !engine.finished && engine.waiting.length > 0);
+            if measured.failed() { return measured; }
+        }
+    } else if scratch_is(engine, "ready") {
+        // The workers that start fastest usually process frames faster, too. Give them the first groups,
+        // which do more work when the last round is incomplete. Keep this order for every round so even
+        // after a change of kbps the next group uses the same rate-control history.
+        if !engine.custom_workers && thread != null {
+            var next = convert(usize, engine.ready);
+            for (var i = next + 1; i < engine.threads.length; i++) {
+                if engine.threads.data[i] == thread {
+                    engine.threads.data[i] = engine.threads.data[next];
+                    engine.threads.data[next] = thread;
+                    break;
+                }
+            }
+        }
+        engine.ready = engine.ready + 1.0;
+    } else if scratch_is(engine, "measured") || scratch_is(engine, "probed") {
+        vector_push(&engine.answers, message.keep());
+    } else if scratch_is(engine, "sounds") {
+        engine.sounds_done = engine.sounds_done + 1.0;
+        engine.unheard = engine.unheard - message.get_number("size");
+        // What this throws does not end the video either, unlike a failure of write() below.
+        var added = add_sounds(engine, message.get("packets"));
+        if added.failed() { return added; }
+    } else if scratch_is(engine, "recovered") {
+        set_backend(engine, BackendKind.Wasm);
+        engine.realm.call1("distrust", engine.choice);
+    } else if scratch_is(engine, "error") {
+        fail(engine, message.get("error"));
+        return js_undefined();
+    }
+    // Thrown by the caller's onData, for example.
+    if write(engine).failed() {
+        fail(engine, js_exception());
+        return js_undefined();
+    }
+    if packet_index >= 0.0 { packets_keep(engine, packet_index); }
+    wake(engine);
+    return js_undefined();
+}
+
+fn receive_callback(thread: Thread*, message: JsValue): JsValue {
+    var engine = engine_of(thread.context);
+    if engine == null { return js_undefined(); }
+    return receive(engine, thread, message);
+}
+
+/** The frames of the webgpu encoder arrive like the message "packet" of a worker. */
+fn shader_frame(context: usize, frame: JsValue): JsValue {
+    var engine = engine_of(context);
+    if engine == null { return js_undefined(); }
+    var message = js_message("packet");
+    js_global("Object").call2("assign", message, frame);
+    return receive(engine, null, message);
+}
+
+// ---------------------------------------------------------------------------------------
+// Opening
+// ---------------------------------------------------------------------------------------
+
+/** Sends a request to all workers, or only to the first, and collects one answer from each. */
+fn ask_callback(context: usize, arguments: JsValue): JsValue {
+    var engine = engine_of(context);
+    if engine == null { return js_undefined(); }
+    var request = arguments.at(0);
+    var all = arguments.at(1).truthy();
+    var count = all ? engine.threads.length : 1;
+    for (var i: usize = 0; i < count; i++) {
+        if !engine.threads.data[i].post_plain(request) { return js_rejected(js_exception()); }
+    }
+    return wait(engine, Until.Answers, convert(f64, count)).then(take_answers, null, engine.context);
+}
+
+fn take_answers(context: usize, value: JsValue): JsValue {
+    var engine = engine_of(context);
+    if engine == null { return js_undefined(); }
+    var answers = js_array();
+    for (var i: usize = 0; i < engine.answers.length; i++) {
+        var answer = engine.answers.data[i];
+        answers.push(answer);
+        answer.release();
+    }
+    engine.answers.length = 0;
+    return answers;
+}
+
+/** The end of opening after an error, which is thrown again. Nobody gets the engine's object: the engine is freed. */
+fn open_failed(context: usize, error: JsValue): JsValue {
+    var engine = engine_of(context);
+    if engine != null { engine_free(engine); }
+    return js_throw(error);
+}
+
+/** The last step of opening: the caller's object. */
+fn open_done(engine: Engine*): JsValue {
+    return build_encoder(engine);
+}
+
+fn open_chosen(context: usize, choice: JsValue): JsValue {
+    var engine = engine_of(context);
+    if engine == null { return js_undefined(); }
+    engine.choice.release();
+    engine.choice = choice.keep();
+    if choice.truthy() {
+        set_backend(engine, BackendKind.WebCodecs);
+        for (var i: usize = 1; i < engine.threads.length; i++) {
+            engine.threads.data[i].terminate();
+            engine.threads.data[i].forget();
+        }
+        engine.threads.length = 1;
+        engine.count = 1.0;
+        var browser_group = engine.browser_group;
+        engine.group_of_pictures = browser_group.number();
+        engine.settings.set("groupOfPictures", browser_group);
+        var message = js_message("browser");
+        message.set("choice", choice);
+        message.set("groupOfPictures", browser_group);
+        message.set_bool("recover", engine.wanted_backend.equals("auto"));
+        if !engine.threads.data[0].post_plain(message) { return open_failed(context, js_exception()); }
+    }
+    return open_done(engine);
+}
+
+/** options.groupOfPictures, or its default. */
+fn browser_group_of_pictures(engine: Engine*): JsValue {
+    var group = engine.options.get("groupOfPictures");
+    return group.is_nullish() ? js_int(20) : group;
+}
+
+fn open_ready(engine: Engine*): JsValue {
+    var ask = js_function_arguments(ask_callback, engine.context);
+    // Shorter groups are for keeping many workers busy. The browser's encoder is only one.
+    engine.browser_group = browser_group_of_pictures(engine).keep();
+    var arguments: JsValue[5] = {engine.wanted_backend, engine.settings, engine.browser_group, js_number(engine.count), ask};
+    var chosen = engine.realm.call("chooseBackend", &arguments[0], 5);
+    if chosen.failed() { return open_failed(engine.context, js_exception()); }
+    return chosen.then(open_chosen, open_failed, engine.context);
+}
+
+fn open_threads(engine: Engine*): JsValue {
+    var worker_settings = with_object_prototype(js_global("Object").call2("assign", js_dictionary(), engine.settings));
+    worker_settings.remove("onData");
+    var count = convert(usize, engine.count);
+    var batch: ThreadBatch = default;
+    for (var i: usize = 0; i < count; i++) {
+        var source = engine.options.get("worker");
+        if source.failed() { break; }
+        if source.truthy() { engine.custom_workers = true; }
+        var thread = thread_spawn_in(&batch, source, engine.script, receive_callback, fail_callback, engine.context);
+        if thread == null { break; }
+        vector_push(&engine.threads, thread);
+        var message = js_message("start");
+        as_first_message(message, engine.core);
+        message.set("settings", worker_settings);
+        if !thread.post_plain(message) { break; }
+    }
+    batch.revoke();
+    if js_pending() { return open_failed(engine.context, js_exception()); }
+    return wait(engine, Until.Ready, 0.0).then(open_container, open_failed, engine.context);
+}
+
+fn shaders_started(context: usize, shaders: JsValue): JsValue {
+    var engine = engine_of(context);
+    if engine == null { return js_undefined(); }
+    engine.shaders = shaders.keep();
+    set_backend(engine, BackendKind.WebGpu);
+    return open_threads(engine);
+}
+
+fn shaders_failed(context: usize, error: JsValue): JsValue {
+    var text: Text = default;
+    defer text.dispose();
+    text.add('The backend "webgpu" cannot start: ');
+    text.add_template(error.get("message"));
+    text.add('. Use "wasm" instead.');
+    var wrapped = js_undefined();
+    if !text.failed {
+        wrapped = js_error_text(JsErrorKind.Error, text.buffer.data, text.buffer.length, error);
+    }
+    return open_failed(context, text.failed ? js_exception() : wrapped);
+}
+
+/**
+ * Whether this is WebKit itself: "AppleWebKit/" followed by anything but "537.36", the version that Chromium claims to
+ * be.
+ */
+fn is_webkit_agent(): bool {
+    var agent = get_optional(js_global("navigator"), "userAgent");
+    var text: Text = default;
+    defer text.dispose();
+    text.add_value(agent);
+    js_exception();
+    var data = text.buffer.data;
+    var length = text.buffer.length;
+    var name = "AppleWebKit/";
+    var version = "537.36";
+    for (var at: usize = 0; at + 12 <= length; at++) {
+        var found = true;
+        for (var i: usize = 0; i < 12; i++) {
+            if data[at + i] != name[i] { found = false; break; }
+        }
+        if !found { continue; }
+        var chromium = at + 18 <= length;
+        for (var i: usize = 0; chromium && i < 6; i++) {
+            if data[at + 12 + i] != version[i] { chromium = false; }
+        }
+        if !chromium { return true; }
+    }
+    return false;
+}
+
+/** Every worker is ready: the container, then the backend. */
+fn open_container(context: usize, value: JsValue): JsValue {
+    var engine = engine_of(context);
+    if engine == null { return js_undefined(); }
+    engine.container = container_create(realm_native(), &engine.settings);
+    if engine.container == null { return open_failed(context, js_exception()); }
+    engine.container.exposed = &engine.exposed;
+    return open_ready(engine);
+}
+
+/** The capture paths, then the webgpu encoder or the workers. */
+fn open_paths(context: usize, value: JsValue): JsValue {
+    var engine = engine_of(context);
+    if engine == null { return js_undefined(); }
+    var settings = engine.settings;
+    var options = engine.options;
+    var matrix = matrix_of(settings);
+    // The caller's getters may throw: creating the encoder then rejects with their error. No worker runs yet.
+    var gpu_option = options.get("gpu");
+    if gpu_option.failed() { return open_failed(context, js_exception()); }
+    var uses_gpu = (gpu_option.is_nullish() || gpu_option.truthy()) && !engine.uses_shaders;
+    var width = convert(u32, engine.width);
+    var height = convert(u32, engine.height);
+    var worker_option = options.get("worker");
+    if worker_option.failed() { return open_failed(context, js_exception()); }
+    engine.gpu = gpu_path_create(engine.realm, uses_gpu, width, height, matrix, worker_option, create_yuv, engine.context);
+    if engine.gpu == null { return open_failed(context, js_exception()); }
+    if uses_gpu {
+        engine.canvases = page_capture_create(engine.realm, width, height, matrix, create_yuv, engine.context);
+        if engine.canvases == null { return open_failed(context, js_exception()); }
+    }
+    if engine.uses_shaders {
+        var arguments: JsValue[4] = {settings, js_number(engine.max_queued), js_function(shader_frame, engine.context),
+            js_function(fail_callback, engine.context)};
+        var starting = engine.webgpu.invoke(&arguments[0], 4);
+        if starting.failed() { return open_failed(context, js_exception()); }
+        return starting.then(shaders_started, shaders_failed, engine.context);
+    }
+    return open_threads(engine);
+}
+
+/**
+ * The rest of creating a worker encoder, after worker_encoder.tower checked the options and loaded the core module.
+ * plan = { backend, count, maxQueued, maxUnread, groupOfPictures } as it computed them. A promise of the encoder
+ * object, once the workers are ready and the backend is chosen.
+ */
+fn worker_encoder_open(options: JsValue, settings: JsValue, plan: JsValue, core: JsValue, realm: JsValue): JsValue {
+    var engine = alloc(Engine, 1);
+    if engine == null { return js_rejected(out_of_memory()); }
+    *engine = default;
+    engine.id = encoder_open(bits(usize, engine));
+    if engine.id == 0 {
+        free(engine);
+        return js_rejected(out_of_memory());
+    }
+    engine.context = encoder_context(engine.id, 0);
+    engine.after = js_dictionary().keep();
+    engine.opening = true;
+    // The caller keeps its own handles of these.
+    engine.options = options.dup().keep();
+    engine.settings = settings.dup().keep();
+    engine.core = core.dup().keep();
+    engine.realm = realm.dup().keep();
+    engine.script = js_string(worker_source.data(), worker_source.length()).keep();
+    engine.width = settings.get_number("width");
+    engine.height = settings.get_number("height");
+    engine.wanted_backend = plan.get("backend").keep();
+    engine.uses_shaders = engine.wanted_backend.equals("webgpu");
+    engine.group_of_pictures = plan.get_number("groupOfPictures");
+    engine.max_queued = plan.get_number("maxQueued");
+    engine.max_unread = plan.get_number("maxUnread");
+    engine.count = plan.get_number("count");
+    engine.webgpu = plan.get("webgpu").keep();
+    set_backend(engine, BackendKind.Wasm);
+    engine.promise = promise_class();
+    engine.rate = js_undefined();
+    // Every key once, in the order in which protocol.tower shows them.
+    var frame_message = js_message("frame");
+    frame_message.set_number("index", 0.0);
+    frame_message.set("group", js_undefined());
+    frame_message.set("rate", js_undefined());
+    frame_message.set("source", js_undefined());
+    engine.frame_message = frame_message.keep();
+    var one = js_array();
+    one.push(js_undefined());
+    engine.transfer_one = one.keep();
+    engine.format_name = js_failed();
+    engine.format_index = -1;
+    engine.pool = js_array().keep();
+    var captured = js_object();
+    captured.set("data", js_undefined());
+    captured.set("format", js_undefined());
+    captured.set_bool("reuse", false);
+    engine.captured = captured.keep();
+    engine.captured_format = -1;
+    engine.shares_settings = settings.get("onData").truthy();
+    engine.has_on_data = engine.shares_settings;
+    engine.browser_group = js_undefined();
+    engine.choice = js_undefined();
+    engine.shaders = js_undefined();
+    engine.failure = js_undefined();
+    engine.last = js_resolved(js_undefined()).keep();
+    engine.is_webkit = is_webkit_agent();
+    // The capture paths and the workers start in a turn of their own, not during the caller's call.
+    return js_resolved(js_undefined()).then(open_paths, open_failed, engine.context);
+}
+
+// ---------------------------------------------------------------------------------------
+// Frames
+// ---------------------------------------------------------------------------------------
+
+/** Whether the scratch buffer holds exactly `literal`. */
+fn scratch_is(engine: Engine*, literal: u8*): bool {
+    var length = text_length(literal);
+    return engine.scratch.length == length && bytes_compare(engine.scratch.data, length, literal, length) == 0;
+}
+
+/**
+ * The class of a frame source, by the name that Object.prototype.toString gives, which unlike instanceof also knows
+ * objects of an iframe. Other with the exception pending if it throws.
+ */
+fn source_kind(source: JsValue, failed: bool*): SourceKind {
+    // Read Symbol.toStringTag just once. Match the JavaScript string directly, with no per-frame UTF-8 copy.
+    var brand = source.brand();
+    *failed = brand.failed();
+    if *failed { return SourceKind.Other; }
+    if brand.equals("HTMLCanvasElement") { return SourceKind.HtmlCanvas; }
+    if brand.equals("OffscreenCanvas") { return SourceKind.OffscreenCanvas; }
+    if brand.equals("ImageBitmap") { return SourceKind.ImageBitmap; }
+    if brand.equals("VideoFrame") { return SourceKind.VideoFrame; }
+    if brand.equals("ImageData") { return SourceKind.ImageData; }
+    return SourceKind.Other;
+}
+
+fn is_canvas_kind(kind: SourceKind): bool {
+    return kind == SourceKind.HtmlCanvas || kind == SourceKind.OffscreenCanvas;
+}
+
+/** Throws unless the source has the size of the video: displayWidth and displayHeight for a VideoFrame. */
+fn check_size(engine: Engine*, source: JsValue, what: u8*, display: bool): JsValue {
+    var source_width = source.get(display ? "displayWidth" : "width");
+    if source_width.failed() { return source_width; }
+    var source_height = source.get(display ? "displayHeight" : "height");
+    if source_height.failed() { return source_height; }
+    if !source_width.same(js_number(engine.width)) || !source_height.same(js_number(engine.height)) {
+        var text: Text = default;
+        defer text.dispose();
+        text.add("The ");
+        text.add(what);
+        text.add(" is ");
+        text.add_value(source_width);
+        text.add("x");
+        text.add_value(source_height);
+        text.add(", but the video is ");
+        text.add_number(engine.width);
+        text.add("x");
+        text.add_number(engine.height);
+        return js_throw(text.error(JsErrorKind.RangeError));
+    }
+    return js_undefined();
+}
+
+// ImageData dimensions survive detachment of its pixels. Check the data before reserving a pooled frame.
+fn image_pixels(engine: Engine*, source: JsValue): JsValue {
+    var checked = check_size(engine, source, "ImageData", false);
+    if checked.failed() { return checked; }
+    var pixels = source.get("data");
+    if pixels.failed() { return pixels; }
+    var length = pixels.get_number("length");
+    if js_pending() { return js_failed(); }
+    if length != engine.width * engine.height * 4.0 { return js_throw_error(JsErrorKind.RangeError, "Invalid input size"); }
+    return pixels;
+}
+
+/**
+ * A captured raw frame with a copy of `bytes`, which has `length` bytes, in a buffer of the pool; `*data` gets the
+ * buffer.
+ */
+fn captured_copy(engine: Engine*, bytes: JsValue, length: f64, format: JsValue, index: i32, data: JsValue*): JsValue {
+    var buffer = take_buffer(engine, length);
+    if js_new1("Uint8Array", buffer).call1("set", bytes).failed() { return js_failed(); }
+    *data = buffer;
+    return captured_raw(engine, buffer, format, index, true, false);
+}
+
+/**
+ * The bytes of a raw frame { data, format } after checking them, or failed; `format_out` gets the format that was read
+ * and `length_out` the number of bytes.
+ */
+fn read_raw(engine: Engine*, source: JsValue, format_out: JsValue*, length_out: f64*): JsValue {
+    // With the backend "webgpu", any source arrives here.
+    if source.is_nullish() { return js_throw(nullish_destructure_error(null, "data", source.is_null())); }
+    var data = source.get("data");
+    if data.failed() { return data; }
+    var format = source.get("format");
+    if format.failed() { return format; }
+    var index = engine.format_index;
+    if !format.same(engine.format_name) {
+        index = format_index(format);
+        if index < 0 { return js_throw_error(JsErrorKind.TypeError, "Unsupported frame source or pixel format"); }
+        engine.format_name.release();
+        engine.format_name = format.keep();
+        engine.format_index = index;
+    }
+    var size = convert(f64, frame_size(convert(u32, engine.width), convert(u32, engine.height), convert(u32, index)));
+    var bytes = to_bytes(data);
+    if bytes.failed() { return bytes; }
+    var length = bytes.get_number("length");
+    if length != size {
+        var text: Text = default;
+        defer text.dispose();
+        text.add("A ");
+        text.add_number(engine.width);
+        text.add("x");
+        text.add_number(engine.height);
+        text.add(" ");
+        text.add_value(format);
+        text.add(" frame has ");
+        text.add_number(size);
+        text.add(" bytes, not ");
+        text.add_number(length);
+        return js_throw(text.error(JsErrorKind.RangeError));
+    }
+    *format_out = format;
+    *length_out = length;
+    return bytes;
+}
+
+/**
+ * A captured raw frame { data, format, reuse?, blend? }, whose format has the index `index`. While no earlier frame
+ * waits for its pixels, the frame goes to its worker before the caller's code can run again (raw pixels are no promise,
+ * and the GPU path gives them back as they are): engine.captured serves, with only what changed set.
+ */
+fn captured_raw(engine: Engine*, data: JsValue, format: JsValue, index: i32, reuse: bool, blend: bool): JsValue {
+    if engine.late != 0 {
+        var fresh = js_object();
+        fresh.set("data", data);
+        fresh.set("format", format);
+        if reuse { fresh.set_bool("reuse", true); }
+        if blend { fresh.set_bool("blend", true); }
+        return fresh;
+    }
+    var captured = engine.captured;
+    captured.set("data", data);
+    if index != engine.captured_format {
+        captured.set("format", format);
+        engine.captured_format = index;
+    }
+    if reuse != engine.captured_reuse {
+        captured.set_bool("reuse", reuse);
+        engine.captured_reuse = reuse;
+    }
+    if blend != engine.captured_blend {
+        captured.put("blend", blend ? js_bool(true) : js_undefined());
+        engine.captured_blend = blend;
+    }
+    return captured;
+}
+
+fn video_frame_init(): JsValue {
+    var options_init = js_object();
+    options_init.set_number("timestamp", 0.0);
+    options_init.set_literal("alpha", "discard");
+    return options_init;
+}
+
+/**
+ * Captures the source as it is now, as something that can be transferred: Captured, or a promise of it. For raw
+ * pixels, `*data` gets the buffer that the message transfers; it stays undefined for the other sources.
+ */
+fn capture(engine: Engine*, source: JsValue, kind: SourceKind, data: JsValue*): JsValue {
+    var width = convert(u32, engine.width);
+    var height = convert(u32, engine.height);
+    var canvas = is_canvas_kind(kind);
+    if canvas || kind == SourceKind.ImageBitmap {
+        var checked = check_size(engine, source, canvas ? "canvas" : "ImageBitmap", false);
+        if checked.failed() { return checked; }
+        if canvas && engine.canvases != null {
+            var captured = engine.canvases.capture(source);
+            if captured.failed() || captured.truthy() { return captured; }
+        }
+        // A VideoFrame is only a reference to the pixels, so the worker does the slow part: reading
+        // them back from the GPU. Discarding alpha blends a canvas with black, but not an ImageBitmap.
+        if !js_global("VideoFrame").is_undefined() {
+            if canvas && !engine.is_webkit { return js_new2("VideoFrame", source, video_frame_init()); }
+            return realm_flatten(engine.realm, source, width, height);
+        }
+        // A canvas's pixels are blended with black in the worker, in its own memory, so that the page's thread does
+        // not look at every pixel of every frame.
+        var blend = false;
+        var pixels = canvas ? grab_pixels(engine.realm, source, width, height, &blend) : realm_read_pixels(engine.realm, source, width, height);
+        if pixels.failed() { return pixels; }
+        var buffer = pixels.get("buffer");
+        *data = buffer;
+        return captured_raw(engine, buffer, js_literal("rgba"), convert(i32, convert(u32, Format.Rgba)), false, blend);
+    }
+    if kind == SourceKind.VideoFrame {
+        var checked = check_size(engine, source, "VideoFrame", true);
+        if checked.failed() { return checked; }
+        var format = source.get("format");
+        if !format.is_nullish() && format.call1("includes", js_literal("A")).truthy() { return realm_flatten(engine.realm, source, width, height); }
+        if js_pending() { return js_failed(); }
+        return source.call0("clone");
+    }
+    if kind == SourceKind.ImageData {
+        var pixels = image_pixels(engine, source);
+        if pixels.failed() { return pixels; }
+        return captured_copy(engine, pixels, engine.width * engine.height * 4.0, js_literal("rgba"), convert(i32, convert(u32, Format.Rgba)), data);
+    }
+    // Reading `transfer` of undefined or null is an error, thrown as for a destructured variable.
+    if source.is_nullish() { return js_throw(nullish_destructure_error("source", "transfer", source.is_null())); }
+    var transfer = source.get("transfer");
+    if transfer.failed() { return transfer; }
+    var format = js_undefined();
+    var length = 0.0;
+    var bytes = read_raw(engine, source, &format, &length);
+    if bytes.failed() { return bytes; }
+    if transfer.truthy() {
+        // The caller's own buffer must not enter the pool: nothing would take it out again.
+        var buffer = bytes.get("buffer");
+        if buffer.instanceof("ArrayBuffer") && convert(f64, buffer.byte_length()) == length {
+            *data = buffer;
+            return captured_raw(engine, buffer, format, engine.format_index, false, false);
+        }
+    }
+    return captured_copy(engine, bytes, length, format, engine.format_index, data);
+}
+
+/** What the backend "webgpu" can capture by itself. */
+fn to_picture(engine: Engine*, source: JsValue, kind: SourceKind): JsValue {
+    if kind == SourceKind.VideoFrame {
+        var checked = check_size(engine, source, "VideoFrame", true);
+        if checked.failed() { return checked; }
+        return source;
+    }
+    var canvas = is_canvas_kind(kind);
+    if canvas || kind == SourceKind.ImageBitmap {
+        var checked = check_size(engine, source, canvas ? "canvas" : "ImageBitmap", false);
+        if checked.failed() { return checked; }
+        return source;
+    }
+    if kind != SourceKind.ImageData {
+        var format = js_undefined();
+        var length = 0.0;
+        var bytes = read_raw(engine, source, &format, &length);
+        if bytes.failed() { return bytes; }
+        var picture = js_object();
+        picture.set("bytes", bytes);
+        picture.set("format", format);
+        return picture;
+    }
+    var pixels = image_pixels(engine, source);
+    if pixels.failed() { return pixels; }
+    var picture = js_object();
+    picture.put("bytes", to_bytes(pixels));
+    picture.set_literal("format", "rgba");
+    if js_pending() { return js_failed(); }
+    return picture;
+}
+
+/** A frame on its way to a worker: the rate and note of its addFrame call. */
+struct Sending {
+    /** The engine's context. */
+    engine: usize;
+    rate: JsValue;
+    duration: JsValue;
+    sounds: f64;
+    captured: JsValue;
+}
+
+/**
+ * Sends the frame to its worker, in the order of the calls. Failed if posting it throws. `data` is the buffer of the
+ * raw pixels that the caller knows, or undefined, in which case the captured frame itself tells what to transfer.
+ */
+fn send(engine: Engine*, rate: JsValue, duration: JsValue, sounds: f64, result: JsValue, data: JsValue): JsValue {
+    var is_raw = !data.is_undefined();
+    var has_close = !is_raw && result.has("close");
+    if engine.failure.truthy() {
+        if has_close { result.call0("close"); }
+        return js_undefined();
+    }
+    var sent = engine.sent;
+    var group_of_pictures = engine.group_of_pictures;
+    var group = group_of_pictures != 0.0 ? js_floor(sent / group_of_pictures) : 0.0;
+    var is_first = group_of_pictures != 0.0 ? sent - group * group_of_pictures == 0.0 : sent == 0.0;
+    var message = engine.frame_message;
+    message.set_number("index", sent);
+    if is_first || engine.message_has_group {
+        message.put("group", is_first ? js_number(group) : js_undefined());
+        engine.message_has_group = is_first;
+    }
+    var at = convert(usize, group - js_floor(group / engine.count) * engine.count);
+    while engine.thread_rates.length <= at { vector_push(&engine.thread_rates, convert(u32, 0)); }
+    // The kept rate stays the same object as long as it is kept. A worker that got it keeps it, and gets none.
+    var is_kept_rate = engine.has_rate && rate.handle == engine.rate.handle;
+    var is_known = is_kept_rate && engine.thread_rates.data[at] == engine.rate_version;
+    var holding = is_known ? MessageRateNone() : is_kept_rate ? engine.rate_version : 0;
+    if holding == 0 || holding != engine.message_rate {
+        message.set("rate", is_known ? js_undefined() : rate);
+        engine.message_rate = holding;
+    }
+    message.set("source", result);
+    var transfer = engine.transfer_one;
+    transfer.set_at(0, is_raw ? data : result.has("data") ? result.get("data") : result);
+    var thread = engine.threads.data[at];
+    if !thread.post(message, transfer) {
+        var error = js_exception();
+        if has_close { result.call0("close"); }
+        return js_throw(error);
+    }
+    if !is_known { engine.thread_rates.data[at] = is_kept_rate ? engine.rate_version : 0; }
+    engine.sent = sent + 1.0;
+    notes_push(engine, duration, sounds);
+    wake(engine);
+    return js_undefined();
+}
+
+fn sending_captured(context: usize, value: JsValue): JsValue {
+    return bits(Sending*, context).captured;
+}
+
+fn sending_send(context: usize, result: JsValue): JsValue {
+    var sending = bits(Sending*, context);
+    var engine = engine_of(sending.engine);
+    if engine == null {
+        if result.has("close") { result.call0("close"); }
+        return js_undefined();
+    }
+    return send(engine, sending.rate, sending.duration, sending.sounds, result, js_undefined());
+}
+
+fn sending_finally(context: usize, value: JsValue): JsValue {
+    var sending = bits(Sending*, context);
+    var engine = engine_of(sending.engine);
+    if engine != null { engine.late--; }
+    sending.rate.release();
+    sending.duration.release();
+    sending.captured.release();
+    free(sending);
+    return js_undefined();
+}
+
+/**
+ * Sends the frames in the order of the calls. One whose capture fails is not part of the video. `is_promise` tells
+ * whether `captured` is a promise, and `data` is the buffer of its raw pixels if the caller knows it.
+ */
+fn in_order(engine: Engine*, captured: JsValue, is_promise: bool, data: JsValue, rate: JsValue, duration: JsValue, sounds: f64): JsValue {
+    if !is_promise && engine.late == 0 {
+        var sent = send(engine, rate, duration, sounds, captured, data);
+        if sent.failed() { return sent; }
+        return js_undefined();
+    }
+    var sending = alloc(Sending, 1);
+    if sending == null { return out_of_memory(); }
+    engine.late++;
+    if is_promise { ignore_rejection(captured); } // Handled below, but maybe not at once.
+    sending.engine = engine.context;
+    // The rate may be the engine's, which a later frame may replace.
+    sending.rate = rate.dup().keep();
+    sending.duration = duration.keep();
+    sending.sounds = sounds;
+    sending.captured = captured.keep();
+    var context = bits(usize, sending);
+    var passed = engine.last.then(sending_captured, null, context).then(sending_send, null, context)
+        .call1("finally", js_function(sending_finally, context));
+    engine.last.release();
+    engine.last = passed.then(null, ignore_callback, 0).keep();
+    return passed;
+}
+
+fn adding_room(context: usize, value: JsValue): JsValue {
+    var engine = engine_of(context);
+    if engine == null { return js_undefined(); }
+    // Only a canvas snapshot can finish its capture asynchronously.
+    var room = wait(engine, Until.Room, canvas_unread(engine));
+    called_back(engine);
+    return room;
+}
+
+fn adding_capture_failed(context: usize, error: JsValue): JsValue {
+    var engine = engine_of(context);
+    if engine == null { return js_throw(error); }
+    engine.added = engine.added - 1.0;
+    wake(engine);
+    called_back(engine);
+    if !engine.failure.is_nullish() { return js_throw(engine.failure); }
+    // An ImageBitmap of a canvas shows only now that it is tainted.
+    if error.get("name").equals("DataCloneError") {
+        js_exception();
+        return js_throw(js_new2("DOMException", js_literal("The canvas contains an image of another origin"), js_literal("SecurityError")));
+    }
+    js_exception();
+    return js_throw(error);
+}
+
+/**
+ * Checks the rate and gives { speed, quantizationParameter, kbps, frameRate } of the settings, or fails. Without
+ * onData, which gets the settings as `this`, only the object's setters can change them, so while they stay the same
+ * primitives, the checks and the object of the last frame hold (Engine.rate).
+ */
+fn current_rate(engine: Engine*): JsValue {
+    if engine.has_rate { return engine.rate; }
+    var settings = engine.settings;
+    if check_rate(settings).failed() { return js_failed(); }
+    var speed = settings.get("speed");
+    var quantization = settings.get("quantizationParameter");
+    var kbps = settings.get("kbps");
+    var frame_rate = settings.get("frameRate");
+    var rate = js_dictionary();
+    rate.set("speed", speed);
+    rate.set("quantizationParameter", quantization);
+    rate.set("kbps", kbps);
+    rate.set("frameRate", frame_rate);
+    if js_pending() { return js_failed(); }
+    // An outer addFrame may still use the last one: replace it only in the outermost.
+    if engine.adding == 1 && !engine.shares_settings && is_primitive(speed) && is_primitive(quantization) && is_primitive(kbps)
+        && is_primitive(frame_rate) {
+        engine.rate.release();
+        engine.rate = rate.keep();
+        engine.has_rate = true;
+        engine.rate_version++;
+    }
+    return rate;
+}
+
+/** addFrame: a promise, rejected with whatever fails, as of an async function. */
+fn add_frame(engine: Engine*, source: JsValue, frame_options: JsValue): JsValue {
+    engine.adding++;
+    var result = adding(engine, source, frame_options);
+    engine.adding--;
+    return result.failed() ? js_rejected(js_exception()) : result;
+}
+
+/** The body of addFrame: its promise, or failed with what it throws (through adding_failure once the frame counts). */
+fn adding(engine: Engine*, source: JsValue, frame_options: JsValue): JsValue {
+    var open = ensure_open(engine);
+    if open.failed() { return open; }
+    var duration = get_optional(frame_options, "duration");
+    if duration.failed() || check_duration(duration).failed() { return js_failed(); }
+    var rate = current_rate(engine);
+    if rate.failed() { return rate; }
+    var note_duration = get_optional(frame_options, "duration");
+    if note_duration.failed() { return note_duration; }
+    var sounds = engine.has_on_data ? engine.sounds_sent : 0.0;
+    var kind_failed = false;
+    var kind = source_kind(source, &kind_failed);
+    if kind_failed { return js_failed(); }
+    if !engine.shaders.is_undefined() {
+        var picture = to_picture(engine, source, kind);
+        if picture.failed() || engine.shaders.call2("add", picture, rate).failed() { return js_failed(); }
+        engine.added = engine.added + 1.0;
+        notes_push(engine, note_duration, sounds);
+        return async_return(wait(engine, Until.Queued, 0.0));
+    }
+    var data = js_undefined();
+    var captured = capture(engine, source, kind, &data);
+    if captured.failed() { return captured; }
+    // Raw pixels are never a promise.
+    var is_pending = data.is_undefined() && captured.instanceof("Promise");
+    engine.added = engine.added + 1.0;
+    var converted = is_pending ? captured : engine.gpu.convert(captured, is_canvas_kind(kind));
+    var passed = converted;
+    if !converted.failed() {
+        // The GPU path gives the frame back unless it converts it.
+        var is_same = converted.handle == captured.handle;
+        var is_promise = is_same ? is_pending : converted.instanceof("Promise");
+        passed = in_order(engine, converted, is_promise, is_same ? data : js_undefined(), rate, note_duration, sounds);
+    }
+    if passed.failed() { return js_throw(adding_failure(engine, js_exception())); }
+    if is_pending {
+        // Until then, the canvas must not lose its context. The caller can only know from this.
+        engine.pending++;
+        return passed.then(adding_room, adding_capture_failed, engine.context);
+    }
+    if !passed.is_undefined() { passed.then(null, fail_callback, engine.context); }
+    var limit = is_canvas_kind(kind) ? canvas_unread(engine) : engine.max_unread;
+    return wait(engine, Until.Room, limit).then(null, null, 0);
+}
+
+/** What a synchronous error of addFrame does: the frame does not count, and the encoder's own failure comes first. */
+fn adding_failure(engine: Engine*, error: JsValue): JsValue {
+    engine.added = engine.added - 1.0;
+    wake(engine);
+    if !engine.failure.is_nullish() { return engine.failure; }
+    return error;
+}
+
+// ---------------------------------------------------------------------------------------
+// Sound
+// ---------------------------------------------------------------------------------------
+
+fn add_audio(engine: Engine*, source: JsValue): JsValue {
+    var open = ensure_open(engine);
+    if open.failed() { return js_rejected(js_exception()); }
+    var sound: Sound = default;
+    if read_sound(source, &sound).failed() { return js_rejected(js_exception()); }
+    // The getters of the source may have deleted the encoder.
+    if engine.container == null {
+        no_container("useSoundTrack");
+        return js_rejected(js_exception());
+    }
+    var track = engine.container.use_sound_track(&sound);
+    if track.failed() { return js_rejected(js_exception()); }
+    if engine.sound_thread == null {
+        var thread = thread_spawn(engine.options.get("worker"), engine.script, receive_callback, fail_callback, engine.context);
+        if thread == null { return js_rejected(js_exception()); }
+        engine.sound_thread = thread;
+        var message = js_message("openSounds");
+        as_first_message(message, engine.core);
+        message.set("track", track);
+        if !thread.post_plain(message) { return js_rejected(js_exception()); }
+    }
+    var planes = js_array();
+    var transfer = js_array();
+    var size = 0.0;
+    var count = sound.planes.length();
+    for (var i: u32 = 0; i < count; i++) {
+        var plane = sound.planes.at(i).call0("slice");
+        planes.push(plane);
+        transfer.push(plane.get("buffer"));
+        size = size + plane.get_number("length");
+    }
+    if js_pending() { return js_rejected(js_exception()); }
+    engine.sounds_sent = engine.sounds_sent + 1.0;
+    engine.unheard = engine.unheard + size; // Before they are gone
+    var message = js_message("sound");
+    message.put("sound", sound.to_object(planes));
+    if !engine.sound_thread.post(message, transfer) { return js_rejected(js_exception()); }
+    return wait(engine, Until.Heard, 0.0).then(null, null, 0);
+}
+
+// ---------------------------------------------------------------------------------------
+// The end
+// ---------------------------------------------------------------------------------------
+
+fn finalize_done(context: usize, value: JsValue): JsValue {
+    var engine = engine_of(context);
+    if engine == null { return js_undefined(); }
+    var file = finish_video(engine);
+    called_back(engine);
+    return file;
+}
+
+/** The video that finalize() waited for, as a file. */
+fn finish_video(engine: Engine*): JsValue {
+    var video = engine.finishing;
+    stop(engine);
+    var rate = check_rate(engine.settings);
+    if rate.failed() {
+        engine.finishing = null;
+        if video != engine.container {
+            var error = js_exception();
+            video.destroy();
+            return js_throw(error);
+        }
+        return rate;
+    }
+    engine.container = null;
+    engine.finishing = null;
+    // finish() calls onData, which may delete the encoder: the video goes when it returns.
+    engine.dropped = video;
+    engine.busy++;
+    return leave(engine, video.finish());
+}
+
+fn finalize_failed(context: usize, error: JsValue): JsValue {
+    var engine = engine_of(context);
+    if engine == null { return js_throw(error); }
+    var video = engine.finishing;
+    engine.finishing = null;
+    if video != null && video != engine.container { video.destroy(); }
+    called_back(engine);
+    return js_throw(error);
+}
+
+fn finalize_sent(context: usize, value: JsValue): JsValue {
+    var engine = engine_of(context);
+    if engine == null { return js_undefined(); }
+    var message = js_message("finish");
+    if !engine.threads.data[0].post_plain(message) { return js_failed(); }
+    return wait(engine, Until.Done, 0.0);
+}
+
+fn finalize(engine: Engine*): JsValue {
+    var open = ensure_open(engine);
+    if open.failed() { return js_rejected(js_exception()); }
+    if check_rate(engine.settings).failed() { return js_rejected(js_exception()); }
+    // Still there if delete() is called while this waits.
+    engine.finishing = engine.container;
+    engine.finished = true;
+    if engine.sound_thread != null {
+        if !engine.sound_thread.post_plain(js_message("finishSounds")) { return js_rejected(js_exception()); }
+        engine.sounds_sent = engine.sounds_sent + 1.0;
+    }
+    engine.pending++;
+    // The browser's encoder must be told to finish, but some frames may still be on their way to the worker.
+    var done = engine.backend_kind == BackendKind.WebCodecs ? engine.last.then(finalize_sent, null, engine.context) : wait(engine, Until.Done, 0.0);
+    return done.then(finalize_done, finalize_failed, engine.context);
+}
+
+// ---------------------------------------------------------------------------------------
+// The caller's object
+// ---------------------------------------------------------------------------------------
+
+/** The settings that the object reads and writes, by the context of the accessor. */
+fn rate_setting(context: usize): u8* {
+    var setting = context_small(context);
+    if setting == 0 { return "frameRate"; }
+    if setting == 1 { return "kbps"; }
+    if setting == 2 { return "speed"; }
+    return "quantizationParameter";
+}
+
+// The accessors and methods of the object. The first argument after the context is what the function holds
+// (build_encoder), and the engine may have gone.
+fn set_rate_setting(context: usize, settings: JsValue, value: JsValue, b: JsValue): JsValue {
+    var engine = engine_of(context);
+    if engine != null { engine.has_rate = false; }
+    return settings.set(rate_setting(context), value) ? js_undefined() : js_failed();
+}
+
+fn get_workers(context: usize, count: JsValue, a: JsValue, b: JsValue): JsValue { return count; }
+
+
+enum Method: u32 { AddFrame, AddAudioTrack, AddAudioChunk, AddAudio, Finalize, Delete }
+
+fn method_name(method: usize): u8* {
+    match method {
+        0 => { return "addFrame"; }
+        1 => { return "addAudioTrack"; }
+        2 => { return "addAudioChunk"; }
+        3 => { return "addAudio"; }
+        4 => { return "finalize"; }
+        _ => { return "delete"; }
+    }
+}
+
+/** The parameters that each method declared. */
+fn method_length(method: usize): i32 {
+    match method {
+        0 => { return 2; }
+        2 => { return 2; }
+        4 => { return 0; }
+        5 => { return 0; }
+        _ => { return 1; }
+    }
+}
+
+fn deleted_error(): JsValue { return js_error(JsErrorKind.Error, "The encoder was deleted"); }
+
+/** delete(): stops everything and lets go of the container's memory; the object keeps answering. */
+fn delete_encoder(engine: Engine*): JsValue {
+    engine.finished = true;
+    fail(engine, deleted_error());
+    return js_undefined();
+}
+
+/** A method of an encoder whose engine has gone: it answers as the engine would. */
+fn method_after(after: JsValue, method: u32): JsValue {
+    var failure = after.get("failure");
+    if method == Method.Delete {
+        after.set_bool("finished", true);
+        if failure.is_nullish() { after.set("failure", deleted_error()); }
+        return js_undefined();
+    }
+    check_open(failure, after.get("finished").truthy());
+    return method == Method.AddAudioTrack || method == Method.AddAudioChunk ? js_failed() : js_rejected(js_exception());
+}
+
+fn method_call(context: usize, after: JsValue, a: JsValue, b: JsValue): JsValue {
+    var engine = engine_of(context);
+    var method = context_small(context);
+    if engine == null { return method_after(after, method); }
+    match method {
+        0 => { return add_frame(engine, a, b); }
+        1 => {
+            var open = ensure_open(engine);
+            if open.failed() { return open; }
+            // The getters of the track may delete the encoder, and so may those of a chunk.
+            engine.busy++;
+            return leave(engine, engine.container.add_audio_track(a));
+        }
+        2 => {
+            var open = ensure_open(engine);
+            if open.failed() { return open; }
+            engine.busy++;
+            return leave(engine, engine.container.add_audio_chunk(a, b));
+        }
+        3 => { return add_audio(engine, a); }
+        4 => { return finalize(engine); }
+        _ => { return delete_encoder(engine); }
+    }
+}
+
+/**
+ * Builds the encoder object that the caller gets. Its functions hold what they need without the engine: the accessors
+ * the settings, the methods and `backend` engine.after.
+ */
+fn build_encoder(engine: Engine*): JsValue {
+    var id = engine.id;
+    var settings = engine.settings;
+    var encoder = js_dictionary();
+    define_accessor(encoder, "frameRate", bound_getter("get frameRate", settings, "frameRate"),
+        js_bound_method("set frameRate", 1, set_rate_setting, encoder_context(id, 0), settings));
+    define_accessor(encoder, "kbps", bound_getter("get kbps", settings, "kbps"),
+        js_bound_method("set kbps", 1, set_rate_setting, encoder_context(id, 1), settings));
+    define_accessor(encoder, "speed", bound_getter("get speed", settings, "speed"),
+        js_bound_method("set speed", 1, set_rate_setting, encoder_context(id, 2), settings));
+    define_accessor(encoder, "quantizationParameter",
+        bound_getter("get quantizationParameter", settings, "quantizationParameter"),
+        js_bound_method("set quantizationParameter", 1, set_rate_setting, encoder_context(id, 3), settings));
+    define_accessor(encoder, "workers", js_bound_method("get workers", 0, get_workers, 0, js_number(engine.count)), js_undefined());
+    define_accessor(encoder, "backend", bound_getter("get backend", engine.after, "backend"), js_undefined());
+    for (var method: u32 = 0; method <= Method.Delete; method++) {
+        var name = method_name(convert(usize, method));
+        encoder.set(name, js_bound_method(name, method_length(convert(usize, method)), method_call, encoder_context(id, method), engine.after));
+    }
+    if js_pending() { return open_failed(engine.context, js_exception()); }
+    engine.opening = false;
+    // A worker may have failed since it was ready.
+    rest(engine);
+    return with_object_prototype(encoder);
+}
+
+/** Lets go of everything the engine holds, and of the engine. */
+fn engine_free(engine: Engine*): void {
+    if !engine.stopped { stop(engine); }
+    drop_container(engine);
+    if engine.finishing != null && engine.finishing != engine.dropped { engine.finishing.destroy(); }
+    engine.finishing = null;
+    if engine.dropped != null { engine.dropped.destroy(); }
+    engine.dropped = null;
+    // The capture paths go once no frame of theirs is on its way.
+    if engine.gpu != null { engine.gpu.release(); }
+    if engine.canvases != null { engine.canvases.release(); }
+    foreach (var thread in &engine.threads) { thread.forget(); }
+    vector_dispose(Thread*, &engine.threads);
+    if engine.sound_thread != null { engine.sound_thread.forget(); }
+    for (var i: usize = 0; i < engine.waiting.length; i++) {
+        engine.waiting.data[i].resolve.release();
+        engine.waiting.data[i].reject.release();
+    }
+    vector_dispose(Waiting, &engine.waiting);
+    for (var i: usize = 0; i < engine.notes.length; i++) { engine.notes.data[i].duration.release(); }
+    vector_dispose(Note, &engine.notes);
+    for (var i: usize = 0; i < engine.answers.length; i++) { engine.answers.data[i].release(); }
+    vector_dispose(JsValue, &engine.answers);
+    packets_clear(engine);
+    free(engine.packets);
+    vector_dispose(f64, &engine.pool_sizes);
+    vector_dispose(u32, &engine.thread_rates);
+    bytes_dispose(&engine.scratch);
+    // engine.promise is permanent.
+    var kept: JsValue[19] = {engine.after, engine.realm, engine.options, engine.settings, engine.core, engine.webgpu,
+        engine.script, engine.wanted_backend, engine.failure, engine.pool, engine.choice, engine.shaders, engine.last,
+        engine.browser_group, engine.rate, engine.frame_message, engine.transfer_one, engine.format_name, engine.captured};
+    for (var i: usize = 0; i < 19; i++) { kept[i].release(); }
+    encoder_close(engine.id);
+    free(engine);
+}

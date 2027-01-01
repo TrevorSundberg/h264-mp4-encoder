@@ -1,0 +1,394 @@
+// Intra prediction kernels, scalar version.
+//
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md). Based on minih264, see THIRD_PARTY_LICENSES.md.
+//
+// Predictions are written with a stride of 16 bytes. Rows of four pixels are handled as little-endian u32
+// words.
+import tower;
+import .types;
+import library.c_integers;
+import library.unaligned;
+import library.swar;
+import library.optimization;
+
+// The sum of the side bytes at p, where side is 4, 8 or 16. Four or eight bytes per load, added in 16-bit lanes.
+[optimize(OptimizeAlwaysInline)]
+fn sum_side(p: Pixel*, side: u32): u32 {
+    if side == 4 {
+        var w = load_u32(p);
+        var pairs = (w & 0x00FF00FF) + ((w >> 8) & 0x00FF00FF);
+        return (pairs + (pairs >> 16)) & 0xFFFF;
+    }
+    var lanes: u64 = 0;
+    for (var i: i32 = 0; i < bits(i32, side); i += 8) {
+        var w = load_u64(p + i);
+        lanes += (w & SWAR_EVEN_BYTES) + ((w >> 8) & SWAR_EVEN_BYTES);
+    }
+    return swar_sum_u16x4(lanes);
+}
+
+// The rounded mean of the available neighbors (left, then top), or 128 without any, in all four bytes
+[optimize(OptimizeAlwaysInline)]
+fn intra_predict_dc(left: Pixel*, top: Pixel*, log_side: i32): u32 {
+    var dc: u32 = 0;
+    var side: u32 = 1;
+    side <<= log_side;
+    var round: u32 = 0;
+    if !is_null(left) {
+        dc += sum_side(left, side);
+        round += side >> 1;
+    }
+    if !is_null(top) {
+        dc += sum_side(top, side);
+        round += side >> 1;
+    }
+    dc += round;
+    if round == side {
+        dc >>= 1;
+    }
+    dc >>= log_side;
+    if round == 0 {
+        dc = 128;
+    }
+    return dc * 0x01010101;
+}
+
+// Modes: 0 vertical, 1 horizontal, 2 DC. Rows are written as two 64-bit words.
+fn intra_predict_16x16(predict: Pixel*, left: Pixel*, top: Pixel*, mode: i32): void {
+    if mode != 1 {
+        var t01: u64;
+        var t23: u64;
+        if mode < 1 {
+            t01 = load_u64(top);
+            t23 = load_u64(top + 8);
+        } else { // mode 2
+            var dc = convert(u64, intra_predict_dc(left, top, 4));
+            t01 = dc | (dc << 32);
+            t23 = t01;
+        }
+        for (var cloop: i32 = 16; cloop > 0; cloop--) {
+            store_u64(predict, t01);
+            store_u64(predict + 8, t23);
+            predict += 16;
+        }
+    } else { // mode 1
+        for (var cloop: i32 = 16; cloop > 0; cloop--) {
+            var val: u64 = convert(u64, left[0]) * 0x0101010101010101;
+            left += 1;
+            store_u64(predict, val);
+            store_u64(predict + 8, val);
+            predict += 16;
+        }
+    }
+}
+
+// The DC of a 4x4 chroma quarter from the sums of its four left and four top neighbors, as intra_predict_dc with
+// log_side 2 computes it, in all four bytes.
+[optimize(OptimizeAlwaysInline)]
+fn chroma_dc(left_sum: u32, has_left: bool, top_sum: u32, has_top: bool): u32 {
+    var dc: u32 = 128;
+    if has_left && has_top {
+        dc = (left_sum + top_sum + 4) >> 3;
+    } else if has_left {
+        dc = (left_sum + 2) >> 2;
+    } else if has_top {
+        dc = (top_sum + 2) >> 2;
+    }
+    return dc * 0x01010101;
+}
+
+// The sums of bytes 0 to 3 and of bytes 4 to 7 of a word.
+[optimize(OptimizeAlwaysInline)]
+fn sum_quads(w: u64, first: u32*, second: u32*): void {
+    var lanes = (w & SWAR_EVEN_BYTES) + ((w >> 8) & SWAR_EVEN_BYTES);
+    *first = convert(u32, (lanes & 0xFFFF) + ((lanes >> 16) & 0xFFFF));
+    *second = convert(u32, ((lanes >> 32) & 0xFFFF) + (lanes >> 48));
+}
+
+// Both 8x8 chroma blocks side by side: U in bytes 0..7 of each row, V in bytes 8..15. left and top hold
+// eight U samples followed by eight V samples.
+// Rows are written as two 64-bit words. In mode 2 each plane's eight left and eight top neighbors are added once, four
+// at a time from one 64-bit load, and the rows come from registers.
+fn intra_predict_chroma(predict: Pixel*, left: Pixel*, top: Pixel*, mode: i32): void {
+    if mode < 1 {
+        var u = load_u64(top);
+        var v = load_u64(top + 8);
+        for (var cloop: i32 = 8; cloop > 0; cloop--) {
+            store_u64(predict, u);
+            store_u64(predict + 8, v);
+            predict += 16;
+        }
+    } else if mode == 1 {
+        for (var cloop: i32 = 8; cloop > 0; cloop--) {
+            store_u64(predict, convert(u64, left[0]) * 0x0101010101010101);
+            store_u64(predict + 8, convert(u64, left[8]) * 0x0101010101010101);
+            predict += 16;
+            left += 1;
+        }
+    } else { // mode 2
+        // Each 4x4 quarter of each plane has its own DC, from the neighbors it touches: rows[plane] holds rows 0 to 3
+        // of the plane (the upper quarters), rows[2 + plane] rows 4 to 7.
+        var rows: u64[4];
+        for (var plane: i32 = 0; plane < 2; plane++) {
+            var has_left = !is_null(left);
+            var has_top = !is_null(top);
+            var l0: u32 = 0;
+            var l1: u32 = 0;
+            var t0: u32 = 0;
+            var t1: u32 = 0;
+            if has_left {
+                sum_quads(load_u64(left), &l0, &l1);
+            }
+            if has_top {
+                sum_quads(load_u64(top), &t0, &t1);
+            }
+            var dc = chroma_dc(l0, has_left, t0, has_top);
+            var upper_right = has_top ? chroma_dc(0, false, t1, true) : dc;
+            var lower_left = has_left ? chroma_dc(l1, true, 0, false) : dc;
+            var lower_right = chroma_dc(l1, has_left, t1, has_top);
+            rows[plane] = convert(u64, dc) | (convert(u64, upper_right) << 32);
+            rows[2 + plane] = convert(u64, lower_left) | (convert(u64, lower_right) << 32);
+            left = pix_offset(left, 8);
+            top = pix_offset(top, 8);
+        }
+        for (var cloop: i32 = 4; cloop > 0; cloop--) {
+            store_u64(predict, rows[0]);
+            store_u64(predict + 8, rows[1]);
+            store_u64(predict + 64, rows[2]);
+            store_u64(predict + 72, rows[3]);
+            predict += 16;
+        }
+    }
+}
+
+// The sum of absolute differences of the bytes of four pairs of words. Two words go into each 64-bit word, eight bytes
+// at a time.
+fn pix_sad_4(r0: u32, r1: u32, r2: u32, r3: u32, x0: u32, x1: u32, x2: u32, x3: u32): i32 {
+    var r01 = convert(u64, r0) | (convert(u64, r1) << 32);
+    var r23 = convert(u64, r2) | (convert(u64, r3) << 32);
+    var x01 = convert(u64, x0) | (convert(u64, x1) << 32);
+    var x23 = convert(u64, x2) | (convert(u64, x3) << 32);
+    return bits(i32, swar_sum_u16x4(swar_sad_u8x8(r01, x01) + swar_sad_u8x8(r23, x23)));
+}
+
+// The state of intra_choose_4x4_mode that try_mode reads and updates
+struct Intra4x4Choice {
+    r0: u32;            // rows of the input block
+    r1: u32;
+    r2: u32;
+    r3: u32;
+    blockpred: u32*;    // the best prediction so far, rows 16 bytes apart
+    mpred: i32;         // the predicted mode, which costs no penalty
+    penalty: i32;
+    best_sad: i32;
+    best_m: i32;
+}
+
+// Measures a prediction, and keeps it if it beats the best so far
+fn try_mode(s: Intra4x4Choice*, mode: i32, x0: u32, x1: u32, x2: u32, x3: u32): void {
+    var sad = pix_sad_4(s.r0, s.r1, s.r2, s.r3, x0, x1, x2, x3);
+    if mode != s.mpred {
+        sad += s.penalty;
+    }
+    if sad < s.best_sad {
+        s.blockpred[0] = x0;
+        s.blockpred[4] = x1;
+        s.blockpred[8] = x2;
+        s.blockpred[12] = x3;
+        s.best_sad = sad;
+        s.best_m = mode;
+    }
+}
+
+// Chooses the best of the nine 4x4 intra modes. Returns the mode in the low 4 bits and its cost above them,
+// and leaves its prediction in blockpred (stride 16).
+//
+// The neighboring pixels have these names below:
+//
+//    UL U0 U1 U2 U3 U4 U5 U6 U7
+//    L0 xx xx xx xx
+//    L1 xx xx xx xx
+//    L2 xx xx xx xx
+//    L3 xx xx xx xx
+//
+// edge points at U0. UL is edge[-1], L0..L3 are edge[-2]..edge[-5], U0..U7 are edge[0]..edge[7].
+fn intra_choose_4x4_mode(blockin: Pixel*, blockpred: Pixel*, avail: i32, edge: Pixel*, mpred: i32, penalty: i32): i32 {
+    var input = bits(u32*, blockin);
+    var s: Intra4x4Choice = {
+        r0: input[0],
+        r1: input[4],
+        r2: input[8],
+        r3: input[12],
+        blockpred: bits(u32*, blockpred),
+        mpred: mpred,
+        penalty: penalty,
+        best_sad: 0,
+        best_m: 2,
+    };
+    var x0: u32;
+    var x1: u32;
+    var x2: u32;
+    var x3: u32;
+    var x: u32;
+
+    // DC
+    x0 = intra_predict_dc((avail & AVAIL_L) != 0 ? edge - 5 : null, (avail & AVAIL_T) != 0 ? edge : null, 2);
+    x1 = x0;
+    x2 = x0;
+    x3 = x0;
+    s.best_sad = pix_sad_4(s.r0, s.r1, s.r2, s.r3, x0, x1, x2, x3);
+    if 2 != mpred {
+        s.best_sad += penalty;
+    }
+    s.blockpred[0] = x0;
+    s.blockpred[4] = x1;
+    s.blockpred[8] = x2;
+    s.blockpred[12] = x3;
+
+    // Each block reads only the neighbors that its availability flags promise.
+    if (avail & AVAIL_T) != 0 {
+        var u0: u32 = edge[0];
+        var u1: u32 = edge[1];
+        var u2: u32 = edge[2];
+        var u3: u32 = edge[3];
+        // Without the top right neighbors, U4..U7 repeat U3 for a while.
+        var save = load_u32(edge + 4);
+        if (avail & AVAIL_TR) == 0 {
+            store_u32(edge + 4, u3 * 0x01010101);
+        }
+        var u4: u32 = edge[4];
+        var u5: u32 = edge[5];
+        var u6: u32 = edge[6];
+        var u7: u32 = edge[7];
+
+        // 0: vertical
+        x0 = load_u32(edge);
+        x1 = x0;
+        x2 = x0;
+        x3 = x0;
+        try_mode(&s, 0, x0, x1, x2, x3);
+
+        // 3: diagonal down left
+        x = ((u6 + 3 * u7 + 2) >> 2) << 24;
+        x |= ((u5 + 2 * u6 + u7 + 2) >> 2) << 16;
+        x |= ((u4 + 2 * u5 + u6 + 2) >> 2) << 8;
+        x |= ((u3 + 2 * u4 + u5 + 2) >> 2);
+
+        x3 = x;
+        x = (x << 8) | ((u2 + 2 * u3 + u4 + 2) >> 2);
+        x2 = x;
+        x = (x << 8) | ((u1 + 2 * u2 + u3 + 2) >> 2);
+        x1 = x;
+        x = (x << 8) | ((u0 + 2 * u1 + u2 + 2) >> 2);
+        x0 = x;
+        try_mode(&s, 3, x0, x1, x2, x3);
+
+        // 7: vertical left
+        x3 = x1;
+        x1 = x0;
+
+        x = ((u4 + u5 + 1) >> 1) << 24;
+        x |= ((u3 + u4 + 1) >> 1) << 16;
+        x |= ((u2 + u3 + 1) >> 1) << 8;
+        x |= ((u1 + u2 + 1) >> 1);
+        x2 = x;
+        x = (x << 8) | ((u0 + u1 + 1) >> 1);
+        x0 = x;
+        try_mode(&s, 7, x0, x1, x2, x3);
+
+        store_u32(edge + 4, save);
+    }
+
+    if (avail & AVAIL_L) != 0 {
+        var l0: u32 = edge[-2];
+        var l1: u32 = edge[-3];
+        var l2: u32 = edge[-4];
+        var l3: u32 = edge[-5];
+
+        // 1: horizontal
+        x0 = 0x01010101 * l0;
+        x1 = 0x01010101 * l1;
+        x2 = 0x01010101 * l2;
+        x3 = 0x01010101 * l3;
+        try_mode(&s, 1, x0, x1, x2, x3);
+
+        // 8: horizontal up
+        x = x3;
+        x <<= 16;
+        x |= ((l2 + 3 * l3 + 2) >> 2) << 8;
+        x |= ((l2 + l3 + 1) >> 1);
+        x2 = x;
+        x <<= 16;
+        x |= ((l1 + 2 * l2 + l3 + 2) >> 2) << 8;
+        x |= ((l1 + l2 + 1) >> 1);
+        x1 = x;
+        x <<= 16;
+        x |= ((l0 + 2 * l1 + l2 + 2) >> 2) << 8;
+        x |= ((l0 + l1 + 1) >> 1);
+        x0 = x;
+        try_mode(&s, 8, x0, x1, x2, x3);
+    }
+
+    if (avail & (AVAIL_T | AVAIL_L | AVAIL_TL)) == (AVAIL_T | AVAIL_L | AVAIL_TL) {
+        var ul: u32 = edge[-1];
+        var u0: u32 = edge[0];
+        var u1: u32 = edge[1];
+        var u2: u32 = edge[2];
+        var u3: u32 = edge[3];
+        var l0: u32 = edge[-2];
+        var l1: u32 = edge[-3];
+        var l2: u32 = edge[-4];
+        var l3: u32 = edge[-5];
+
+        // 4: diagonal down right
+        x = ((u3 + 2 * u2 + u1 + 2) >> 2) << 24;
+        x |= ((u2 + 2 * u1 + u0 + 2) >> 2) << 16;
+        x |= ((u1 + 2 * u0 + ul + 2) >> 2) << 8;
+        x |= ((u0 + 2 * ul + l0 + 2) >> 2);
+        var line0 = x;
+        x0 = x;
+        x = (x << 8) | ((ul + 2 * l0 + l1 + 2) >> 2);
+        x1 = x;
+        x = (x << 8) | ((l0 + 2 * l1 + l2 + 2) >> 2);
+        x2 = x;
+        x = (x << 8) | ((l1 + 2 * l2 + l3 + 2) >> 2);
+        x3 = x;
+        var line3 = x;
+        try_mode(&s, 4, x0, x1, x2, x3);
+
+        // 6: horizontal down
+        x = x0 << 8;
+        x |= ((ul + l0 + 1) >> 1);
+        x0 = x;
+        x <<= 8;
+        x |= (line3 >> 16) & 255;
+        x <<= 8;
+        x |= ((l0 + l1 + 1) >> 1);
+        x1 = x;
+        x <<= 8;
+        x |= (line3 >> 8) & 255;
+        x <<= 8;
+        x |= ((l1 + l2 + 1) >> 1);
+        x2 = x;
+        x <<= 8;
+        x |= line3 & 255;
+        x <<= 8;
+        x |= ((l2 + l3 + 1) >> 1);
+        x3 = x;
+        try_mode(&s, 6, x0, x1, x2, x3);
+
+        // 5: vertical right
+        x1 = line0;
+        x3 = (x1 << 8) | ((line3 >> 8) & 255);
+
+        x = ((u2 + u3 + 1) >> 1) << 24;
+        x |= ((u1 + u2 + 1) >> 1) << 16;
+        x |= ((u0 + u1 + 1) >> 1) << 8;
+        x |= ((ul + u0 + 1) >> 1);
+        x0 = x;
+        x = (x << 8) | ((line3 >> 16) & 255);
+        x2 = x;
+        try_mode(&s, 5, x0, x1, x2, x3);
+    }
+    return s.best_m + (s.best_sad << 4);
+}

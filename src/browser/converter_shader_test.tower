@@ -1,0 +1,106 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The WebGPU converter's compute shader (converter_shader.tower), run on the CPU for every invocation of
+// its dispatch, against hme_convert_rgb of src/color/color.tower: the GPU and the CPU make the same frame.
+import tower;
+import library.testing;
+import library.js.testing;
+import library.float_vectors;
+import library.graphics.shader_modules;
+import converter_shader;
+import layout;
+import .color.color as cpu_color;
+import .module.hme;
+
+// Numbers from 0 to 255 that are the same every time.
+fn next_byte(state: u32*): u8 {
+    *state = *state * 1103515245 + 12345;
+    return convert(u8, (*state >> 16) & 255);
+}
+
+// The frame that hme_convert_rgb makes of RGBA `pixels`: width x height luma, then both chroma planes.
+fn expected_frame(pixels: u8*, width: u32, height: u32, matrix: u32): u8* {
+    var even_width = width + (width & 1);
+    var even_height = height + (height & 1);
+    var luma = alloc(u8, convert(usize, even_width) * even_height);
+    var u = alloc(u8, convert(usize, even_width / 2) * (even_height / 2));
+    var v = alloc(u8, convert(usize, even_width / 2) * (even_height / 2));
+    defer free(luma);
+    defer free(u);
+    defer free(v);
+    var planes: Planes = {y: luma, u: u, v: v, y_stride: even_width, uv_stride: even_width / 2};
+    cpu_color.hme_convert_rgb(pixels, width, height, Format.Rgba, matrix, &planes);
+    var frame = alloc(u8, frame_bytes(width, height));
+    for (var row: u32 = 0; row < height; row++) {
+        copy(frame + convert(usize, row) * width, luma + convert(usize, row) * even_width, convert(usize, width));
+    }
+    var chroma_width = (width + 1) / 2;
+    var at = convert(usize, width) * height;
+    for (var plane = 0; plane < 2; plane++) {
+        var source = plane == 0 ? u : v;
+        for (var row: u32 = 0; row < chroma_rows_of(height); row++) {
+            copy(frame + at, source + convert(usize, row) * (even_width / 2), convert(usize, chroma_width));
+            at += convert(usize, chroma_width);
+        }
+    }
+    return frame;
+}
+
+// What the compute shader writes for the dispatch of converters.tower: (stride / 64) x (height / 16)
+// workgroups of 8 x 8, rounded up. Returns the frame without the padding of its rows.
+fn compute_frame(pixels: u8*, width: u32, height: u32): u8* {
+    // The texture, copied in top row first; the shader may read past the last column of a row.
+    var count = convert(usize, width) * height;
+    var texels = alloc(vec(f32, 4), count + 16);
+    defer free(texels);
+    fill(texels, 0, (count + 16) * sizeof(vec(f32, 4)));
+    for (var at: usize = 0; at < count; at++) {
+        var p = pixels + at * 4;
+        texels[at] = {convert(f32, p[0]) / 255.0, convert(f32, p[1]) / 255.0, convert(f32, p[2]) / 255.0, convert(f32, p[3]) / 255.0};
+    }
+    image = {width: width, height: height, texels: texels};
+    var words = padded_bytes(width, height) / 4;
+    var buffer = alloc(u32, words);
+    fill(buffer, 0, words * 4);
+    yuv = buffer;
+    var stride = stride_of(width);
+    for (var y: u32 = 0; y < (height + 15) / 16 * 8; y++) {
+        for (var x: u32 = 0; x < (stride + 63) / 64 * 8; x++) {
+            var invocation: ComputeInvocation = default;
+            invocation.global_id = {x, y, 0};
+            convert_frame(invocation);
+        }
+    }
+    var bytes = bits(u8*, buffer);
+    compact_rows(bytes, width, height);
+    return bytes;
+}
+
+fn same_frames_test(t: Test*): void {
+    var sizes: u32[18] = {16, 8, 17, 9, 24, 6, 10, 4, 9, 5, 1, 1, 7, 3, 33, 17, 70, 3};
+    var state: u32 = 11;
+    for (var i = 0; i < 9; i++) {
+        var width = sizes[i * 2];
+        var height = sizes[i * 2 + 1];
+        var count = convert(usize, width) * height;
+        var pixels = alloc(u8, count * 4);
+        defer free(pixels);
+        for (var at: usize = 0; at < count * 4; at++) { pixels[at] = next_byte(&state); }
+        for (var matrix: u32 = 0; matrix < 2; matrix++) {
+            WIDTH = width;
+            HEIGHT = height;
+            MATRIX = matrix;
+            var got = compute_frame(pixels, width, height);
+            var wanted = expected_frame(pixels, width, height, matrix);
+            var same = true;
+            for (var at: usize = 0; at < frame_bytes(width, height); at++) { same = same && got[at] == wanted[at]; }
+            assert(same, "the compute shader converts as hme_convert_rgb does");
+            free(got);
+            free(wanted);
+        }
+    }
+}
+
+fn register(context: usize): void {
+    test("the compute shader makes the frames of hme_convert_rgb", same_frames_test, 0);
+}

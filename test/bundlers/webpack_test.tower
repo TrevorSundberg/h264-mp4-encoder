@@ -1,0 +1,81 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import library.js.node;
+import library.js_async;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.package;
+import bundle;
+
+struct Webpack { webpack: JsValue; acorn: JsValue; }
+var webpack: Webpack = default;
+
+struct WebpackCase { mode: u8*; entry: u8*; }
+
+// compiler.run((error, result) => (error ? reject(error) : resolve(result)))
+struct RunDone { resolve: JsValue; reject: JsValue; }
+fn run_done(context: usize, arguments: JsValue): JsValue {
+    var done = bits(RunDone*, context);
+    var error = arguments.at(0);
+    if error.truthy() { return done.reject.invoke1(error); }
+    return done.resolve.invoke1(arguments.at(1));
+}
+
+fn webpack_entry(t: Test*): void {
+    var spec = bits(WebpackCase*, t.context);
+    var root = create_app(spec.entry);
+    var output = js_object().with("path", js_path_join(root, js_literal("dist"))).with("filename", js_literal("main.js"));
+    var config = js_object().with("mode", js_text(spec.mode)).with("context", root).with("entry", js_literal("./main.js")).with("output", output);
+    var compiler = webpack.webpack.invoke1(config).must();
+    var done: RunDone = {resolve: js_undefined(), reject: js_undefined()};
+    var ran = js_promise(&done.resolve, &done.reject);
+    compiler.call1("run", js_function_arguments(run_done, bits(usize, &done))).must();
+    var stats = wait(ran);
+    var closed_resolve = js_undefined();
+    var closed_reject = js_undefined();
+    var closed = js_promise(&closed_resolve, &closed_reject);
+    compiler.call1("close", closed_resolve).must();
+    wait(closed);
+    var info = stats.call1("toJson", js_parse('{ all: false, errors: true, warnings: true }')).must();
+    var messages = js_array();
+    var lists: JsValue[2] = {info.get("errors"), info.get("warnings")};
+    for (var l = 0; l < 2; l++) {
+        for (var i: u32 = 0; i < lists[l].length(); i++) { messages.push(lists[l].at(i).get("message")); }
+    }
+    assert_deep_equal(messages, js_array(), js_undefined());
+    var fs = js_node_builtin("node:fs");
+    fs.call2("copyFileSync", js_path_join(root, js_literal("index.html")), js_path_join3(root, js_literal("dist"), js_literal("index.html"))).must();
+    check_directory(js_path_join(root, js_literal("dist")), spec.entry);
+}
+
+fn webpack4_syntax(t: Test*): void {
+    var files: u8*[2] = {"index.mjs", "index.js"};
+    var kinds: u8*[2] = {"module", "script"};
+    for (var k = 0; k < 2; k++) {
+        var text = js_node_builtin("node:fs").call2("readFileSync", js_path_join3(package_root(), js_literal("dist"), js_text(files[k])), js_literal("utf8")).must();
+        var options = js_object().with("ecmaVersion", js_int(2019)).with("sourceType", js_text(kinds[k]));
+        webpack.acorn.call2("parse", text, options).must();
+    }
+}
+
+fn register(): void {
+    bundle_open();
+    webpack.webpack = bundler_require("webpack").keep();
+    webpack.acorn = bundler_require("acorn").keep();
+    var version = webpack.webpack.get("version");
+    var modes: u8*[2] = {"production", "development"};
+    var cases = alloc(WebpackCase, 6);
+    for (var m = 0; m < 2; m++) {
+        for (var i: u32 = 0; i < EntryCount; i++) {
+            var spec = &cases[convert(u32, m) * EntryCount + i];
+            *spec = {mode: modes[m], entry: entry_name(i)};
+            test(fmt("webpack {}, {}, {}").v(version).s(modes[m]).s(entry_name(i)).text(), webpack_entry, bits(usize, spec));
+        }
+    }
+    test("webpack 4, which version 1 worked with, can read the syntax", webpack4_syntax, 0);
+}
+
+export fn test_main(host: u32): u32 { return run_test_file(host, register); }

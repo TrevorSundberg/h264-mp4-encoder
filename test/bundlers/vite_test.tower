@@ -1,0 +1,84 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import library.js.node;
+import library.js_async;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import bundle;
+
+struct Vite { vite: JsValue; }
+var vite: Vite = default;
+
+// One logger method of quietLogger: message => messages.push(`${level}: ${message}`).
+struct LoggerMethod { messages: JsValue; level: u8*; }
+fn log_message(context: usize, message: JsValue): JsValue {
+    var method = bits(LoggerMethod*, context);
+    method.messages.push(fmt("{}: {}").s(method.level).v(message).js());
+    return js_undefined();
+}
+
+// A logger that collects warnings and errors in `messages` instead of printing them.
+fn quiet_logger(messages: JsValue): JsValue {
+    var logger = vite.vite.call1("createLogger", js_literal("silent")).must();
+    var levels: u8*[3] = {"warn", "warnOnce", "error"};
+    for (var k = 0; k < 3; k++) {
+        var method = alloc(LoggerMethod, 1);
+        *method = {messages: messages, level: levels[k]};
+        logger.set_key(js_text(levels[k]), js_function(log_message, bits(usize, method)));
+    }
+    return logger;
+}
+
+fn production_build(t: Test*): void {
+    var entry = bits(u8*, t.context);
+    var root = create_app(entry);
+    // Kept: Vite may log after the test, and the handle must stay valid then.
+    var messages = js_array().keep();
+    var options = js_parse('{ configFile: false }')
+        .with("root", root)
+        .with("customLogger", quiet_logger(messages))
+        .with("build", js_object().with("outDir", js_path_join(root, js_literal("dist"))));
+    wait(vite.vite.call1("build", options));
+    assert_deep_equal(messages, js_array(), js_undefined());
+    check_directory(js_path_join(root, js_literal("dist")), entry);
+}
+
+struct DevServer { server: JsValue; messages: JsValue; entry: u8*; }
+fn dev_server_body(context: usize, unused: JsValue): JsValue {
+    var dev = bits(DevServer*, context);
+    wait(dev.server.call0("listen"));
+    var port = dev.server.get("httpServer").call0("address").get("port");
+    check_url(fmt("http://127.0.0.1:{}/index.html").v(port).js(), dev.entry);
+    assert_deep_equal(dev.messages, js_array(), js_undefined());
+    return js_undefined();
+}
+
+fn dev_server(t: Test*): void {
+    var entry = bits(u8*, t.context);
+    var root = create_app(entry);
+    var messages = js_array().keep();
+    var options = js_parse('{ configFile: false, server: { host: "127.0.0.1", port: 0, strictPort: false } }')
+        .with("root", root)
+        .with("customLogger", quiet_logger(messages));
+    install_app(root);
+    var server = wait(vite.vite.call1("createServer", options));
+    var dev: DevServer = {server: server, messages: messages, entry: entry};
+    var result = settle(spawn(dev_server_body, bits(usize, &dev)));
+    wait(server.call0("close"));
+    result.must();
+}
+
+fn register(): void {
+    bundle_open();
+    vite.vite = bundler_import("vite").keep();
+    var version = vite.vite.get("version");
+    for (var i: u32 = 0; i < EntryCount; i++) {
+        test(fmt("Vite {}, production build, {}").v(version).s(entry_name(i)).text(), production_build, bits(usize, entry_name(i)));
+        test(fmt("Vite {}, dev server, {}").v(version).s(entry_name(i)).text(), dev_server, bits(usize, entry_name(i)));
+    }
+}
+
+export fn test_main(host: u32): u32 { return run_test_file(host, register); }

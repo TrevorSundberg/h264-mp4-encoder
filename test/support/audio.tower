@@ -1,0 +1,80 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import library.js.node;
+import library.vector;
+import library.js.values;
+import library.js.testing;
+import package;
+
+// Real packets, taken out of the two files in test/fixtures (one second of a 440 Hz tone each).
+
+// The path of a file in test/fixtures.
+fn fixture(name: u8*): JsValue {
+    return js_path_join3(tests_root(), js_literal("fixtures"), js_text(name));
+}
+
+fn audio_read_file(name: u8*, length: usize*): u8* {
+    var file = js_node_builtin("node:fs").call1("readFileSync", fixture(name)).must();
+    *length = convert(usize, file.get_u32("length"));
+    var data = alloc(u8, *length + 1);
+    file.read_bytes(0, data, *length);
+    return data;
+}
+
+// The frames of an ADTS file, without their headers, and the AudioSpecificConfig: { packets, description }.
+fn read_adts(name: u8*): JsValue {
+    var length: usize = 0;
+    var file = audio_read_file(name, &length);
+    defer free(file);
+    var packets = js_array();
+    var description = js_undefined();
+    var at: usize = 0;
+    while at < length {
+        var b1 = convert(u32, file[at + 1]);
+        var b2 = convert(u32, file[at + 2]);
+        var b3 = convert(u32, file[at + 3]);
+        var b4 = convert(u32, file[at + 4]);
+        var b5 = convert(u32, file[at + 5]);
+        var size = convert(usize, ((b3 & 3) << 11) | (b4 << 3) | (b5 >> 5));
+        var header: usize = (b1 & 1) != 0 ? 7 : 9;
+        packets.push(js_bytes(file + at + header, size - header));
+        var type = (b2 >> 6) + 1;
+        var rate = (b2 >> 2) & 15;
+        var channels = ((b2 & 1) << 2) | (b3 >> 6);
+        if description.is_undefined() {
+            var config: u8[2] = {convert(u8, ((type << 3) | (rate >> 1)) & 255), convert(u8, (((rate & 1) << 7) | (channels << 3)) & 255)};
+            description = js_bytes(&config[0], 2);
+        }
+        at += size;
+    }
+    return js_object().with("packets", packets).with("description", description);
+}
+
+// The packets of an Ogg Opus file: OpusHead, then audio. OpusTags is dropped: { packets, description }.
+fn read_ogg(name: u8*): JsValue {
+    var length: usize = 0;
+    var file = audio_read_file(name, &length);
+    defer free(file);
+    var packets = js_array();
+    var partial: vector(u8) = default;
+    defer vector_dispose(&partial);
+    var at: usize = 0;
+    while at < length {
+        var segment_count = convert(usize, file[at + 26]);
+        var segments = at + 27;
+        at += 27 + segment_count;
+        for (var s: usize = 0; s < segment_count; s++) {
+            var size = convert(usize, file[segments + s]);
+            for (var i: usize = 0; i < size; i++) { vector_push(&partial, file[at + i]); }
+            at += size;
+            if size < 255 {
+                packets.push(js_bytes(partial.data, partial.length));
+                partial.length = 0;
+            }
+        }
+    }
+    var audio = packets.call1("slice", js_int(2));
+    return js_object().with("packets", audio).with("description", packets.at(0));
+}

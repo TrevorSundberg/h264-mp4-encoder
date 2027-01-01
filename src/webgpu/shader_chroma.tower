@@ -1,0 +1,71 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// chroma: the same for chroma, with an invocation for each block. The four of a plane follow the
+// vectors of the 8x8 blocks of luma.
+import tower;
+import library.float_vectors;
+import library.vector_lanes;
+import library.vector_bits;
+import library.graphics.shader_modules;
+import shader_common;
+import shader_transform;
+import shader_quantizer;
+
+[workgroup] var dc: i32[64];
+
+[compute(64, 1, 1)]
+fn chroma(invocation: ComputeInvocation): void {
+    var id = invocation.global_id;
+    var index = invocation.local_index;
+    var mb = id.x / 8;
+    var plane = id.x / 4 % 2;
+    var i = id.x % 4;
+    var is_used = mb < COUNT && motion[min(mb, COUNT - 1) * 4] != NO_VECTOR;
+    var shift_bits = 15 + frame.chroma_qp / 6;
+    var out = mb * LEVELS;
+    if is_used {
+        var corner: u32_2 = {mb % COLUMNS, mb / COLUMNS};
+        var block: u32_2 = {i % 2, i / 2};
+        var p = corner * 8 + block * 4;
+        var v = unpack_vector(motion[mb * 4 + i]);
+        var start = bits_lanes(u32_2, bits_lanes(i32_2, p) + (v >> 3) + PAD / 2);
+        var f = v & 7;
+        var shift = start.x % 4 * 8;
+        var at = (plane == 1 ? V_AT : U_AT) + p.y * CHROMA + p.x / 4;
+        var residual: Block = default;
+        var above = splat4i(0);
+        for (var y: u32 = 0; y < 5; y++) {
+            // Five pixels of the reference, blended across
+            var origin_at = (plane == 1 ? REF_V : REF_U) + (start.y + y) * REF_CHROMA + start.x / 4;
+            var a = reference[origin_at];
+            var b = reference[origin_at + 1];
+            var near = shift == 0 ? a : (a >> shift) | (b << (32 - shift));
+            var far = shift < 24 ? (a >> (shift + 8)) | (b << (24 - shift)) : b;
+            var row = unpack(near) * (8 - f.x) + unpack(far) * f.x;
+            if y > 0 {
+                var prediction = (above * (8 - f.y) + row * f.y + 32) >> 6;
+                recon[at + (y - 1) * CHROMA] = pack(prediction);
+                residual.rows[y - 1] = unpack(picture[at + (y - 1) * CHROMA]) - prediction;
+            }
+            above = row;
+        }
+        var c = forward(residual);
+        dc[index] = c.rows[0].x;
+        c.rows[0].x = 0;
+        var found = quantize_block(c, frame.chroma_scale, (1 << shift_bits) * 2 / 9, shift_bits);
+        var slot = 16 + plane * 4 + i;
+        var note = describe(c, found, frame.chroma_scale, 1, shift_bits);
+        levels[out + NOTES + slot] = note;
+        if note != 0 { store_block(out + slot * 8, found); }
+    }
+    workgroup_barrier();
+    if is_used && i == 0 {
+        var c: i32_4 = {dc[index], dc[index + 1], dc[index + 2], dc[index + 3]};
+        var t: i32_4 = {c.x + c.y + c.z + c.w, c.x - c.y + c.z - c.w, c.x + c.y - c.z - c.w, c.x - c.y - c.z + c.w};
+        var q = (abs(t) * frame.chroma_scale.x + (2 << shift_bits) / 6) >> (shift_bits + 1);
+        var d = select_lanes(q, -q, less_lanes(t, splat4i(0)));
+        levels[out + CHROMA_DC + plane * 2] = pack_vector(d.xy);
+        levels[out + CHROMA_DC + plane * 2 + 1] = pack_vector(d.zw);
+        levels[out + NOTES + 24 + plane] = any(not_equal_lanes(q, splat4i(0))) ? 1 : 0;
+    }
+}

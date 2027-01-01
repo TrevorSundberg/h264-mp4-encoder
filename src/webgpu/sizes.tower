@@ -1,0 +1,53 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The sizes of the WebGPU encoder's buffers, which depend on the picture's size.
+import tower;
+
+/// Pixels around the reference picture that motion vectors may use. Chroma has half as many.
+var PAD_PIXELS: u32 = 32;
+/// The same around the pictures that are a quarter as wide and high.
+var LOW_PAD_PIXELS: u32 = 20;
+/// Words per macroblock in `levels` and `blocks`. See shader_common.tower for what they hold.
+var LEVEL_WORDS: u32 = 232;
+var BLOCK_WORDS: u32 = 16;
+/// Bytes of a macroblock that can never be exceeded, as the quantizer is 10 or more.
+var MAX_BYTES: u32 = 640;
+
+/// Bytes of every buffer.
+struct BufferSizes {
+    picture: u32; recon: u32; reference: u32; low: u32; levels: u32; blocks: u32; motion: u32;
+    search: u32; costs: u32; todo: u32; moving: u32; prints: u32; bits: u32;
+}
+
+struct Sizes {
+    columns: u32;
+    rows: u32;
+    /// Where the bits of the slice start in `bits`; the words before hold the size and the last skip run.
+    header_bits: u32;
+    buffers: BufferSizes;
+}
+
+fn ceil_div(a: u32, b: u32): u32 { return (a + b - 1) / b; }
+
+/// For width and height from 1 to 8176 (larger sizes do not fit H.264's motion vectors).
+fn sizes_of(width: u32, height: u32): Sizes {
+    var columns = ceil_div(width, 16);
+    var rows = ceil_div(height, 16);
+    var count = columns * rows;
+    var buffers: BufferSizes = {
+        picture: count * 384,
+        recon: count * 384,
+        reference: (columns * 16 + PAD_PIXELS * 2) * (rows * 16 + PAD_PIXELS * 2) * 3 / 2,
+        low: (columns * 4 + LOW_PAD_PIXELS * 2) * (rows * 4 + LOW_PAD_PIXELS * 2) * 2,
+        levels: count * LEVEL_WORDS * 4,
+        blocks: count * BLOCK_WORDS * 4,
+        motion: count * 16,
+        search: count * 16,
+        costs: count * 128,
+        todo: 80 + ceil_div(columns, 6) * rows * 20,
+        moving: 32 + count * 4 + ceil_div(columns, 2) * ceil_div(rows, 2) * 4,
+        prints: (columns + LOW_PAD_PIXELS / 2) * (rows * 4 + LOW_PAD_PIXELS * 2) * 8,
+        bits: count * MAX_BYTES + 64,
+    };
+    return {columns: columns, rows: rows, header_bits: 256, buffers: buffers};
+}

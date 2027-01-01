@@ -1,0 +1,68 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import library.js.node;
+import library.js_async;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import bundle;
+
+struct Rollup { rollup: JsValue; node_resolve: JsValue; }
+var rollup: Rollup = default;
+
+fn plugins(): JsValue {
+    var list = js_array();
+    list.push(rollup.node_resolve.invoke1(js_parse('{ browser: true }')).must());
+    return list;
+}
+
+fn formats_with_one_file(t: Test*): void {
+    for (var i: u32 = 0; i < EntryCount; i++) {
+        var entry = entry_name(i);
+        if ends_with(entry, "/slim") { continue; }
+        var root = create_app(entry);
+        var options = js_object().with("input", js_path_join(root, js_literal("main.js"))).with("plugins", plugins());
+        var bundle = wait(rollup.rollup.call1("rollup", options));
+        var output = js_parse('{ format: "iife", name: "app" }').with("file", js_path_join3(root, js_literal("dist"), js_literal("main.js")));
+        wait(bundle.call1("write", output));
+        wait(bundle.call0("close"));
+        copy_assets(root, entry);
+        check_directory(js_path_join(root, js_literal("dist")), entry);
+    }
+}
+
+fn push_message(context: usize, warning: JsValue): JsValue {
+    js_value(convert(u32, context)).push(warning.get("message"));
+    return js_undefined();
+}
+
+fn rollup_entry(t: Test*): void {
+    var entry = bits(u8*, t.context);
+    var root = create_app(entry);
+    var messages = js_array().keep();
+    var options = js_object()
+        .with("input", js_path_join(root, js_literal("main.js")))
+        .with("plugins", plugins())
+        .with("onwarn", js_function(push_message, convert(usize, messages.handle)));
+    var bundle = wait(rollup.rollup.call1("rollup", options));
+    wait(bundle.call1("write", js_parse('{ format: "es" }').with("dir", js_path_join(root, js_literal("dist")))));
+    wait(bundle.call0("close"));
+    assert_deep_equal(messages, js_array(), js_undefined());
+    copy_assets(root, entry);
+    check_directory(js_path_join(root, js_literal("dist")), entry);
+}
+
+fn register(): void {
+    bundle_open();
+    rollup.rollup = bundler_require("rollup").keep();
+    rollup.node_resolve = bundler_require("@rollup/plugin-node-resolve").get("nodeResolve").keep();
+    var version = rollup.rollup.get("VERSION");
+    test(fmt("Rollup {}, formats that allow only one file").v(version).text(), formats_with_one_file, 0);
+    for (var i: u32 = 0; i < EntryCount; i++) {
+        test(fmt("Rollup {}, {}").v(version).s(entry_name(i)).text(), rollup_entry, bits(usize, entry_name(i)));
+    }
+}
+
+export fn test_main(host: u32): u32 { return run_test_file(host, register); }

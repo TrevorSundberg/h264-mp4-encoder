@@ -1,0 +1,366 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The primitives of system.tower on Windows x64, through kernel32 and the UCRT (linked with their import libraries).
+// Text is UTF-8 in the build and UTF-16 at the API; "/" works as a
+// separator in Windows paths. Files are HANDLEs.
+import tower;
+import library.bytes;
+import library.bytes_types;
+import library.vector;
+import library.libc;
+import system;
+import library.build_text;
+
+extern fn GetLastError(): u32;
+extern fn MultiByteToWideChar(page: u32, flags: u32, text: u8*, length: i32, wide: u16*, capacity: i32): i32;
+extern fn WideCharToMultiByte(page: u32, flags: u32, wide: u16*, length: i32, text: u8*, capacity: i32, fallback: u8*, used: i32*): i32;
+extern fn CreateFileW(path: u16*, access: u32, sharing: u32, security: void*, disposition: u32, flags: u32, template_file: void*): void*;
+extern fn ReadFile(file: void*, data: u8*, count: u32, done: u32*, overlapped: void*): i32;
+extern fn WriteFile(file: void*, data: u8*, count: u32, done: u32*, overlapped: void*): i32;
+extern fn CloseHandle(handle: void*): i32;
+extern fn GetFileAttributesExW(path: u16*, level: i32, data: void*): i32;
+extern fn SetFileAttributesW(path: u16*, attributes: u32): i32;
+extern fn CreateDirectoryW(path: u16*, security: void*): i32;
+extern fn RemoveDirectoryW(path: u16*): i32;
+extern fn DeleteFileW(path: u16*): i32;
+extern fn MoveFileExW(from: u16*, to: u16*, flags: u32): i32;
+extern fn FindFirstFileW(pattern: u16*, data: void*): void*;
+extern fn FindNextFileW(find: void*, data: void*): i32;
+extern fn FindClose(find: void*): i32;
+extern fn GetStdHandle(which: u32): void*;
+extern fn GetCommandLineW(): u16*;
+extern fn GetModuleFileNameW(module: void*, path: u16*, capacity: u32): u32;
+extern fn GetEnvironmentVariableW(name: u16*, value: u16*, capacity: u32): u32;
+extern fn GetActiveProcessorCount(group: u16): u32;
+extern fn GetTickCount64(): u64;
+extern fn Sleep(milliseconds: u32): void;
+extern fn ExitProcess(code: u32): void;
+
+// The functions of the C library that the build tool uses (through library.libc), so that it imports nothing but
+// the kernel32 functions above (Tower's Windows runtime has memcpy, memmove and memset, and its heap is kernel32's).
+export fn exit(status: i32): void { ExitProcess(bits(u32, status)); }
+
+export fn strlen(text: u8*): usize {
+    var length: usize = 0;
+    while text[length] != 0 { length++; }
+    return length;
+}
+
+export fn strcmp(left: u8*, right: u8*): i32 {
+    var at: usize = 0;
+    while left[at] != 0 && left[at] == right[at] { at++; }
+    return convert(i32, left[at]) - convert(i32, right[at]);
+}
+
+export fn strncmp(left: u8*, right: u8*, count: usize): i32 {
+    for (var at: usize = 0; at < count; at++) {
+        if left[at] != right[at] || left[at] == 0 { return convert(i32, left[at]) - convert(i32, right[at]); }
+    }
+    return 0;
+}
+
+export fn memcmp(left: u8*, right: u8*, count: usize): i32 {
+    for (var at: usize = 0; at < count; at++) {
+        if left[at] != right[at] { return convert(i32, left[at]) - convert(i32, right[at]); }
+    }
+    return 0;
+}
+
+var Utf8: u32 = 65001;
+var GenericRead: u32 = 2147483648;
+var GenericWrite: u32 = 1073741824;
+var ShareAll: u32 = 7;                  // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+var CreateAlways: u32 = 2;
+var OpenExisting: u32 = 3;
+var AttributeNormal: u32 = 128;
+var AttributeDirectory: u32 = 16;
+var AttributeReparsePoint: u32 = 1024;
+var ErrorFileNotFound: u32 = 2;
+var ErrorPathNotFound: u32 = 3;
+var ErrorAccessDenied: u32 = 5;
+var ErrorNoMoreFiles: u32 = 18;
+var ErrorSharingViolation: u32 = 32;
+var ErrorLockViolation: u32 = 33;
+var ErrorBrokenPipe: u32 = 109;
+var ErrorDirectoryNotEmpty: u32 = 145;
+var ErrorAlreadyExists: u32 = 183;
+var ReplaceExisting: u32 = 1;           // MOVEFILE_REPLACE_EXISTING
+var StandardOutput: u32 = 4294967285;   // STD_OUTPUT_HANDLE (-11)
+var AllProcessorGroups: u16 = 65535;
+
+// `text` as NUL-terminated UTF-16 in `out`; null if it is not UTF-8.
+fn wide(text: u8*, out: ByteBuffer*): u16* {
+    var length = strlen(text);
+    out.length = 0;
+    if !bytes_reserve(out, 2 * length + 2) { out_of_memory(); }
+    var result = bits(u16*, out.data);
+    var count: i32 = 0;
+    if length > 0 {
+        count = MultiByteToWideChar(Utf8, 0, text, convert(i32, length), result, convert(i32, length));
+        if count <= 0 { return null; }
+    }
+    result[count] = 0;
+    return result;
+}
+
+fn wide_length(text: u16*): i32 {
+    var length: i32 = 0;
+    while text[length] != 0 { length++; }
+    return length;
+}
+
+// `length` UTF-16 units as NUL-terminated UTF-8 in `out`.
+fn narrow(text: u16*, length: i32, out: ByteBuffer*): bool {
+    out.length = 0;
+    var size: i32 = 0;
+    if length > 0 {
+        size = WideCharToMultiByte(Utf8, 0, text, length, null, 0, null, null);
+        if size <= 0 { return false; }
+    }
+    if !bytes_reserve(out, convert(usize, size) + 1) { out_of_memory(); }
+    if size > 0 && WideCharToMultiByte(Utf8, 0, text, length, out.data, size, null, null) != size { return false; }
+    out.length = convert(usize, size);
+    out.data[out.length] = 0;
+    return true;
+}
+
+// Whether a failed file operation may succeed when tried again: a virus scanner or the search indexer holds the file
+// for a moment, or a deleted file is still pending.
+fn transient(error: u32): bool {
+    return error == ErrorAccessDenied || error == ErrorSharingViolation || error == ErrorLockViolation || error == ErrorDirectoryNotEmpty;
+}
+
+var Attempts: i32 = 100;
+var AttemptPause: u32 = 10;
+
+export fn platform_file_open(path: u8*, write: bool): i64 {
+    var buffer: ByteBuffer = default;
+    defer bytes_dispose(&buffer);
+    var name = wide(path, &buffer);
+    if name == null { return -1; }
+    for (var attempt: i32 = 0; ; attempt++) {
+        var file = write ? CreateFileW(name, GenericWrite, ShareAll, null, CreateAlways, AttributeNormal, null)
+                         : CreateFileW(name, GenericRead, ShareAll, null, OpenExisting, AttributeNormal, null);
+        var handle = bits(i64, file);
+        if handle != -1 || attempt == Attempts || !transient(GetLastError()) { return handle; }
+        Sleep(AttemptPause);
+    }
+}
+
+export fn platform_file_read(file: i64, data: u8*, length: usize): i64 {
+    var count: u32 = length > 1073741824 ? 1073741824 : convert(u32, length);
+    var done: u32 = 0;
+    if ReadFile(bits(void*, file), data, count, &done, null) == 0 {
+        // A pipe whose writer has closed: the end.
+        if GetLastError() == ErrorBrokenPipe { return 0; }
+        return -1;
+    }
+    return convert(i64, done);
+}
+
+export fn platform_file_write(file: i64, data: u8*, length: usize): i64 {
+    var count: u32 = length > 1073741824 ? 1073741824 : convert(u32, length);
+    var done: u32 = 0;
+    if WriteFile(bits(void*, file), data, count, &done, null) == 0 { return -1; }
+    return convert(i64, done);
+}
+
+export fn platform_file_close(file: i64): bool { return CloseHandle(bits(void*, file)) != 0; }
+
+// WIN32_FILE_ATTRIBUTE_DATA: the attributes, three FILETIMEs, then the size's high and low halves (9 u32s).
+export fn platform_status(path: u8*, status: FileStatus*): void {
+    status.kind = FileKind.Error;
+    status.size = 0;
+    var buffer: ByteBuffer = default;
+    defer bytes_dispose(&buffer);
+    var name = wide(path, &buffer);
+    if name == null { return; }
+    var data: u32[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+    if GetFileAttributesExW(name, 0, bits(void*, &data[0])) == 0 {
+        var error = GetLastError();
+        if error == ErrorFileNotFound || error == ErrorPathNotFound { status.kind = FileKind.Missing; }
+        return;
+    }
+    if (data[0] & AttributeReparsePoint) != 0 { status.kind = FileKind.Link; }
+    else if (data[0] & AttributeDirectory) != 0 { status.kind = FileKind.Directory; }
+    else { status.kind = FileKind.File; }
+    status.size = (convert(u64, data[7]) << 32) | convert(u64, data[8]);
+}
+
+export fn platform_directory_create(path: u8*): bool {
+    var buffer: ByteBuffer = default;
+    defer bytes_dispose(&buffer);
+    var name = wide(path, &buffer);
+    if name == null { return false; }
+    return CreateDirectoryW(name, null) != 0 || GetLastError() == ErrorAlreadyExists;
+}
+
+export fn platform_directory_remove(path: u8*): bool {
+    var buffer: ByteBuffer = default;
+    defer bytes_dispose(&buffer);
+    var name = wide(path, &buffer);
+    if name == null { return false; }
+    for (var attempt: i32 = 0; ; attempt++) {
+        if RemoveDirectoryW(name) != 0 { return true; }
+        if attempt == Attempts || !transient(GetLastError()) { return false; }
+        Sleep(AttemptPause);
+    }
+}
+
+export fn platform_file_remove(path: u8*): bool {
+    var buffer: ByteBuffer = default;
+    defer bytes_dispose(&buffer);
+    var name = wide(path, &buffer);
+    if name == null { return false; }
+    for (var attempt: i32 = 0; ; attempt++) {
+        if DeleteFileW(name) != 0 { return true; }
+        var error = GetLastError();
+        if attempt == Attempts || !transient(error) { return false; }
+        // A read-only file: clear the attribute once.
+        if attempt == 0 && error == ErrorAccessDenied { SetFileAttributesW(name, AttributeNormal); }
+        else { Sleep(AttemptPause); }
+    }
+}
+
+export fn platform_replace(from: u8*, to: u8*): bool {
+    var from_buffer: ByteBuffer = default;
+    defer bytes_dispose(&from_buffer);
+    var to_buffer: ByteBuffer = default;
+    defer bytes_dispose(&to_buffer);
+    var source = wide(from, &from_buffer);
+    var target = wide(to, &to_buffer);
+    if source == null || target == null { return false; }
+    for (var attempt: i32 = 0; ; attempt++) {
+        if MoveFileExW(source, target, ReplaceExisting) != 0 { return true; }
+        if attempt == Attempts || !transient(GetLastError()) { return false; }
+        Sleep(AttemptPause);
+    }
+}
+
+// WIN32_FIND_DATAW is 592 bytes; cFileName (260 UTF-16 units) starts at offset 44.
+export fn platform_directory_names(path: u8*, names: vector(u8*)*): bool {
+    var pattern: ByteBuffer = default;
+    defer bytes_dispose(&pattern);
+    text_pattern(&pattern, path);
+    var buffer: ByteBuffer = default;
+    defer bytes_dispose(&buffer);
+    var name = wide(pattern.data, &buffer);
+    if name == null { return false; }
+    var data: u32[148];
+    var find = FindFirstFileW(name, bits(void*, &data[0]));
+    if bits(i64, find) == -1 { return GetLastError() == ErrorFileNotFound; }
+    defer FindClose(find);
+    var entry: ByteBuffer = default;
+    defer bytes_dispose(&entry);
+    loop {
+        var file_name = bits(u16*, bits(u8*, &data[0]) + 44);
+        if !narrow(file_name, wide_length(file_name), &entry) { return false; }
+        if strcmp(entry.data, ".") != 0 && strcmp(entry.data, "..") != 0 {
+            var copy: ByteBuffer = default;
+            if !bytes_assign_text(&copy, entry.data, entry.length) || !bytes_push(&copy, 0) || !vector_push(names, copy.data) {
+                out_of_memory();
+            }
+        }
+        if FindNextFileW(find, bits(void*, &data[0])) == 0 { break; }
+    }
+    return GetLastError() == ErrorNoMoreFiles;
+}
+
+// "<path>/*".
+fn text_pattern(out: ByteBuffer*, path: u8*): void {
+    out.length = 0;
+    if !bytes_append(out, path, strlen(path)) || !bytes_push(out, b'/') || !bytes_push(out, b'*') || !bytes_push(out, 0) { out_of_memory(); }
+}
+
+// The Microsoft C runtime's reading of a command line: the program name ends at the next quote if it starts with
+// one; then 2n backslashes before a quote are n backslashes and the quote opens or closes a quoted part, 2n + 1 are
+// n and a literal quote, other backslashes are literal, and "" inside a quoted part is a literal quote.
+fn command_line_split(line: u8*, arguments: vector(u8*)*): void {
+    var at: usize = 0;
+    if line[0] == b'"' {
+        at = 1;
+        while line[at] != 0 && line[at] != b'"' { at++; }
+        if line[at] == b'"' { at++; }
+    } else {
+        while line[at] != 0 && line[at] != b' ' && line[at] != b'\t' { at++; }
+    }
+    loop {
+        while line[at] == b' ' || line[at] == b'\t' { at++; }
+        if line[at] == 0 { break; }
+        var argument: ByteBuffer = default;
+        var quoted = false;
+        var ok = true;
+        loop {
+            var c = line[at];
+            if c == 0 || (!quoted && (c == b' ' || c == b'\t')) { break; }
+            if c == b'\\' {
+                var slashes: usize = 0;
+                while line[at] == b'\\' { slashes++; at++; }
+                var literal = line[at] == b'"' ? slashes / 2 : slashes;
+                for (; literal != 0; literal--) { ok = ok && bytes_push(&argument, b'\\'); }
+                if line[at] == b'"' && slashes % 2 == 1 {
+                    ok = ok && bytes_push(&argument, b'"');
+                    at++;
+                }
+                continue;
+            }
+            if c == b'"' {
+                if quoted && line[at + 1] == b'"' {
+                    ok = ok && bytes_push(&argument, b'"');
+                    at += 2;
+                    continue;
+                }
+                quoted = !quoted;
+                at++;
+                continue;
+            }
+            ok = ok && bytes_push(&argument, c);
+            at++;
+        }
+        if !ok || !bytes_push(&argument, 0) || !vector_push(arguments, argument.data) { out_of_memory(); }
+    }
+}
+
+export fn platform_arguments(arguments: vector(u8*)*): void {
+    var line: ByteBuffer = default;
+    defer bytes_dispose(&line);
+    var command = GetCommandLineW();
+    if !narrow(command, wide_length(command), &line) { fail("the command line is not valid UTF-16", null); }
+    command_line_split(line.data, arguments);
+}
+
+export fn platform_self(out: ByteBuffer*): bool {
+    var buffer: ByteBuffer = default;
+    defer bytes_dispose(&buffer);
+    var capacity: u32 = 32768;
+    if !bytes_reserve(&buffer, 2 * convert(usize, capacity)) { out_of_memory(); }
+    var length = GetModuleFileNameW(null, bits(u16*, buffer.data), capacity);
+    if length == 0 || length >= capacity { return false; }
+    return narrow(bits(u16*, buffer.data), convert(i32, length), out);
+}
+
+// A copy that lives as long as the build.
+export fn platform_environment(name: u8*): u8* {
+    var buffer: ByteBuffer = default;
+    defer bytes_dispose(&buffer);
+    var key = wide(name, &buffer);
+    if key == null { return null; }
+    var size = GetEnvironmentVariableW(key, null, 0);
+    if size == 0 { return null; }
+    var value: ByteBuffer = default;
+    defer bytes_dispose(&value);
+    if !bytes_reserve(&value, 2 * convert(usize, size)) { out_of_memory(); }
+    var length = GetEnvironmentVariableW(key, bits(u16*, value.data), size);
+    if length == 0 || length >= size { return null; }
+    var text: ByteBuffer = default;
+    if !narrow(bits(u16*, value.data), convert(i32, length), &text) { return null; }
+    return text.data;
+}
+
+export fn platform_processors(): i32 { return convert(i32, GetActiveProcessorCount(AllProcessorGroups)); }
+
+export fn platform_milliseconds(): i64 { return convert(i64, GetTickCount64()); }
+
+export fn platform_standard_output(): i64 { return bits(i64, GetStdHandle(StandardOutput)); }
+
+export fn platform_name(): u8* { return "windows"; }

@@ -1,0 +1,149 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// An H.264 encoder (constrained baseline profile) in compute shaders, written from the standard,
+// ITU-T H.264. Numbers of clauses in the comments refer to it. Planes hold four pixels per u32.
+// tower --emit wgsl-module turns the entries of shaders.tower into WGSL. This module has what all passes
+// share: the buffers, the numbers that depend on the size of the picture (pipeline constants that
+// encoder.tower sets), the frame's parameters and small helpers.
+import tower;
+import library.float_vectors;
+import library.vector_lanes;
+import library.vector_bits;
+import library.graphics.shader_modules;
+
+// ----- Buffers. Binding numbers are the same in every pass; each pass declares the ones it uses.
+
+// What the encoder found for the frame. encoder.tower writes it before every frame.
+struct Frame {
+    qp: u32; chroma_qp: u32; is_key: u32; start: u32;
+    low: u32; lambda: f32; chroma_weight: f32; dc_unscale: i32;
+    scale: i32_4; chroma_scale: i32_4;     // forward quantizer by position class
+    unscale: i32_4; chroma_unscale: i32_4; // and back
+    luma_edge: i32_4; chroma_edge: i32_4;  // alpha, beta
+    luma_clip: i32_4; chroma_clip: i32_4;  // tC0 by strength
+}
+
+[uniform(0, 0)] var frame: Frame;
+/// For passes that run several times, the number of the run: x is the wave of key frames, the
+/// round of `spread` or the step of `settle`, and y the first row of a wave of key frames.
+[dynamic_uniform(0, 1)] var wave: u32_4;
+[texture(0, 2)] var image: Texture2D;
+[storage(0, 3)] var picture: u32*;
+[storage(0, 4)] var recon: u32*;
+[storage(0, 5)] var reference: u32*;
+[storage(0, 6)] var low: u32*;
+[storage(0, 7)] var levels: u32*;
+[storage(0, 8)] var blocks: u32*;
+[storage(0, 9)] var motion: u32*;
+[storage(0, 10)] var search: u32*;
+[storage(0, 11)] var costs: u32*;
+[storage(0, 12)] var todo: u32*;
+[storage(0, 13)] var moving: u32*;
+[storage(0, 14)] var prints: u32*;
+[storage(0, 15)] var coded: u32*;
+[storage(0, 16)] var tables: u32*;
+
+// ----- Numbers that depend on the size of the picture. sizes.tower has their values.
+
+[override] var COLUMNS: u32;
+[override] var ROWS: u32;
+[override] var COUNT: u32;
+// Rows of words, and where the planes of chroma start.
+[override] var LUMA: u32;
+[override] var CHROMA: u32;
+[override] var U_AT: u32;
+[override] var V_AT: u32;
+[override] var REF_LUMA: u32;
+[override] var REF_CHROMA: u32;
+[override] var REF_ROWS: u32;
+[override] var REF_U: u32;
+[override] var REF_V: u32;
+[override] var LOW_WORDS: u32;
+[override] var LOW_ROWS: u32;
+[override] var MOVING_SQUARES: u32;
+[override] var PER_CHAIN: u32;
+/// Whether `moving` lists the macroblocks that need a search, for passes that are dispatched
+/// indirectly, which a dispatch of one dimension allows up to 65535 macroblocks.
+[override] var LISTED: bool;
+
+// ----- Constants
+
+/// Pixels around the reference picture that motion vectors may use. Chroma has half as many.
+var PAD: i32 = 32;
+/// The same around the pictures that are a quarter as wide and high.
+var LOW_PAD: i32 = 20;
+
+// levels: 8 words for each of 16 luma and 8 chroma blocks (two coefficients per word, column by
+// column), the DC of luma and chroma, and 28 words about the blocks: what the quantizer found, and
+// later where their bits start.
+var LEVELS: u32 = 232;
+var LUMA_DC: u32 = 192;
+var CHROMA_DC: u32 = 200;
+var NOTES: u32 = 204;
+
+// blocks: flags, prediction modes of 4x4 blocks (2), number of coefficients (6), coded modes (2)
+// or motion vector differences (4), skipped macroblocks before this one, and the first bit.
+var BLOCK: u32 = 16;
+var MODES: u32 = 1;
+var COUNTS: u32 = 4;
+var CODES: u32 = 10;
+var RUN: u32 = 14;
+var START: u32 = 15;
+
+// `moving` has the arguments of indirect dispatches for the macroblocks that need a search, and for
+// squares of four, and then both lists.
+var MOVING: u32 = 8;
+
+/// Instead of a motion vector, in intra macroblocks.
+var NO_VECTOR: u32 = 0x80008000;
+
+/// In P frames, of every CHAIN diagonals one has no intra macroblocks. This limits how many depend
+/// on each other, and so the number of steps to encode them. `todo` has the arguments of an indirect
+/// dispatch for each step, and from TODO on the macroblocks of each, PER_CHAIN at most.
+var CHAIN: u32 = 6;
+var TODO: u32 = 20;
+
+var INTRA: u32 = 64;
+var INTRA_16: u32 = 128;
+var SKIP: u32 = 4096;
+
+// ----- Helpers
+
+fn size(): u32_2 { return {COLUMNS, ROWS}; }
+fn splat2i(value: i32): i32_2 { return convert_lanes(i32_2, value); }
+fn splat2u(value: u32): u32_2 { return convert_lanes(u32_2, value); }
+fn splat4i(value: i32): i32_4 { return convert_lanes(i32_4, value); }
+fn splat4u(value: u32): u32_4 { return convert_lanes(u32_4, value); }
+fn splat4f(value: f32): f32_4 { return convert_lanes(f32_4, value); }
+
+/// The four pixels of a word.
+fn unpack(word: u32): i32_4 {
+    var shifts: u32_4 = {0, 8, 16, 24};
+    return convert_lanes(i32_4, (splat4u(word) >> shifts) & 255);
+}
+
+/// Four pixels in a word, each kept between 0 and 255.
+fn pack(color: i32_4): u32 {
+    var c = convert_lanes(u32_4, clamp(color, splat4i(0), splat4i(255)));
+    return c.x | (c.y << 8) | (c.z << 16) | (c.w << 24);
+}
+
+fn pack_vector(v: i32_2): u32 { return (bits(u32, v.x) & 0xffff) | (bits(u32, v.y) << 16); }
+fn unpack_vector(word: u32): i32_2 { return {bits(i32, word << 16) >> 16, bits(i32, word) >> 16}; }
+
+/// Column and row of a 4x4 block in a macroblock, by its number in coding order.
+fn block_at(i: u32): u32_2 { return {(i & 1) | ((i >> 1) & 2), ((i >> 1) & 1) | ((i >> 2) & 2)}; }
+fn block_number(p: u32_2): u32 { return (p.x & 1) | ((p.y & 1) << 1) | ((p.x & 2) << 1) | ((p.y & 2) << 2); }
+
+fn median(a: i32_2, b: i32_2, c: i32_2): i32_2 { return max(min(a, b), min(max(a, b), c)); }
+
+/// Bits of the difference of a vector, in quarter pixels.
+fn vector_bits(v: i32_2): f32 {
+    var count = first_leading_bit(abs(v)) * 2 + 3;
+    return convert(f32, count.x + count.y);
+}
+
+/// Keeps a vector in full pixels, and the pixels around it, inside of the padded reference.
+fn limit(v: i32_2, mb: i32_2): i32_2 {
+    return clamp(v, splat2i(-24) - mb * 16, (convert_lanes(i32_2, size()) - mb) * 16 + 8);
+}

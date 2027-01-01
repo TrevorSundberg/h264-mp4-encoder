@@ -1,0 +1,195 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import library.js_async;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.ffmpeg;
+import harness;
+
+// Tests of the conversion on the GPU, for the suite that every browser runs: in a worker, as in
+// Chromium (src/browser/converters.tower), and inside the canvas's own context, as in Firefox
+// (src/browser/page_canvas.tower). The bodies that run in the page are in page/gpu_page.tower,
+// page/gpu_context_page.tower and page/gpu_snapshot_page.tower.
+
+// The last three are odd, where the last column or row counts twice.
+fn gpu_sizes(): JsValue {
+    return js_parse('[[640, 362], [642, 360], [644, 360], [646, 358], [648, 358], [650, 356], [652, 354], [654, 354], [1366, 768], [1918, 1078], [130, 1774], [30, 7682], [8174, 30], [8176, 34], [641, 361], [640, 361], [647, 358]]');
+}
+// Every kind of canvas is converted at both of these.
+fn pictures(): JsValue {
+    return js_parse('[{ colorSpace: "bt709", width: 640, height: 360 }, { colorSpace: "bt601", width: 641, height: 361 }]');
+}
+
+// check(result, t, page)
+var GpuCheck: type = function(void, Test*, Page*, JsValue);
+struct GpuTest { why_not: u8*; page_function: u8*; check: GpuCheck; argument: JsValue; }
+
+// Runs the page function, unless `why_not` (the name of another one) gives a reason to skip the test.
+fn run_gpu_test(t: Test*, page: Page*, context: usize): void {
+    var spec = bits(GpuTest*, context);
+    var reason = Page_run(page, "gpu_prepare", js_text(spec.why_not));
+    if reason.truthy() {
+        t.skip_with(js_copy_text(reason));
+        return;
+    }
+    spec.check(t, page, Page_run(page, spec.page_function, spec.argument));
+}
+fn gpu_test(group: u8*, why_not: u8*, title: u8*, page_function: u8*, check: GpuCheck, argument: JsValue): void {
+    var spec = alloc(GpuTest, 1);
+    spec.why_not = why_not;
+    spec.page_function = page_function;
+    spec.check = check;
+    spec.argument = argument.dup().keep();
+    page_test(fmt("{}: {}").s(group).s(title).text(), run_gpu_test, bits(usize, spec));
+}
+
+fn all_true(t: Test*, page: Page*, result: JsValue): void { assert_all_true(result); }
+
+fn check_canvas(t: Test*, page: Page*, result: JsValue): void {
+    var by_webgl = js_parse('["frame", "frame", "frame", "webgl", "webgl", "webgl", "webgl", "webgl"]');
+    var wanted = js_object().with("same", js_bool(true)).with("ways", by_webgl);
+    assert_deep_equal(result, js_array2(wanted, wanted), js_undefined());
+}
+
+fn check_takes_over(t: Test*, page: Page*, result: JsValue): void {
+    assert_deep_equal(result, js_parse('{ same: true, before: ["webgl"], after: ["webgpu"], isInTime: true }'), js_undefined());
+}
+
+fn check_blended(t: Test*, page: Page*, result: JsValue): void {
+    t.diagnostic(fmt("largest difference of 255: {}").j(result).js());
+    var values = js_global("Object").call1("values", result);
+    var fine = values.length() == 6;
+    for (var i: u32 = 0; i < values.length(); i++) {
+        // value <= 1, as JavaScript compares a number and a text
+        if !(values.at(i).number() <= 1.0) { fine = false; }
+    }
+    assert_ok_with(fine, js_json(result));
+}
+
+fn check_browser_encoder(t: Test*, page: Page*, result: JsValue): void {
+    var reason = result.get("skip");
+    if reason.truthy() || !has_ffmpeg() {
+        t.skip_with(reason.truthy() ? js_copy_text(reason) : "ffmpeg and ffprobe are not on the PATH");
+        return;
+    }
+    var wanted = js_parse('["frame", "frame", "frame"]');
+    for (var i = 0; i < 9; i++) { wanted.push(js_literal("webgl")); }
+    assert_deep_equal(result.get("ways"), wanted, js_undefined());
+    // Chrome would open a second encoder for frames after the end, and others might never return them.
+    var frames = js_array();
+    for (var i = 0; i < 12; i++) { frames.push(js_literal("frame")); }
+    frames.push(js_literal("finish"));
+    assert_deep_equal(result.get("sent").call1("slice", js_int(-13)), frames, js_undefined());
+    var decoded = decode(save(bytes_from_base64(result.get("file")), "mp4"), 640, 360);
+    var levels = js_array();
+    for (var f: u32 = 0; f < decoded.length(); f++) {
+        var value = decoded.at(f).at(640 * 180 + 320).number();
+        levels.push(js_global("Math").call1("round", js_number((value - 16.0) * 255.0 / 219.0 / 20.0)));
+    }
+    assert_deep_equal(levels, js_parse('[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]'), js_undefined());
+}
+
+fn check_delete(t: Test*, page: Page*, result: JsValue): void {
+    assert_deep_equal(result, js_parse('["The encoder was deleted", "The encoder was deleted"]'), js_undefined());
+}
+
+fn converter_tests(): void {
+    var group = "converting worker";
+    var why = "whyNoConverter";
+    var kinds: u8*[2] = {"dom", "offscreen"};
+    var types: u8*[3] = {"2d", "webgl", "webgl2"};
+    var all = pictures();
+    for (var k = 0; k < 2; k++) {
+        for (var y = 0; y < 3; y++) {
+            for (var p: u32 = 0; p < 2; p++) {
+                var picture = all.at(p);
+                var title = fmt("{} canvas with {} in {} at {}x{}, also redrawn right after addFrame")
+                    .s(kinds[k]).s(types[y]).v(picture.get("colorSpace")).v(picture.get("width")).v(picture.get("height")).text();
+                gpu_test(group, why, title, "gpu_converter_canvas", check_canvas, js_array3(js_text(kinds[k]), js_text(types[y]), picture));
+            }
+        }
+    }
+    gpu_test(group, why, "WebGPU takes over once there were enough frames", "gpu_takes_over", check_takes_over, js_undefined());
+    gpu_test(group, why, "sizes whose rows are not a multiple of 4, 8, 16 or 256 bytes", "gpu_converter_sizes", all_true, gpu_sizes());
+    gpu_test(group, why, "semi-transparent canvases are blended with black, within 1 of the CPU", "gpu_converter_blended", check_blended, js_undefined());
+    gpu_test(group, why, "a converter that breaks in the middle costs no frame", "gpu_converter_breaks", all_true, js_undefined());
+    gpu_test(group, why, "without WebGL2, an adapter or a device, everything works as before", "gpu_converter_without", all_true, js_undefined());
+    gpu_test(group, why, "the browser's encoder gets every frame, also those on their way when finalize() is called", "gpu_converter_browser_encoder", check_browser_encoder, js_undefined());
+    gpu_test(group, why, "delete() with frames on their way", "gpu_converter_delete", check_delete, js_undefined());
+    gpu_test(group, why, "encoders share one worker, which goes away soon after them", "gpu_converter_share", all_true, js_undefined());
+    gpu_test(group, why, "other sources and gpu: false never start a converting worker", "gpu_converter_others", all_true, js_undefined());
+}
+
+fn check_skip_or_all_true(t: Test*, page: Page*, result: JsValue): void {
+    var reason = result.get("skip");
+    if reason.truthy() {
+        t.skip_with(js_copy_text(reason));
+        return;
+    }
+    assert_all_true(result);
+}
+
+fn check_state(t: Test*, page: Page*, result: JsValue): void {
+    // WebKit also writes the errors that are part of the test to the console.
+    Page_forget_errors(page, "INVALID_ENUM: (getParameter|enable):", "");
+    assert_all_true(result);
+}
+
+fn check_disturb(t: Test*, page: Page*, result: JsValue): void {
+    if result.has("checkedPixels") {
+        t.diagnostic(js_literal("WebGL returned no sample count even for a control draw. Checked draw calls, active queries and every framebuffer byte."));
+    }
+    assert_all_true(result);
+}
+
+fn check_lost_context(t: Test*, page: Page*, result: JsValue): void {
+    assert_deep_equal(result, js_parse('{ file: true, message: true, closing: true, reads: true, error: 0 }'), js_undefined());
+}
+
+fn page_context_tests(): void {
+    var group = "the canvas's own context";
+    var why = "whyNoPageContext";
+    var attributes = js_parse('[{}, { alpha: false }, { antialias: false }, { alpha: false, antialias: false }, { preserveDrawingBuffer: true }, { premultipliedAlpha: false }]');
+    var kinds: u8*[2] = {"dom", "offscreen"};
+    for (var k = 0; k < 2; k++) {
+        gpu_test(group, why, fmt("{} canvas, also redrawn right after addFrame").s(kinds[k]).text(), "gpu_context_canvas", check_skip_or_all_true,
+            js_array3(js_text(kinds[k]), attributes, pictures()));
+    }
+    var large = js_array();
+    var sizes = gpu_sizes();
+    for (var i: u32 = 0; i < sizes.length(); i++) {
+        if sizes.at(i).at(0).number() * sizes.at(i).at(1).number() >= 640.0 * 360.0 { large.push(sizes.at(i)); }
+    }
+    gpu_test(group, why, "sizes whose rows are not a multiple of 4, 8, 16 or 256 bytes", "gpu_context_sizes", all_true, large);
+    gpu_test(group, why, "every color with every alpha gives the same bytes as without the GPU", "gpu_context_alpha", all_true, js_undefined());
+    gpu_test(group, why, "the state of the context is the same afterwards, whatever it was", "gpu_context_state", check_state, js_undefined());
+    gpu_test(group, "whyNoPageFallback", "where drawing would disturb the page, the canvas is captured in the usual way", "gpu_context_disturb", check_disturb, js_undefined());
+    gpu_test(group, why, "a context that is lost costs only the frame on its way, and works again when it is back", "gpu_context_lost", check_lost_context, js_undefined());
+    gpu_test(group, why, "a converter that cannot be created changes nothing", "gpu_context_uncreated", all_true, js_undefined());
+    gpu_test(group, why, "a canvas without a context does not get one, and gpu: false keeps out of all contexts", "gpu_context_without", all_true, js_undefined());
+    gpu_test(group, why, "everything in the page's context is deleted with the encoder, also with frames on their way", "gpu_context_deleted", all_true, js_undefined());
+    gpu_test(group, why, "a canvas that was already shown is empty, as in the usual way", "gpu_context_shown", all_true, js_undefined());
+}
+
+fn check_refused(t: Test*, page: Page*, result: JsValue): void {
+    var refused = js_parse('{ same: true, errors: ["SecurityError", "SecurityError"] }');
+    assert_deep_equal(result, js_object().with_key(js_literal("gpu: true"), refused).with_key(js_literal("gpu: false"), refused), js_undefined());
+}
+
+// Canvases of any type in Firefox, as an ImageBitmap that the worker reads.
+fn snapshot_tests(): void {
+    var group = "snapshots";
+    var why = "whyNoSnapshots";
+    gpu_test(group, why, "no canvas becomes a VideoFrame on the page, unless with gpu: false", "gpu_snapshot_frames", all_true, js_undefined());
+    gpu_test(group, why, "a canvas that a worker draws on", "gpu_snapshot_worker", all_true, js_undefined());
+    gpu_test(group, why, "a canvas with an image of another origin is refused, and the video goes on without it", "gpu_snapshot_refused", check_refused, js_undefined());
+}
+
+fn gpu_tests(): void {
+    converter_tests();
+    page_context_tests();
+    snapshot_tests();
+}

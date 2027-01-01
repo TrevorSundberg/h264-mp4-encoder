@@ -1,0 +1,444 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The worker encoder and its threads share no memory, so the only thing that can race is the order in
+// which their messages arrive. Here, each message takes a random time, and the video must not change.
+import tower;
+import library.js;
+import library.js.node;
+import library.js_async;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.frames;
+import .support.mp4;
+import .support.sound;
+import .support.package;
+
+var Rate: f64 = 48000.0;
+var width = 35;
+var height = 19;
+
+struct RacesTests {
+    frames: JsValue;
+    tone: JsValue;
+    worker: JsValue;
+    nothing: JsValue;
+}
+var races_tests: RacesTests = default;
+
+// Numbers from 0 to 1 that depend only on the seed (xorshift32).
+struct Random { state: u32; }
+fn create_random(seed: u32): Random* {
+    var random = alloc(Random, 1);
+    random.state = convert(u32, (convert(u64, seed + 1) * 2654435761) & 4294967295);
+    return random;
+}
+fn Random_next(random: Random*): f64 {
+    var state = random.state;
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    random.state = state;
+    return convert(f64, state) / 4294967296.0;
+}
+
+// ---------------------------------------------------------------- workers that are late
+// Real workers that get and send their messages late. Each of them still keeps its own order, as ports do.
+// Everything here outlives the seed that made it: timers may still fire afterwards.
+
+enum LaneKind: u8 { ToWorker, FromWorker }
+
+struct Lane {
+    random: Random*;
+    queue: JsValue;
+    kind: LaneKind;
+    // The real worker (ToWorker) or the fake one (FromWorker).
+    target: JsValue;
+}
+
+fn create_lane(random: Random*, kind: LaneKind, target: JsValue): Lane* {
+    var lane = alloc(Lane, 1);
+    lane.random = random;
+    lane.queue = js_array().keep();
+    lane.kind = kind;
+    lane.target = target.dup().keep();
+    return lane;
+}
+
+// message => { if (queue.push(message) === 1) next(); }
+fn lane_push(context: usize, message: JsValue): JsValue {
+    var lane = bits(Lane*, context);
+    lane.queue.push(message);
+    if lane.queue.length() == 1 { lane_next(lane); }
+    return js_undefined();
+}
+
+fn lane_next(lane: Lane*): void {
+    // random() < 0.5 ? 0 : random() * (random() < 0.1 ? 40 : 4)
+    var wait_ms = 0.0;
+    if lane.random.next() >= 0.5 {
+        var factor = lane.random.next();
+        wait_ms = factor * (lane.random.next() < 0.1 ? 40.0 : 4.0);
+    }
+    js_global_this().call2("setTimeout", js_function(lane_deliver, bits(usize, lane)), js_number(wait_ms));
+}
+
+fn lane_deliver(context: usize, unused: JsValue): JsValue {
+    var lane = bits(Lane*, context);
+    var message = lane.queue.call0("shift");
+    var delivered = js_undefined();
+    if lane.kind == LaneKind.ToWorker {
+        delivered = lane.target.call1("postMessage", message);
+    } else {
+        delivered = lane.target.call1("onmessage", js_object().with("data", message));
+    }
+    // An exception is uncaught, as in any timer.
+    if delivered.failed() { return delivered; }
+    if lane.queue.length() > 0 { lane_next(lane); }
+    return js_undefined();
+}
+
+struct LateWorkers { random: Random*; running: JsValue; }
+
+struct FakeWorker {
+    real: JsValue;
+    fake: JsValue;
+    send: Lane*;
+    running: JsValue;
+}
+
+fn create_late_workers(random: Random*): LateWorkers* {
+    var late = alloc(LateWorkers, 1);
+    late.random = random;
+    late.running = js_new0("Set").keep();
+    return late;
+}
+
+// The worker option: a function that makes a worker.
+fn spawn_late(context: usize, unused: JsValue): JsValue {
+    var late = bits(LateWorkers*, context);
+    var real = js_node_builtin("node:worker_threads").get("Worker").construct(&races_tests.worker, 1).must().keep();
+    late.running.call1("add", real);
+    var worker = alloc(FakeWorker, 1);
+    worker.real = real;
+    worker.running = late.running;
+    worker.fake = js_object().keep();
+    worker.fake.set("postMessage", js_function_arguments(fake_post, bits(usize, worker)));
+    worker.fake.set("terminate", js_function(fake_terminate, bits(usize, worker)));
+    worker.send = create_lane(late.random, LaneKind.ToWorker, real);
+    // A browser delivers nothing after terminate, but Node may, and nothing must depend on that.
+    var receive = create_lane(late.random, LaneKind.FromWorker, worker.fake);
+    real.call2("on", js_literal("message"), js_function(lane_push, bits(usize, receive)));
+    real.call2("on", js_literal("error"), js_function(fake_error, bits(usize, worker)));
+    return worker.fake;
+}
+
+// postMessage({ module, ...message }, transfer)
+fn fake_post(context: usize, arguments: JsValue): JsValue {
+    var worker = bits(FakeWorker*, context);
+    var message = arguments.at(0);
+    var module = message.get("module");
+    var rest = message.without("module");
+    // What is transferred must be gone at once, and not only when the message leaves.
+    var copy = js_global_this().call2("structuredClone", rest, js_object().with("transfer", arguments.at(1)));
+    if copy.failed() { return copy; }
+    lane_push(bits(usize, worker.send), module.truthy() ? js_object().spread(copy).with("module", module) : copy);
+    return js_undefined();
+}
+
+fn fake_terminate(context: usize, unused: JsValue): JsValue {
+    var worker = bits(FakeWorker*, context);
+    worker.running.call1("delete", worker.real);
+    worker.real.call0("terminate").must();
+    return js_undefined();
+}
+
+// ({ message }) => fake.onerror({ message, preventDefault() {} })
+fn fake_error(context: usize, event: JsValue): JsValue {
+    var worker = bits(FakeWorker*, context);
+    var error = js_object().with("message", event.get("message")).with("preventDefault", races_tests.nothing);
+    return worker.fake.call1("onerror", error);
+}
+
+fn nothing(context: usize, unused: JsValue): JsValue { return js_undefined(); }
+
+// ---------------------------------------------------------------- what one user does
+
+// What one user does, in the order of the calls: { settings, track, steps }.
+fn create_plan(random: Random*, is_fragmented: bool): JsValue {
+    var settings = js_object().with("width", js_int(width)).with("height", js_int(height));
+    settings.set("groupOfPictures", js_number(1.0 + f64_floor_js(random.next() * 5.0)));
+    settings.set("quantizationParameter", js_int(30));
+    settings.set("speed", js_number(f64_floor_js(random.next() * 11.0)));
+    settings.set("temporalDenoise", js_bool(random.next() < 0.3));
+    // With onData, a sound that comes late needs a track that is known from the start.
+    var track = js_undefined();
+    if is_fragmented || random.next() >= 0.5 {
+        track = js_object().with("codec", js_literal(random.next() < 0.5 ? "aac" : "opus")).with_number("sampleRate", Rate)
+            .with("numberOfChannels", js_int(1)).with("bitrate", js_int(48000));
+    }
+    var steps = js_array();
+    var frame_count = races_tests.frames.length();
+    var count = 1.0 + f64_floor_js(random.next() * convert(f64, frame_count));
+    var heard = 0.0;
+    for (var i: u32 = 0; convert(f64, i) < count; i++) {
+        while random.next() < 0.3 {
+            var r = random.next();
+            var length = f64_floor_js(r * r * 5000.0);
+            var start = heard;
+            heard = heard + length < Rate ? heard + length : Rate;
+            var sound = races_tests.tone.call2("subarray", js_number(start), js_number(heard));
+            steps.push(js_object().with("sound", sound).with("waits", js_bool(random.next() < 0.5)));
+        }
+        var duration = js_undefined();
+        if random.next() < 0.2 { duration = js_number(random.next() / 10.0 + 0.01); }
+        steps.push(js_object().with("frame", races_tests.frames.at(i)).with("duration", duration).with("waits", js_bool(random.next() < 0.5)));
+    }
+    if random.next() < 0.3 {
+        var sound = races_tests.tone.call2("subarray", js_int(0), js_int(3000));
+        steps.push(js_object().with("sound", sound).with("waits", js_bool(random.next() < 0.5)));
+    }
+    return js_object().with("settings", settings).with("track", track).with("steps", steps);
+}
+
+// Math.floor for the products above, which are not negative.
+fn f64_floor_js(value: f64): f64 {
+    var whole = convert(f64, convert(i64, value));
+    return whole > value ? whole - 1.0 : whole;
+}
+
+struct RunCall { encoder: JsValue; plan: JsValue; pieces: JsValue; pending: JsValue; }
+
+// Runs the plan and returns the file. `pending` gets every promise that is not waited for.
+fn run(call: RunCall*): JsValue {
+    var encoder = call.encoder;
+    var track = call.plan.get("track");
+    if track.truthy() { encoder.call1("addAudioTrack", track).must(); }
+    var steps = call.plan.get("steps");
+    var count = steps.length();
+    for (var i: u32 = 0; i < count; i++) {
+        var step = steps.at(i);
+        var sound = step.get("sound");
+        var done = js_undefined();
+        if sound.truthy() {
+            done = encoder.call1("addAudio", js_object().with("data", sound).with_number("sampleRate", Rate).with("numberOfChannels", js_int(1)));
+        } else {
+            done = encoder.call2("addFrame", js_object().with("data", step.get("frame")).with("format", js_literal("rgba")),
+                js_object().with("duration", step.get("duration")));
+        }
+        call.pending.push(done.must());
+        if step.get("waits").truthy() { wait(done); }
+    }
+    var file = wait(encoder.call0("finalize"));
+    wait(js_global("Promise").call1("all", call.pending));
+    return call.pieces.is_undefined() ? file : js_concat_pieces(call.pieces);
+}
+
+fn run_fiber(context: usize, unused: JsValue): JsValue { return run(bits(RunCall*, context)); }
+
+// The same with the encoder that has no threads.
+fn run_alone(plan: JsValue): JsValue {
+    var encoder = wait(hme().call0("createH264MP4Encoder"));
+    encoder.assign(plan.get("settings")).must();
+    encoder.call0("initialize").must();
+    var track = plan.get("track");
+    if track.truthy() { encoder.call1("addAudioTrack", track).must(); }
+    var steps = plan.get("steps");
+    var count = steps.length();
+    for (var i: u32 = 0; i < count; i++) {
+        var step = steps.at(i);
+        var sound = step.get("sound");
+        if sound.truthy() {
+            encoder.call1("addAudio", js_object().with("data", sound).with_number("sampleRate", Rate).with("numberOfChannels", js_int(1))).must();
+        } else {
+            encoder.call3("addFrame", step.get("frame"), js_literal("rgba"), js_object().with("duration", step.get("duration"))).must();
+        }
+    }
+    var file = encoder.call0("finalize").must();
+    encoder.call0("delete").must();
+    return file;
+}
+
+// All media, whatever the fragments are: [kind, [[data as base64, duration, start, isKey], ...]] per track.
+fn media_of(file: JsValue): JsValue {
+    var tracks = read_tracks(file);
+    var media = js_array();
+    var count = tracks.length();
+    for (var t: u32 = 0; t < count; t++) {
+        var track = tracks.at(t);
+        var samples = track.get("samples");
+        var entries = js_array();
+        var sample_count = samples.length();
+        for (var s: u32 = 0; s < sample_count; s++) {
+            var sample = samples.at(s);
+            var entry = js_array();
+            entry.push(js_global("Buffer").call1("from", sample.get("data")).call1("toString", js_literal("base64")));
+            entry.push(sample.get("duration"));
+            entry.push(sample.get("start"));
+            entry.push(sample.get("isKey"));
+            entries.push(entry);
+        }
+        media.push(js_array2(track.get("kind"), entries));
+    }
+    return media;
+}
+
+// Rejects instead of waiting forever.
+fn settles(promise: JsValue, what: u8*): JsValue {
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var late = js_promise(&resolve, &reject);
+    var error = js_new1("Error", fmt("{} never settled").s(what).js());
+    var timer = js_global_this().call3("setTimeout", reject, js_int(20000), error);
+    return js_global("Promise").call1("race", js_array2(promise, late)).call1("finally", js_global("clearTimeout").call2("bind", js_null(), timer));
+}
+
+// ---------------------------------------------------------------- every seed, a few at a time
+
+struct Seeds { count: u32; next: u32; check: function(void, u32, Random*); }
+
+fn seed_lane(context: usize, unused: JsValue): JsValue {
+    var seeds = bits(Seeds*, context);
+    while seeds.next < seeds.count {
+        var seed = seeds.next;
+        seeds.next++;
+        var call = alloc(SeedCall, 1);
+        call.seed = seed;
+        call.check = seeds.check;
+        var result = settle(spawn(seed_check, bits(usize, call)));
+        if result.failed() {
+            var error = js_exception();
+            var cause = js_object().with("cause", error);
+            js_throw(js_new2("Error", fmt("Seed {}: {}").u(seed).v(error.get("message")).js(), cause));
+            js_rethrow();
+        }
+    }
+    return js_undefined();
+}
+
+struct SeedCall { seed: u32; check: function(void, u32, Random*); }
+fn seed_check(context: usize, unused: JsValue): JsValue {
+    var call = bits(SeedCall*, context);
+    call.check(call.seed, create_random(call.seed));
+    return js_undefined();
+}
+
+fn for_seeds(count: u32, check: function(void, u32, Random*)): void {
+    // Not on the stack: when one lane fails, this returns while the others still run.
+    var seeds = alloc(Seeds, 1);
+    *seeds = {count: count, next: 0, check: check};
+    var lanes = js_array();
+    for (var i = 0; i < 6; i++) { lanes.push(spawn(seed_lane, bits(usize, seeds))); }
+    wait(js_global("Promise").call1("all", lanes));
+    free(seeds);
+}
+
+// ---------------------------------------------------------------- the tests
+
+fn same_file_seed(seed: u32, random: Random*): void {
+    var pieces = seed % 2 != 0 ? js_array() : js_undefined();
+    var plan = create_plan(random, !pieces.is_undefined());
+    var late = create_late_workers(random);
+    var options = js_object().spread(plan.get("settings"));
+    options.set("workers", js_number(1.0 + f64_floor_js(random.next() * 4.0)));
+    options.set("worker", js_function(spawn_late, bits(usize, late)));
+    options.set("onData", pieces.is_undefined() ? js_undefined() : collector(pieces));
+    var encoder = wait(settles(hme().call1("createH264MP4WorkerEncoder", options), "The encoder"));
+    var call: RunCall = {encoder: encoder, plan: plan, pieces: pieces, pending: js_array()};
+    var file = wait(settles(spawn(run_fiber, bits(usize, &call)), "The video"));
+    encoder.call0("delete").must();
+    assert_equal(late.running.get("size"), js_int(0), js_literal("Workers are still running"));
+    var wanted = run_alone(plan);
+    if !pieces.is_undefined() {
+        var media = media_of(file);
+        var filtered = js_array();
+        var count = media.length();
+        for (var i: u32 = 0; i < count; i++) {
+            if media.at(i).at(1).get_u32("length") != 0 { filtered.push(media.at(i)); }
+        }
+        assert_deep_equal(filtered, media_of(wanted), js_undefined());
+    } else {
+        assert_deep_equal(file, wanted, js_undefined());
+    }
+}
+
+fn same_file(t: Test*): void { for_seeds(60, same_file_seed); }
+
+// The state of one seed of the second test, which callbacks may still see after it ends.
+struct HangState { calls: u32; fails_at: u32; messages: JsValue; }
+
+// onData: () => { if (calls++ === failsAt) throw new Error("The disk is full"); }
+fn hang_on_data(context: usize, unused: JsValue): JsValue {
+    var state = bits(HangState*, context);
+    var calls = state.calls;
+    state.calls++;
+    if calls == state.fails_at { return js_throw(js_new1("Error", js_literal("The disk is full"))); }
+    return js_undefined();
+}
+fn hang_finished(context: usize, unused: JsValue): JsValue {
+    bits(HangState*, context).messages.call1("add", js_literal("finished"));
+    return js_undefined();
+}
+fn hang_note(context: usize, error: JsValue): JsValue {
+    bits(HangState*, context).messages.call1("add", error.get("message"));
+    return js_undefined();
+}
+
+fn no_hang_seed(seed: u32, random: Random*): void {
+    var is_deleted = seed % 2 == 0;
+    var plan = create_plan(random, !is_deleted);
+    var late = create_late_workers(random);
+    var state = alloc(HangState, 1);
+    state.calls = 0;
+    state.fails_at = convert(u32, f64_floor_js(random.next() * 4.0));
+    state.messages = js_new0("Set").keep();
+    var pieces = is_deleted ? js_undefined() : js_array();
+    var options = js_object().spread(plan.get("settings"));
+    options.set("workers", js_number(1.0 + f64_floor_js(random.next() * 3.0)));
+    options.set("worker", js_function(spawn_late, bits(usize, late)));
+    options.set("onData", pieces.is_undefined() ? js_undefined() : js_function(hang_on_data, bits(usize, state)));
+    var encoder = wait(settles(hme().call1("createH264MP4WorkerEncoder", options), "The encoder"));
+    var call: RunCall = {encoder: encoder, plan: plan, pieces: pieces, pending: js_array()};
+    var video = spawn(run_fiber, bits(usize, &call)).call2("then", js_function(hang_finished, bits(usize, state)),
+        js_function(hang_note, bits(usize, state)));
+    if is_deleted {
+        js_global_this().call2("setTimeout", encoder.get("delete").call1("bind", encoder), js_number(random.next() * 60.0));
+    }
+    wait(settles(video, "The video"));
+    wait(settles(js_global("Promise").call1("allSettled", call.pending), "A frame or sound"));
+    encoder.call0("delete").must();
+    assert_equal(late.running.get("size"), js_int(0), js_literal("Workers are still running"));
+    var allowed = is_deleted ? js_parse('["finished", "The encoder was deleted"]') : js_parse('["finished", "The disk is full"]');
+    var messages = js_global("Array").call1("from", state.messages);
+    var count = messages.length();
+    var all_allowed = true;
+    for (var i: u32 = 0; i < count; i++) {
+        if !js_includes(allowed, messages.at(i)) { all_allowed = false; }
+    }
+    assert_ok_with(all_allowed, messages.call0("join"));
+    if !is_deleted && state.calls > state.fails_at {
+        assert_deep_equal(messages, js_parse('["The disk is full"]'), js_undefined());
+    }
+    assert_rejects_any(encoder.call1("addFrame", js_object().with("data", races_tests.frames.at(0)).with("format", js_literal("rgba"))),
+        js_undefined());
+}
+
+fn no_hang(t: Test*): void { for_seeds(60, no_hang_seed); }
+
+fn random_time_suite(context: usize): void {
+    test("the file is the same", same_file, 0);
+    test("nothing hangs or fails twice if the encoder is deleted, or onData throws, at any time", no_hang, 0);
+}
+
+fn register(): void {
+    package_open();
+    var frames = js_array();
+    for (var i = 0; i < 24; i++) { frames.push(pattern(width, height, i)); }
+    races_tests.frames = frames.keep();
+    races_tests.tone = sine(Rate, 440.0, 48000).keep();
+    races_tests.worker = js_node_builtin("node:url").call1("fileURLToPath", package_resolve(js_literal("h264-mp4-encoder/worker"))).must().keep();
+    races_tests.nothing = js_function(nothing, 0).keep();
+    describe("messages that take a random time", random_time_suite, 0);
+}
+
+export fn test_main(host: u32): u32 { return run_test_file(host, register); }

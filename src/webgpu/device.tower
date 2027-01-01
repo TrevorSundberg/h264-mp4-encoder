@@ -1,0 +1,295 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// One GPU device for all encoders of a page. Compiling the shaders takes a second or more, so
+// encoders of the same size share them, and only the first one has to wait.
+import tower;
+import library.js;
+import library.graphics.shader_module_info;
+import .api.js_helpers;
+import sizes;
+import passes;
+
+/** Sizes whose shaders are kept. */
+var MAX_COMPILED: usize = 8;
+
+/** The shaders of a size and color space: a promise of [layout, pipeline] of each pass, one after the other. */
+struct Compiled {
+    width: u32;
+    height: u32;
+    matrix: u32;
+    programs: JsValue;
+}
+
+struct SharedDevice {
+    // One until device_lost finishes notifying the listeners, one per encoder
+    // (including those starting up), and one per pending error explanation.
+    holds: usize;
+    /** What the promise of open_device gives, and create_shader_encoder takes: { device }. */
+    record: JsValue;
+    device: JsValue;
+    /** Undefined until the device is lost. */
+    lost: JsValue;
+    /** Called with the reason when it is lost: a Set of functions. */
+    listeners: JsValue;
+    /** The last ones are those used most recently. */
+    compiled: Compiled[9];
+    compiled_count: usize;
+}
+
+struct Devices {
+    /** The promise of the shared device, or undefined. */
+    shared: JsValue;
+    /** Counts the attempts to open one, to tell whether `shared` is still the one that failed. */
+    attempt: usize;
+    /** Only this device can accept new encoders. */
+    current: SharedDevice*;
+}
+
+fn devices_new(): Devices* {
+    var state = alloc(Devices, 1);
+    *state = default;
+    state.shared = js_undefined();
+    return state;
+}
+
+fn devices(): Devices* { return comptime(devices_new()); }
+
+/** The promise may have resolved just before the device was lost. */
+fn shared_device_of(record: JsValue): SharedDevice* {
+    var current = devices().current;
+    return current != null && current.record.same(record) ? current : null;
+}
+
+fn device_hold(shared: SharedDevice*): SharedDevice* {
+    shared.holds++;
+    return shared;
+}
+
+fn device_release(shared: SharedDevice*): void {
+    if shared == null { return; }
+    shared.holds--;
+    if shared.holds != 0 { return; }
+    for (var i: usize = 0; i < shared.compiled_count; i++) { shared.compiled[i].programs.release(); }
+    shared.record.release();
+    shared.device.release();
+    shared.listeners.release();
+    shared.lost.release();
+    free(shared);
+}
+
+fn device_lost(context: usize, info: JsValue): JsValue {
+    var shared = bits(SharedDevice*, context);
+    // A listener may destroy its encoder or start a new one during notification.
+    defer device_release(shared);
+    var state = devices();
+    // The next encoder gets a new one.
+    state.current = null;
+    state.shared.release();
+    state.shared = js_undefined();
+    var message = get_optional(info, "message");
+    var text = js_literal("The graphics card was lost while encoding, and its frames with it. Start the video again, or use the backend \"wasm\".");
+    if message.truthy() { text = text.call3("concat", js_literal(" ("), message, js_literal(")")); }
+    var lost = js_new1("Error", text);
+    if lost.failed() { return lost; }
+    shared.lost = lost.keep();
+    // A pending open may still receive this JS record after the last hold ends.
+    shared.record.set("lost", lost);
+    return shared.listeners.call1("forEach", js_function(device_tell, context));
+}
+
+/** listener(result.lost) */
+fn device_tell(context: usize, listener: JsValue): JsValue {
+    return listener.invoke1(bits(SharedDevice*, context).lost);
+}
+
+fn device_opened(context: usize, device: JsValue): JsValue {
+    var shared = alloc(SharedDevice, 1);
+    if shared == null { return js_throw_error(JsErrorKind.Error, "Out of memory"); }
+    *shared = default;
+    shared.holds = 1;
+    shared.device = device.keep();
+    shared.lost = js_undefined();
+    shared.listeners = js_new0("Set").keep();
+    shared.record = js_object().keep();
+    if shared.listeners.failed() || !shared.record.set("device", device)
+        || device.get("lost").then(device_lost, device_lost, bits(usize, shared)).failed() {
+        device_release(shared);
+        return js_failed();
+    }
+    devices().current = shared;
+    return shared.record;
+}
+
+fn adapter_found(context: usize, adapter: JsValue): JsValue {
+    if !adapter.truthy() { return js_throw_error(JsErrorKind.Error, "the browser found no graphics card that it can use"); }
+    var info = adapter.get("info");
+    if !info.is_nullish() && info.get("isFallbackAdapter").truthy() {
+        return js_throw_error(JsErrorKind.Error, "the browser has only a software renderer here, which is far slower than the other backends");
+    }
+    var limits = adapter.get("limits");
+    var required = js_object();
+    required.set("maxStorageBufferBindingSize", limits.get("maxStorageBufferBindingSize"));
+    required.set("maxBufferSize", limits.get("maxBufferSize"));
+    var descriptor = js_object();
+    descriptor.set("requiredLimits", required);
+    return adapter.call1("requestDevice", descriptor).then(device_opened, null, 0);
+}
+
+fn device_open(): JsValue {
+    // Chromium on Windows ignores the preference, and prints a warning about it.
+    var data = js_global("navigator").get("userAgentData");
+    var options = js_object();
+    if !(!data.is_nullish() && data.get("platform").equals("Windows")) { options.set_literal("powerPreference", "high-performance"); }
+    var adapter = js_global("navigator").get("gpu").call1("requestAdapter", options);
+    if adapter.failed() { return js_rejected(js_exception()); }
+    return adapter.then(adapter_found, null, 0);
+}
+
+fn device_open_failed(context: usize, error: JsValue): JsValue {
+    // Allow another attempt after a failure.
+    var state = devices();
+    if state.attempt == context {
+        state.shared.release();
+        state.shared = js_undefined();
+    }
+    return js_undefined();
+}
+
+/** A promise of the shared device: what create_shader_encoder takes. */
+fn open_device(): JsValue {
+    var state = devices();
+    if state.shared.is_undefined() {
+        var opened = device_open();
+        state.attempt++;
+        state.shared = opened.keep();
+        opened.then(null, device_open_failed, state.attempt);
+    }
+    return state.shared;
+}
+
+// ----- Shaders
+
+/** One entry of a bind group layout. */
+fn layout_entry(binding: ShaderBindingInfo): JsValue {
+    var entry = js_object();
+    entry.set_number("binding", convert(f64, binding.binding));
+    entry.set_number("visibility", 4.0); // GPUShaderStage.COMPUTE
+    if binding.kind == ShaderBindingKind.Texture {
+        entry.put("texture", js_object());
+        return entry;
+    }
+    var buffer = js_object();
+    if binding.kind == ShaderBindingKind.ReadOnlyStorage { buffer.set_literal("type", "read-only-storage"); }
+    else if binding.kind == ShaderBindingKind.Storage { buffer.set_literal("type", "storage"); }
+    else {
+        buffer.set_literal("type", "uniform");
+        buffer.set_bool("hasDynamicOffset", binding.kind == ShaderBindingKind.DynamicUniform);
+    }
+    entry.put("buffer", buffer);
+    return entry;
+}
+
+/** RangeError(`${width}x${height}${what}`): the parts joined by String.prototype.concat, which converts them as a
+ *  template literal does. */
+fn size_error(width: u32, height: u32, what: u8*): JsValue {
+    return js_new1("RangeError", js_literal("").call4("concat", js_usize(width), js_literal("x"), js_usize(height), js_literal(what)));
+}
+
+/** A promise of [layout, pipeline] for each pass (undefined for passes not used at this size), or a rejected one. */
+fn compile(device: JsValue, width: u32, height: u32, matrix: u32): JsValue {
+    var most = device.get("limits").get_number("maxComputeWorkgroupsPerDimension");
+    for (var i: usize = 0; i < pass_count(); i++) {
+        if !pass_used(i, width, height) { continue; }
+        var groups = pass_groups(i, width, height);
+        if convert(f64, groups.x) > most || convert(f64, groups.y) > most {
+            return js_rejected(size_error(width, height, " is too large for WebGPU"));
+        }
+    }
+    var parts = js_array();
+    var values: f64[32];
+    // Reuse the shader module while consecutive passes use the same generated text.
+    var module = js_undefined();
+    var module_code: u8* = null;
+    for (var i: usize = 0; i < pass_count(); i++) {
+        if !pass_used(i, width, height) {
+            parts.push(js_undefined());
+            parts.push(js_undefined());
+            continue;
+        }
+        var info = pass_module(i);
+        var name = js_literal(pass_name(i));
+        var entries = js_array();
+        for (var k: usize = 0; k < info.binding_count; k++) { entries.append(layout_entry(pass_binding(i, k))); }
+        var layout_descriptor = js_object();
+        layout_descriptor.set("entries", entries);
+        var layout = device.call1("createBindGroupLayout", layout_descriptor);
+        if info.code != module_code {
+            var module_descriptor = js_object();
+            module_descriptor.set("label", name);
+            module_descriptor.put("code", js_string(info.code, info.code_length));
+            module = device.call1("createShaderModule", module_descriptor);
+            module_code = info.code;
+        }
+        var layouts = js_array();
+        layouts.push(layout);
+        var pipeline_layout = js_object();
+        pipeline_layout.set("bindGroupLayouts", layouts);
+        var constants = js_object();
+        var count = pass_constants(i, width, height, matrix, &values[0]);
+        for (var k: usize = 0; k < count; k++) { constants.set_number(pass_override(i, k).id, values[k]); }
+        var compute = js_object();
+        compute.set("module", module);
+        compute.set_literal("entryPoint", info.entry);
+        compute.set("constants", constants);
+        var descriptor = js_object();
+        descriptor.set("label", name);
+        descriptor.put("layout", device.call1("createPipelineLayout", pipeline_layout));
+        descriptor.set("compute", compute);
+        parts.push(layout);
+        parts.push(device.call1("createComputePipelineAsync", descriptor));
+        if js_pending() { return js_rejected(js_exception()); }
+    }
+    return js_global("Promise").call1("all", parts);
+}
+
+fn compiled_remove(shared: SharedDevice*, at: usize): void {
+    shared.compiled[at].programs.release();
+    for (var i = at + 1; i < shared.compiled_count; i++) { shared.compiled[i - 1] = shared.compiled[i]; }
+    shared.compiled_count--;
+}
+
+fn compiled_find(shared: SharedDevice*, width: u32, height: u32, matrix: u32): usize {
+    for (var i: usize = 0; i < shared.compiled_count; i++) {
+        var entry = &shared.compiled[i];
+        if entry.width == width && entry.height == height && entry.matrix == matrix { return i; }
+    }
+    return shared.compiled_count;
+}
+
+// A retry may already have replaced this compilation at the same size.
+fn compiled_failed(shared: SharedDevice*, programs: JsValue): void {
+    for (var i: usize = 0; i < shared.compiled_count; i++) {
+        if shared.compiled[i].programs.same(programs) {
+            compiled_remove(shared, i);
+            return;
+        }
+    }
+}
+
+/** A promise of what compile() gives, shared by the encoders of a size (`matrix` as in src/module/hme.tower). */
+fn get_programs(shared: SharedDevice*, width: u32, height: u32, matrix: u32): JsValue {
+    var at = compiled_find(shared, width, height, matrix);
+    var programs = js_undefined();
+    if at < shared.compiled_count {
+        programs = shared.compiled[at].programs.dup();
+        compiled_remove(shared, at);
+    } else {
+        programs = compile(shared.device, width, height, matrix);
+        if programs.failed() { return programs; }
+    }
+    var entry = &shared.compiled[shared.compiled_count];
+    *entry = {width: width, height: height, matrix: matrix, programs: programs.dup().keep()};
+    shared.compiled_count++;
+    if shared.compiled_count > MAX_COMPILED { compiled_remove(shared, 0); }
+    return programs;
+}

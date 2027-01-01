@@ -1,0 +1,888 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// A small ISO base media (MP4) muxer for one H.264 track and one optional audio track.
+// Box layouts follow ISO/IEC 14496-12, 14496-14, 14496-15 and the Opus-in-ISOBMFF mapping.
+//
+// It records sample metadata and writes box headers. It never sees the media bytes, so the caller
+// is free to keep them wherever it likes (or to have already sent them away).
+//
+// Every user downloads this, and it is fast enough without unrolled loops and copies of functions:
+// every function is compiled for size (OptimizeMinSize).
+import tower;
+import {bytes_equal} from library.byte_span;
+import .module.hme;
+import library.big_endian;
+import library.float_math;
+import library.optimization;
+
+var MovieTimescale: u32 = 1000;
+var VideoTimescale: u32 = 90000;
+var MaxConfig: u32 = 256;
+// Audio and video are interleaved in runs of about this long, so players need not seek.
+var ChunkSeconds: f64 = 1.0;
+
+// A growable array. A failed allocation is latched in the muxer and reported once by the
+// function that builds the headers.
+fn growable(T: type): type {
+    struct Result {
+        data: T*;
+        count: usize;
+        capacity: usize;
+    }
+    return Result;
+}
+
+struct TimeRun {
+    samples: u32;
+    ticks: u32;
+}
+
+struct Chunk {
+    offset: u64;
+    samples: u32;
+}
+
+struct TrackState {
+    enabled: u32;
+    id: u32;
+    timescale: u32;
+    seconds: f64;    // Exact end time of the last sample.
+    ticks: u64;      // The same, rounded to the timescale; rounding never accumulates.
+    base_ticks: u64; // Start of the current fragment.
+    bytes: u64;      // Media bytes in the current fragment.
+    sample_count: u32;
+    key_count: u32;
+    chunk_start: f64;
+    sizes: growable(u32);         // Bit 31 marks a sample that is not a key frame.
+    durations: growable(TimeRun);
+    chunks: growable(Chunk);
+}
+
+struct Muxer {
+    out: growable(u8);
+    failed: u32;
+    media_bytes: u64;
+    last_track: i32;
+    sequence: u32;
+    tracks: TrackState[2]; // Track.Count
+
+    width: u32;
+    height: u32;
+    matrix: u32;
+    sps: u8[256]; // MaxConfig
+    pps: u8[256];
+    sps_size: u32;
+    pps_size: u32;
+
+    audio_codec: u32;
+    sample_rate: u32;
+    channels: u32;
+    audio_delay: u32;
+    audio_config: u8[256];
+    audio_config_size: u32;
+}
+
+// What every growable(T) is in memory, whatever T, so that one function grows them all.
+struct Bytes {
+    data: u8*;
+    count: usize;
+    capacity: usize;
+}
+
+// Makes room for `count` more items of `item` bytes at the end of the array and returns the first of them, or
+// null after latching the failure in the muxer.
+[optimize(OptimizeMinSize)]
+fn push_items(m: Muxer*, array: Bytes*, item: usize, count: usize): u8* {
+    if array.count + count > array.capacity {
+        var capacity: usize = array.capacity != 0 ? array.capacity * 2 : 64;
+        while capacity < array.count + count {
+            capacity *= 2;
+        }
+        var data = realloc(u8, array.data, capacity * item);
+        if data == null {
+            m.failed = 1;
+            return null;
+        }
+        array.data = data;
+        array.capacity = capacity;
+    }
+    var result = array.data + array.count * item;
+    array.count += count;
+    return result;
+}
+
+fn push(T: type, m: Muxer*, array: growable(T)*, count: usize): T* {
+    return bits(T*, push_items(m, bits(Bytes*, array), sizeof(T), count));
+}
+
+// The low 32 bits.
+[optimize(OptimizeMinSize)]
+fn low_32(value: u64): u32 {
+    return convert(u32, value & 0xFFFFFFFF);
+}
+
+[optimize(OptimizeMinSize)]
+fn put_bytes(m: Muxer*, bytes: u8*, size: usize): void {
+    var out = push(m, &m.out, size);
+    if out != null && size != 0 {
+        copy(out, bytes, size);
+    }
+}
+
+[optimize(OptimizeMinSize)]
+fn put_zeros(m: Muxer*, size: usize): void {
+    var out = push(m, &m.out, size);
+    if out != null {
+        fill(out, 0, size);
+    }
+}
+
+// Each writes the low bits of v.
+[optimize(OptimizeMinSize)]
+fn put_8(m: Muxer*, v: u32): void {
+    var out = push(m, &m.out, 1);
+    if out != null {
+        out[0] = convert(u8, v & 0xFF);
+    }
+}
+
+[optimize(OptimizeMinSize)]
+fn put_16(m: Muxer*, v: u32): void {
+    var out = push(m, &m.out, 2);
+    if out != null {
+        store_be16(out, convert(u16, v & 0xFFFF));
+    }
+}
+
+[optimize(OptimizeMinSize)]
+fn put_32(m: Muxer*, v: u32): void {
+    var out = push(m, &m.out, 4);
+    if out != null {
+        store_be32(out, v);
+    }
+}
+
+[optimize(OptimizeMinSize)]
+fn put_64(m: Muxer*, v: u64): void {
+    put_32(m, convert(u32, v >> 32));
+    put_32(m, low_32(v));
+}
+
+// Starts a box of the given four-character type, whose size `end` fills in later.
+[optimize(OptimizeMinSize)]
+fn box(m: Muxer*, name: u8*): usize {
+    var start = m.out.count;
+    put_32(m, 0);
+    put_bytes(m, name, 4);
+    return start;
+}
+
+[optimize(OptimizeMinSize)]
+fn full_box(m: Muxer*, name: u8*, version: u32, flags: u32): usize {
+    var start = box(m, name);
+    put_32(m, version << 24 | flags);
+    return start;
+}
+
+[optimize(OptimizeMinSize)]
+fn patch_32(m: Muxer*, at: usize, v: u32): void {
+    if m.failed == 0 {
+        store_be32(m.out.data + at, v);
+    }
+}
+
+[optimize(OptimizeMinSize)]
+fn end(m: Muxer*, start: usize): void {
+    patch_32(m, start, low_32(m.out.count - start));
+}
+
+[optimize(OptimizeMinSize)]
+fn finish(m: Muxer*): i32 {
+    if m.failed != 0 {
+        return Status.ErrorMemory;
+    }
+    if m.out.count > 0x7FFFFFFF {
+        return Status.ErrorArgument;
+    }
+    return convert(i32, m.out.count);
+}
+
+[optimize(OptimizeMinSize)]
+export fn hme_muxer_create(): Muxer* {
+    var m = alloc(Muxer, 1);
+    if m != null {
+        *m = default;
+        m.last_track = -1;
+    }
+    return m;
+}
+
+// Destroying a muxer twice is an error of the host, which would break the heap. The second call returns instead, as
+// long as the block was not given out again in between: destroy clears what it frees and marks the muxer (last_track
+// -2) before freeing it.
+[optimize(OptimizeMinSize)]
+export fn hme_muxer_destroy(m: Muxer*): void {
+    if m != null && m.last_track != -2 {
+        for (var i: u32 = 0; i < Track.Count; i++) {
+            free(m.tracks[i].sizes.data);
+            free(m.tracks[i].durations.data);
+            free(m.tracks[i].chunks.data);
+            m.tracks[i].sizes.data = null;
+            m.tracks[i].durations.data = null;
+            m.tracks[i].chunks.data = null;
+        }
+        free(m.out.data);
+        m.out.data = null;
+        m.last_track = -2;
+        free(m);
+    }
+}
+
+// An odd size is rounded up, as in the encoder.
+[optimize(OptimizeMinSize)]
+export fn hme_muxer_video(m: Muxer*, width: u32, height: u32, matrix: u32,
+                          sps: u8*, sps_size: u32, pps: u8*, pps_size: u32): i32 {
+    if sps_size < 4 || sps_size > MaxConfig || pps_size == 0 || pps_size > MaxConfig || width > 0xFFFF || height > 0xFFFF {
+        return Status.ErrorArgument;
+    }
+    m.width = width + (width & 1);
+    m.height = height + (height & 1);
+    m.matrix = matrix;
+    copy(&m.sps[0], sps, sps_size);
+    copy(&m.pps[0], pps, pps_size);
+    m.sps_size = sps_size;
+    m.pps_size = pps_size;
+    var t = &m.tracks[Track.Video];
+    t.enabled = 1;
+    t.id = 1;
+    t.timescale = VideoTimescale;
+    return Status.Ok;
+}
+
+// config is the AudioSpecificConfig for AAC, or the OpusHead packet for Opus. Decoded AAC is late by
+// `delay` samples, which are not to be played. For Opus, config says so.
+[optimize(OptimizeMinSize)]
+export fn hme_muxer_audio(m: Muxer*, codec: u32, sample_rate: u32, channels: u32,
+                          delay: u32, config: u8*, config_size: u32): i32 {
+    // OpusHead: magic (8), version, channels, pre-skip (2), rate (4), gain (2), mapping family.
+    var least: u32 = codec == AudioCodec.Opus ? 19 : 2;
+    var most: u32 = codec == AudioCodec.Opus ? MaxConfig : 100;
+    if codec > AudioCodec.Opus || sample_rate == 0 || sample_rate > 0xFFFF * 4 || channels == 0 || channels > 255 ||
+        config_size < least || config_size > most {
+        return Status.ErrorArgument;
+    }
+    if codec == AudioCodec.Opus &&
+        (!bytes_equal(config, "OpusHead", 8) || config[9] == 0 || (config[18] != 0 && config_size < 21 + convert(u32, config[9]))) {
+        return Status.ErrorArgument;
+    }
+    m.audio_codec = codec;
+    m.sample_rate = sample_rate;
+    m.channels = channels;
+    m.audio_delay = codec == AudioCodec.Opus ? convert(u32, config[10]) | convert(u32, config[11]) << 8 : delay;
+    copy(&m.audio_config[0], config, config_size);
+    m.audio_config_size = config_size;
+    var t = &m.tracks[Track.Audio];
+    t.enabled = 1;
+    t.id = 2;
+    t.timescale = codec == AudioCodec.Opus ? 48000 : sample_rate;
+    return Status.Ok;
+}
+
+[optimize(OptimizeMinSize)]
+export fn hme_muxer_sample(m: Muxer*, track: u32, size: u32, seconds: f64, is_key: u32): i32 {
+    if track >= Track.Count || size > 0x7FFFFFFF || !(seconds >= 0.0 && seconds < 1e6) {
+        return Status.ErrorArgument;
+    }
+    var t = &m.tracks[track];
+    if t.timescale == 0 {
+        // The video configuration arrives with the first encoded frame, after this may be called.
+        if track == Track.Audio {
+            return Status.ErrorArgument;
+        }
+        t.timescale = VideoTimescale;
+    }
+
+    var until = u64_trunc_sat_f64((t.seconds + seconds) * convert(f64, t.timescale) + 0.5);
+    if until - t.ticks > 0xFFFFFFFF {
+        return Status.ErrorArgument; // Too long for the 32-bit field, or the timescale was changed.
+    }
+
+    if m.last_track != convert(i32, track) || t.seconds - t.chunk_start >= ChunkSeconds {
+        var chunk = push(m, &t.chunks, 1);
+        if chunk != null {
+            *chunk = {offset: m.media_bytes, samples: 0};
+        }
+        t.chunk_start = t.seconds;
+        m.last_track = convert(i32, track);
+    }
+
+    t.seconds += seconds;
+    var ticks = low_32(until - t.ticks);
+    var run: TimeRun* = null;
+    if t.durations.count != 0 {
+        run = t.durations.data + (t.durations.count - 1);
+    }
+    if run == null || run.ticks != ticks {
+        run = push(m, &t.durations, 1);
+        if run != null {
+            *run = {samples: 0, ticks: ticks};
+        }
+    }
+    var entry = push(m, &t.sizes, 1);
+    if entry != null {
+        *entry = size | (is_key != 0 ? 0 : 0x80000000);
+    }
+    if m.failed != 0 {
+        return Status.ErrorMemory;
+    }
+    run.samples += 1;
+    t.chunks.data[t.chunks.count - 1].samples += 1;
+    t.ticks = until;
+    t.bytes += size;
+    t.key_count += is_key != 0 ? 1 : 0;
+    t.sample_count += 1;
+    m.media_bytes += size;
+    return Status.Ok;
+}
+
+// Records `count` samples in order, each as hme_muxer_sample would, from the records at `records` (SampleRecordBytes
+// each, see hme.tower); a sample whose record has no duration lasts `seconds`. Returns how many it recorded: `count`,
+// or fewer when hme_muxer_sample refused the next one, for which hme_muxer_sample then gives the reason (a refused
+// argument changes nothing, and out of memory stays latched in the muxer). So a host makes one call for a file or a
+// fragment instead of one for each sample.
+[optimize(OptimizeMinSize)]
+export fn hme_muxer_samples(m: Muxer*, records: u8*, count: u32, seconds: f64): i32 {
+    for (var i: u32 = 0; i < count; i++) {
+        var record = records + convert(usize, i) * SampleRecordBytes;
+        var flags = *bits(u32*, record + 8);
+        var duration = (flags & SampleFlag.Duration) != 0 ? *bits(f64*, record + 16) : seconds;
+        var track: u32 = (flags & SampleFlag.Audio) != 0 ? Track.Audio : Track.Video;
+        if hme_muxer_sample(m, track, *bits(u32*, record + 4), duration, flags & SampleFlag.Key) != Status.Ok {
+            return convert(i32, i);
+        }
+    }
+    return convert(i32, count);
+}
+
+var Identity: u32[9] = {0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000};
+
+[optimize(OptimizeMinSize)]
+fn put_matrix(m: Muxer*): void {
+    for (var i = 0 .. countof(Identity)) {
+        put_32(m, Identity[i]);
+    }
+}
+
+// Ticks at the start of a track that only prime the decoder and must not be played.
+[optimize(OptimizeMinSize)]
+fn pre_skip(m: Muxer*, t: TrackState*): u32 {
+    return t == &m.tracks[Track.Audio] ? m.audio_delay : 0;
+}
+
+// How long a track plays, in units of MovieTimescale.
+[optimize(OptimizeMinSize)]
+fn movie_time(m: Muxer*, t: TrackState*): u64 {
+    var skipped = pre_skip(m, t);
+    if skipped == 0 {
+        return u64_trunc_sat_f64(convert(f64, t.ticks) * convert(f64, MovieTimescale) / convert(f64, t.timescale) + 0.5);
+    }
+    // Players stop there, so round up, or they would cut off the last sound.
+    return t.ticks > skipped ? ((t.ticks - skipped) * MovieTimescale + t.timescale - 1) / t.timescale : 0;
+}
+
+[optimize(OptimizeMinSize)]
+fn put_ftyp(m: Muxer*, fragmented: bool): void {
+    var start = box(m, "ftyp");
+    put_bytes(m, fragmented ? "iso5" : "isom", 4);
+    put_32(m, 0x200);
+    put_bytes(m, fragmented ? "iso5iso6mp41" : "isomiso2avc1mp41", fragmented ? 12 : 16);
+    end(m, start);
+}
+
+[optimize(OptimizeMinSize)]
+fn put_video_entry(m: Muxer*): void {
+    var entry = box(m, "avc1");
+    put_zeros(m, 6);
+    put_16(m, 1); // data_reference_index
+    put_zeros(m, 16);
+    put_16(m, m.width);
+    put_16(m, m.height);
+    put_32(m, 0x480000); // 72 dpi
+    put_32(m, 0x480000);
+    put_32(m, 0);
+    put_16(m, 1); // frame_count
+    put_zeros(m, 32);
+    put_16(m, 24); // depth
+    put_16(m, 0xFFFF);
+
+    var avcc = box(m, "avcC");
+    put_8(m, 1);
+    put_bytes(m, &m.sps[1], 3); // profile, compatibility, level
+    put_8(m, 0xFC | 3);         // 4-byte NAL lengths
+    put_8(m, 0xE0 | 1);
+    put_16(m, m.sps_size);
+    put_bytes(m, &m.sps[0], m.sps_size);
+    put_8(m, 1);
+    put_16(m, m.pps_size);
+    put_bytes(m, &m.pps[0], m.pps_size);
+    if m.sps[1] >= 100 { // The High profiles, which only browsers' encoders use
+        put_8(m, 0xFC | 1); // 4:2:0
+        put_8(m, 0xF8);     // 8 bits of luma
+        put_8(m, 0xF8);     // 8 bits of chroma
+        put_8(m, 0);        // No extensions of the sequence parameter set
+    }
+    end(m, avcc);
+
+    var colr = box(m, "colr");
+    put_bytes(m, "nclx", 4);
+    put_16(m, 1);  // BT.709 primaries, as sRGB
+    put_16(m, 13); // sRGB transfer
+    put_16(m, m.matrix == Matrix.Bt601 ? 6 : 1);
+    put_8(m, 0); // limited range
+    end(m, colr);
+    end(m, entry);
+}
+
+[optimize(OptimizeMinSize)]
+fn put_audio_entry(m: Muxer*): void {
+    var opus = m.audio_codec == AudioCodec.Opus;
+    var entry = box(m, opus ? "Opus" : "mp4a");
+    put_zeros(m, 6);
+    put_16(m, 1); // data_reference_index
+    put_zeros(m, 8);
+    put_16(m, m.channels);
+    put_16(m, 16); // bits per sample
+    put_32(m, 0);
+    put_16(m, opus ? 48000 : m.sample_rate > 0xFFFF ? 0 : m.sample_rate); // 16.16 fixed point
+    put_16(m, 0);
+
+    var config = &m.audio_config[0];
+    if opus {
+        // dOps stores the OpusHead fields big-endian and without the magic.
+        var dops = box(m, "dOps");
+        put_8(m, 0);
+        put_8(m, config[9]);
+        put_16(m, convert(u32, config[10]) | convert(u32, config[11]) << 8);
+        put_32(m, convert(u32, config[12]) | convert(u32, config[13]) << 8 | convert(u32, config[14]) << 16 | convert(u32, config[15]) << 24);
+        put_16(m, convert(u32, config[16]) | convert(u32, config[17]) << 8);
+        put_bytes(m, config + 18, config[18] != 0 ? 3 + convert(usize, config[9]) : 1);
+        end(m, dops);
+    } else {
+        // Every descriptor fits one length byte because the config is at most 100 bytes.
+        var size = m.audio_config_size;
+        var esds = full_box(m, "esds", 0, 0);
+        put_8(m, 3); // ES_Descriptor
+        put_8(m, 3 + (2 + 13 + 2 + size) + 3);
+        put_16(m, 0); // ES_ID, which is always 0 in files
+        put_8(m, 0);
+        put_8(m, 4); // DecoderConfigDescriptor
+        put_8(m, 13 + 2 + size);
+        put_8(m, 0x40);       // MPEG-4 audio
+        put_8(m, 5 << 2 | 1); // audio stream
+        put_zeros(m, 3 + 4 + 4);
+        put_8(m, 5); // DecoderSpecificInfo
+        put_8(m, size);
+        put_bytes(m, config, size);
+        put_8(m, 6); // SLConfigDescriptor
+        put_8(m, 1);
+        put_8(m, 2);
+        end(m, esds);
+    }
+    end(m, entry);
+}
+
+[optimize(OptimizeMinSize)]
+fn put_sample_tables(m: Muxer*, t: TrackState*, video: bool, wide: bool): usize {
+    var runs = t.durations.data;
+    var sizes = t.sizes.data;
+    var chunks = t.chunks.data;
+
+    var start = full_box(m, "stts", 0, 0);
+    put_32(m, low_32(t.durations.count));
+    for (var i: usize = 0; i < t.durations.count; i++) {
+        put_32(m, runs[i].samples);
+        put_32(m, runs[i].ticks);
+    }
+    end(m, start);
+
+    if video && t.sample_count != 0 {
+        start = full_box(m, "stss", 0, 0);
+        put_32(m, t.key_count);
+        for (var i: usize = 0; i < t.sizes.count; i++) {
+            if sizes[i] >> 31 == 0 {
+                put_32(m, low_32(i) + 1);
+            }
+        }
+        end(m, start);
+    }
+
+    start = full_box(m, "stsc", 0, 0);
+    var count_at = m.out.count;
+    var entries: u32 = 0;
+    put_32(m, 0);
+    for (var i: usize = 0; i < t.chunks.count; i++) {
+        if i == 0 || chunks[i].samples != chunks[i - 1].samples {
+            put_32(m, low_32(i) + 1);
+            put_32(m, chunks[i].samples);
+            put_32(m, 1);
+            entries += 1;
+        }
+    }
+    patch_32(m, count_at, entries);
+    end(m, start);
+
+    start = full_box(m, "stsz", 0, 0);
+    put_32(m, 0);
+    put_32(m, low_32(t.sizes.count));
+    var entries_at = push(m, &m.out, t.sizes.count * 4);
+    if entries_at != null {
+        for (var i: usize = 0; i < t.sizes.count; i++) {
+            store_be32(entries_at + i * 4, sizes[i] & 0x7FFFFFFF);
+        }
+    }
+    end(m, start);
+
+    start = full_box(m, wide ? "co64" : "stco", 0, 0);
+    put_32(m, low_32(t.chunks.count));
+    // The media may follow this moov. Leave room for the offsets until its final size is known.
+    var offsets_at = m.out.count;
+    push(m, &m.out, t.chunks.count * (wide ? 8 : 4));
+    end(m, start);
+    return offsets_at;
+}
+
+// Says that `count` samples are in the one group of the track.
+[optimize(OptimizeMinSize)]
+fn put_group(m: Muxer*, count: u32): void {
+    var start = full_box(m, "sbgp", 0, 0);
+    put_bytes(m, "roll", 4);
+    put_32(m, 1);
+    put_32(m, count);
+    put_32(m, 1);
+    end(m, start);
+}
+
+// Opus needs 80 ms to sound right after a jump, which files have to say. Usual packets have 20 ms.
+[optimize(OptimizeMinSize)]
+fn put_roll(m: Muxer*, t: TrackState*): void {
+    var ticks: u32 = t.durations.count != 0 ? t.durations.data[0].ticks : 0;
+    var packets: u32 = ticks != 0 ? (3840 + ticks - 1) / ticks : 4;
+    var start = full_box(m, "sgpd", 1, 0);
+    put_bytes(m, "roll", 4);
+    put_32(m, 2); // Bytes in an entry
+    put_32(m, 1);
+    put_16(m, 0x10000 - packets);
+    end(m, start);
+    if t.sample_count != 0 {
+        put_group(m, t.sample_count);
+    }
+}
+
+[optimize(OptimizeMinSize)]
+fn is_opus(m: Muxer*, t: TrackState*): bool {
+    return t == &m.tracks[Track.Audio] && m.audio_codec == AudioCodec.Opus;
+}
+
+[optimize(OptimizeMinSize)]
+fn put_track(m: Muxer*, index: u32, wide: bool): usize {
+    var t = &m.tracks[index];
+    var video = index == Track.Video;
+
+    var trak = box(m, "trak");
+    var start = full_box(m, "tkhd", 1, 3); // enabled, in movie
+    put_zeros(m, 16);                       // Dates are left unset so equal input gives equal output.
+    put_32(m, t.id);
+    put_32(m, 0);
+    put_64(m, movie_time(m, t));
+    put_zeros(m, 8);
+    put_16(m, 0); // layer
+    put_16(m, 0); // alternate_group
+    put_16(m, video ? 0 : 0x100);
+    put_16(m, 0);
+    put_matrix(m);
+    put_32(m, video ? m.width << 16 : 0);
+    put_32(m, video ? m.height << 16 : 0);
+    end(m, start);
+
+    var skipped = pre_skip(m, t);
+    if skipped != 0 {
+        var edts = box(m, "edts");
+        start = full_box(m, "elst", 1, 0);
+        put_32(m, 1);
+        put_64(m, movie_time(m, t)); // 0 in a fragmented file, which means all of it
+        put_64(m, skipped);
+        put_32(m, 0x10000);
+        end(m, start);
+        end(m, edts);
+    }
+
+    var mdia = box(m, "mdia");
+    start = full_box(m, "mdhd", 1, 0);
+    put_zeros(m, 16);
+    put_32(m, t.timescale);
+    put_64(m, t.ticks);
+    put_16(m, 0x55C4); // "und"
+    put_16(m, 0);
+    end(m, start);
+
+    start = full_box(m, "hdlr", 0, 0);
+    put_32(m, 0);
+    put_bytes(m, video ? "vide" : "soun", 4);
+    put_zeros(m, 12);
+    put_bytes(m, video ? "VideoHandler" : "SoundHandler", 13);
+    end(m, start);
+
+    var minf = box(m, "minf");
+    start = video ? full_box(m, "vmhd", 0, 1) : full_box(m, "smhd", 0, 0);
+    put_zeros(m, video ? 8 : 4);
+    end(m, start);
+
+    var dinf = box(m, "dinf");
+    var dref = full_box(m, "dref", 0, 0);
+    put_32(m, 1);
+    end(m, full_box(m, "url ", 0, 1)); // media is in this file
+    end(m, dref);
+    end(m, dinf);
+
+    var stbl = box(m, "stbl");
+    start = full_box(m, "stsd", 0, 0);
+    put_32(m, 1);
+    if video {
+        put_video_entry(m);
+    } else {
+        put_audio_entry(m);
+    }
+    end(m, start);
+    var offsets_at = put_sample_tables(m, t, video, wide);
+    if is_opus(m, t) {
+        put_roll(m, t);
+    }
+    end(m, stbl);
+    end(m, minf);
+    end(m, mdia);
+    end(m, trak);
+    return offsets_at;
+}
+
+[optimize(OptimizeMinSize)]
+fn put_moov(m: Muxer*, media_start: u64, wide: bool, fragmented: bool): void {
+    var duration: u64 = 0;
+    for (var i: u32 = 0; i < Track.Count; i++) {
+        if m.tracks[i].enabled != 0 && movie_time(m, &m.tracks[i]) > duration {
+            duration = movie_time(m, &m.tracks[i]);
+        }
+    }
+
+    var moov = box(m, "moov");
+    var mvhd = full_box(m, "mvhd", 1, 0);
+    put_zeros(m, 16);
+    put_32(m, MovieTimescale);
+    put_64(m, duration);
+    put_32(m, 0x10000); // rate
+    put_16(m, 0x100);   // volume
+    put_zeros(m, 10);
+    put_matrix(m);
+    put_zeros(m, 24);
+    put_32(m, Track.Count + 1); // next_track_ID
+    end(m, mvhd);
+
+    var offsets_at: usize[2] = {0, 0}; // Track.Count
+    for (var i: u32 = 0; i < Track.Count; i++) {
+        // Firefox cannot seek in a file with a track that is empty.
+        if m.tracks[i].enabled != 0 && (fragmented || m.tracks[i].sample_count != 0) {
+            offsets_at[i] = put_track(m, i, wide);
+        }
+    }
+    if fragmented {
+        var mvex = box(m, "mvex");
+        for (var i: u32 = 0; i < Track.Count; i++) {
+            if m.tracks[i].enabled != 0 {
+                var trex = full_box(m, "trex", 0, 0);
+                put_32(m, m.tracks[i].id);
+                put_32(m, 1);
+                put_zeros(m, 12);
+                end(m, trex);
+            }
+        }
+        end(m, mvex);
+    }
+    end(m, moov);
+    if fragmented || m.failed != 0 { return; }
+    // With fast start the mdat header immediately follows moov. For a seekable file the media is already in place.
+    var base: u64 = media_start == 0 ? convert(u64, m.out.count) + 16 : media_start;
+    for (var i: u32 = 0; i < Track.Count; i++) {
+        if offsets_at[i] == 0 { continue; }
+        var chunks = &m.tracks[i].chunks;
+        var next = m.out.data + offsets_at[i];
+        for (var j: usize = 0; j < chunks.count; j++) {
+            var offset = base + chunks.data[j].offset;
+            if wide {
+                store_be32(next, convert(u32, offset >> 32));
+                next = next + 4;
+            }
+            store_be32(next, low_32(offset));
+            next = next + 4;
+        }
+    }
+}
+
+[optimize(OptimizeMinSize)]
+fn put_mdat_header(m: Muxer*, media_bytes: u64): void {
+    put_32(m, 1); // size is in the 64-bit field
+    put_bytes(m, "mdat", 4);
+    put_64(m, media_bytes + 16);
+}
+
+// Each of the functions below builds headers readable through hme_muxer_output and returns their size.
+//
+// hme_muxer_faststart: everything that precedes the media (ftyp, moov, mdat header). The media
+//   bytes of all samples follow in the order they were added.
+// hme_muxer_begin / hme_muxer_end: for seekable files. begin is written first, then the media,
+//   then end; finally hme_muxer_mdat_size patches the 8 big-endian bytes at MdatSizeOffset.
+// hme_muxer_init_segment / hme_muxer_fragment: fragmented MP4 for forward-only streams. The media
+//   of a fragment follows its header, all video samples first and then all audio samples.
+[optimize(OptimizeMinSize)]
+export fn hme_muxer_faststart(m: Muxer*): i32 {
+    if m.tracks[Track.Video].enabled == 0 {
+        return Status.ErrorArgument;
+    }
+    // Only a file near the 32-bit limit needs a second pass to widen the chunk offsets.
+    var wide = false;
+    loop {
+        m.out.count = 0;
+        put_ftyp(m, false);
+        put_moov(m, 0, wide, false);
+        put_mdat_header(m, m.media_bytes);
+        if wide || m.out.count + m.media_bytes <= 0xFFFFFFFF - (1 << 20) { break; }
+        wide = true;
+    }
+    return finish(m);
+}
+
+[optimize(OptimizeMinSize)]
+fn hme_muxer_begin(m: Muxer*): i32 {
+    m.out.count = 0;
+    put_ftyp(m, false);
+    put_mdat_header(m, 0);
+    return finish(m);
+}
+
+[optimize(OptimizeMinSize)]
+fn hme_muxer_end(m: Muxer*): i32 {
+    if m.tracks[Track.Video].enabled == 0 {
+        return Status.ErrorArgument;
+    }
+    var media_start: u64 = MdatSizeOffset + 8;
+    m.out.count = 0;
+    put_moov(m, media_start, media_start + m.media_bytes > 0xFFFFFFFF, false);
+    return finish(m);
+}
+
+[optimize(OptimizeMinSize)]
+fn hme_muxer_mdat_size(m: Muxer*): u64 {
+    return m.media_bytes + 16;
+}
+
+[optimize(OptimizeMinSize)]
+export fn hme_muxer_init_segment(m: Muxer*): i32 {
+    if m.tracks[Track.Video].enabled == 0 {
+        return Status.ErrorArgument;
+    }
+    // The header must describe empty tracks even though samples may already be waiting.
+    var empty: Muxer;
+    copy(&empty, m, sizeof(Muxer));
+    for (var i: u32 = 0; i < Track.Count; i++) {
+        var t = &empty.tracks[i];
+        t.sample_count = 0;
+        t.key_count = 0;
+        t.ticks = 0;
+        t.sizes.count = 0;
+        t.durations.count = 0;
+        t.chunks.count = 0;
+    }
+    empty.out.count = 0;
+    put_ftyp(&empty, true);
+    put_moov(&empty, 0, false, true);
+    m.out = empty.out;
+    m.failed |= empty.failed;
+    return finish(m);
+}
+
+[optimize(OptimizeMinSize)]
+export fn hme_muxer_fragment(m: Muxer*): i32 {
+    var offset_at: usize[2] = {0, 0}; // Track.Count
+    var total: u64 = 0;
+    m.out.count = 0;
+
+    var moof = box(m, "moof");
+    var mfhd = full_box(m, "mfhd", 0, 0);
+    m.sequence += 1;
+    put_32(m, m.sequence);
+    end(m, mfhd);
+    for (var i: u32 = 0; i < Track.Count; i++) {
+        var t = &m.tracks[i];
+        if t.enabled == 0 || t.sample_count == 0 {
+            continue;
+        }
+        var traf = box(m, "traf");
+        var start = full_box(m, "tfhd", 0, 0x20000); // default-base-is-moof
+        put_32(m, t.id);
+        end(m, start);
+        start = full_box(m, "tfdt", 1, 0);
+        put_64(m, t.base_ticks);
+        end(m, start);
+
+        // data-offset, sample-duration, sample-size, sample-flags
+        start = full_box(m, "trun", 0, 0x1 | 0x100 | 0x200 | 0x400);
+        put_32(m, t.sample_count);
+        offset_at[i] = m.out.count;
+        put_32(m, 0);
+        var run = t.durations.data;
+        var sizes = t.sizes.data;
+        var used: u32 = 0;
+        for (var s: u32 = 0; s < t.sample_count; s++) {
+            while used == run.samples {
+                run = run + 1;
+                used = 0;
+            }
+            used += 1;
+            put_32(m, run.ticks);
+            put_32(m, sizes[s] & 0x7FFFFFFF);
+            put_32(m, sizes[s] >> 31 != 0 ? 0x1010000 : 0x2000000); // depends on others and not sync, or independent
+        }
+        end(m, start);
+        if is_opus(m, t) {
+            put_group(m, t.sample_count);
+        }
+        end(m, traf);
+    }
+    end(m, moof);
+
+    var offset: u64 = m.out.count + 16;
+    for (var i: u32 = 0; i < Track.Count; i++) {
+        var t = &m.tracks[i];
+        if offset_at[i] != 0 {
+            patch_32(m, offset_at[i], low_32(offset));
+        }
+        offset += t.bytes;
+        total += t.bytes;
+        t.base_ticks = t.ticks;
+        t.bytes = 0;
+        t.sample_count = 0;
+        t.key_count = 0;
+        t.sizes.count = 0;
+        t.durations.count = 0;
+        t.chunks.count = 0;
+    }
+    m.last_track = -1;
+    put_mdat_header(m, total);
+    if offset > 0x7FFFFFFF {
+        return Status.ErrorArgument;
+    }
+    return finish(m);
+}
+
+[optimize(OptimizeMinSize)]
+export fn hme_muxer_output(m: Muxer*): u8* {
+    return m.out.data;
+}

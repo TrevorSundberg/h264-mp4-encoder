@@ -1,0 +1,39 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The entry of the shared converter worker (gpu.tower starts it, in Chromium): the worker script instantiates the
+// glue module of its first message there and calls hme_converter_receive with that message and every later one, in
+// order. The encoding workers run the core module instead (src/api/worker_unit.tower), which has no converters.
+import tower;
+import library.js;
+import library.js.node;
+import .api.js_helpers;
+import converters;
+
+struct ConverterThread {
+    started: bool;
+    /** parentPort in Node, the worker's global scope in a browser. */
+    port: JsValue;
+}
+
+fn new_converter_thread(): ConverterThread* {
+    var thread = alloc(ConverterThread, 1);
+    *thread = default;
+    return thread;
+}
+
+fn converter_thread(): ConverterThread* { return comptime(new_converter_thread()); }
+
+// Every message of the converter worker, in order; `exports_handle` (this instance's exports) is not needed here.
+export fn hme_converter_receive(request_handle: u32, exports_handle: u32): u32 {
+    var thread = converter_thread();
+    if !thread.started {
+        thread.started = true;
+        var threads = js_node_builtin("node:worker_threads");
+        var parent = get_optional(threads, "parentPort");
+        js_exception();
+        thread.port = parent.truthy() ? parent.keep() : js_global_this();
+    }
+    converters_receive(js_value(request_handle), thread.port);
+    js_exception();
+    return js_undefined().handle;
+}

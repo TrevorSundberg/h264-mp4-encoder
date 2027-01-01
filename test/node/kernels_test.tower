@@ -1,0 +1,71 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Runs the native tests, built as WASI programs: build/kernels.wasm compares every SIMD kernel with the plain
+// code it replaces, build/inter.wasm does so for the motion search and the decisions of a macroblock,
+// build/stress.wasm and audio.wasm look for overflows and uninitialized reads in the whole
+// library, and build/muxer_hashes.wasm checks the muxer against recorded hashes. Each runs in a Node process of
+// its own, under Node's WASI: this module started with `--wasi PROGRAM` is that process.
+import tower;
+import library.js;
+import library.js.node;
+import library.js_async;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.package;
+
+fn run(name: u8*): JsValue {
+    var path = js_node_builtin("node:path");
+    var wasm = path.call3("join", repository(), js_literal("build"), fmt("{}.wasm").s(name).js());
+    assert_ok_with(js_node_builtin("node:fs").call1("existsSync", wasm).truthy(),
+        fmt("There is no build/{}.wasm. Run `npm run build:native` first.").s(name).js());
+    var process = js_global("process");
+    var arguments = js_array();
+    arguments.push(js_literal("--no-warnings"));
+    // The V8 of Node 20 (11.3) crashes in concurrent marking after a WASI program that grows its memory as often as
+    // stress.wasm does, when another wasm memory of a few MB lives in the process, as this module's does. Without
+    // concurrent marking it does not; the V8 of Node 22 does not crash.
+    if process.get("versions").get("v8").call1("startsWith", js_literal("11.")).truthy() {
+        arguments.push(js_literal("--no-concurrent-marking"));
+    }
+    arguments.push(test_launcher());
+    arguments.push(test_build_path("node/kernels_test.wasm"));
+    arguments.push(js_literal("--wasi"));
+    arguments.push(wasm);
+    var result = js_node_builtin("node:child_process").call3("spawnSync", process.get("execPath"), arguments, js_parse('{ encoding: "utf8" }')).must();
+    assert_equal(result.get("stderr"), js_literal(""), js_undefined());
+    assert_equal(result.get("status"), js_int(0), result.get("stdout"));
+    return result.get("stdout");
+}
+
+fn kernels(t: Test*): void { assert_equal(run("kernels"), js_literal("all kernels match\n"), js_undefined()); }
+fn inter(t: Test*): void { assert_equal(run("inter"), js_literal("all motion functions match\n"), js_undefined()); }
+fn stress(t: Test*): void { assert_equal(run("stress"), js_literal("stress passed\n"), js_undefined()); }
+fn audio(t: Test*): void { assert_equal(run("audio"), js_literal("audio passed\n"), js_undefined()); }
+fn muxer(t: Test*): void { assert_equal(run("muxer_hashes"), js_literal("muxer hashes passed\n"), js_undefined()); }
+
+fn register(): void {
+    test("SIMD kernels match the plain kernels", kernels, 0);
+    test("SIMD motion search and decisions match the plain path", inter, 0);
+    test("hostile sizes, pixels and allocation failures", stress, 0);
+    test("hostile sounds and allocation failures", audio, 0);
+    test("the muxer writes the recorded bytes", muxer, 0);
+}
+
+// The WASI host: instantiates the program with Node's WASI and gives its exit code.
+fn wasi_host(context: usize, unused: JsValue): JsValue {
+    var program = test_argv().at(1);
+    var options = js_parse('{ version: "preview1", args: ["test"], returnOnExit: true }');
+    var wasi = js_node_builtin("node:wasi").get("WASI").construct(&options, 1).must();
+    var bytes = js_node_builtin("node:fs").call1("readFileSync", program).must();
+    var instance = wait(js_global("WebAssembly").call2("instantiate", bytes, wasi.call0("getImportObject"))).get("instance");
+    return wasi.call1("start", instance).must();
+}
+
+export fn test_main(host: u32): u32 {
+    if js_value(host).get("argv").at(0).equals("--wasi") {
+        test_set_host(js_value(host));
+        return js_async(wasi_host, 0).handle;
+    }
+    return run_test_file(host, register);
+}

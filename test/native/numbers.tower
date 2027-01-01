@@ -1,0 +1,376 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The number reading and writing of the command line encoder (library.number_scan and library.fixed_decimal) against
+// the C library of wasi-libc, whose strtoul, strtod and printf are musl's:
+//   strtoul(text, NULL, 10) and strtod(text, NULL) of a corpus of edge cases, numbers of every form (signs, spaces,
+//   junk after them, exponents, hexadecimal floats, hundreds of digits, inf and nan in any case) and the exact
+//   halfway points between neighbouring doubles, with numbers just below and just above them;
+//   printf("%.*f") of edge values and random doubles with 0 to 40 digits after the point, and more.
+// The text that a C program prints for each ("%08lx %016llx\n" with the bits of the double, and "%.*f\n") is
+// hashed (FNV-1a, 64 bits), and the hashes must equal those that were recorded once from a C program with
+// wasi-libc, which got the inputs that PrintCorpus prints.
+// It prints "numbers passed", or the hashes that differ and exits with 1.
+import tower;
+import library.platform;
+import library.decimal_text;
+import library.number_scan;
+import library.fixed_decimal;
+
+extern fn guest_exit(status: i32): void;
+
+var PrintCorpus: u32 = 0;   // to record again: 1 prints the strings for strtoul/strtod, 2 the printf cases
+var ScanHash: u64 = 585953833872809173;     // of the C library's output for the strings
+var FixedHash: u64 = 16735148284597004189;  // of the C library's output for the printf cases
+
+fn write_text(text: u8*, length: usize): void { platform_write(1, text, length); }
+
+fn write_zero_terminated(text: u8*): void {
+    var length: usize = 0;
+    while text[length] != 0 { length += 1; }
+    write_text(text, length);
+}
+
+// FNV-1a over everything a case prints.
+struct NumbersHash { value: u64; }
+
+fn NumbersHash_add(h: NumbersHash*, text: u8*, length: usize): void {
+    for (var i: usize = 0; i < length; i++) {
+        h.value = (h.value ^ convert(u64, text[i])) * 1099511628211;
+    }
+}
+
+fn hex_digits(out: u8*, value: u64, digits: u32): void {
+    for (var i: u32 = 0; i < digits; i++) {
+        var nibble = convert(u8, (value >> (4 * (digits - 1 - i))) & 15);
+        out[i] = nibble < 10 ? b'0' + nibble : b'a' + nibble - 10;
+    }
+}
+
+// xorshift64*: the same numbers on every target.
+struct NumbersRandom { state: u64; }
+
+fn NumbersRandom_next(r: NumbersRandom*): u64 {
+    r.state ^= r.state >> 12;
+    r.state ^= r.state << 25;
+    r.state ^= r.state >> 27;
+    return r.state * 2685821657736338717;
+}
+
+fn NumbersRandom_below(r: NumbersRandom*, count: u64): u64 { return (r.next() >> 11) % count; }
+
+// A text being built, at most 2000 bytes, always zero-terminated.
+struct NumbersText { bytes: u8[2048]; length: usize; }
+
+fn NumbersText_clear(t: NumbersText*): void {
+    t.length = 0;
+    t.bytes[0] = 0;
+}
+
+fn NumbersText_add(t: NumbersText*, byte: u8): void {
+    if t.length < 2000 {
+        t.bytes[t.length] = byte;
+        t.length += 1;
+        t.bytes[t.length] = 0;
+    }
+}
+
+fn NumbersText_add_text(t: NumbersText*, text: u8*): void {
+    for (var i: usize = 0; text[i] != 0; i++) { t.add(text[i]); }
+}
+
+fn NumbersText_add_unsigned(t: NumbersText*, value: u64): void {
+    var digits: u8[24] = default;
+    var count = decimal_unsigned(&digits[0], value);
+    for (var i: usize = 0; i < count; i++) { t.add(digits[i]); }
+}
+
+fn NumbersText_add_signed(t: NumbersText*, value: i64): void {
+    if value < 0 {
+        t.add(b'-');
+        t.add_unsigned(convert(u64, 0 - value));
+    } else {
+        t.add_unsigned(convert(u64, value));
+    }
+}
+
+struct Numbers {
+    random: NumbersRandom;      // for the strings
+    values: NumbersRandom;      // for the printf cases, so that each half can be printed alone
+    scan: NumbersHash;
+    fixed: NumbersHash;
+    text: NumbersText;
+    output: u8[1500];
+}
+
+// One string for strtoul and strtod: printed to record again, or read and hashed as C prints the results.
+fn Numbers_scan_case(n: Numbers*, text: u8*): void {
+    if PrintCorpus == 1 {
+        write_zero_terminated(text);
+        write_text("\n", 1);
+        return;
+    }
+    var line: u8[26] = default;
+    hex_digits(&line[0], convert(u64, scan_unsigned_long(text)), 8);
+    line[8] = b' ';
+    hex_digits(&line[9], bits(u64, scan_double(text)), 16);
+    line[25] = b'\n';
+    n.scan.add(&line[0], 26);
+}
+
+fn Numbers_scan_text(n: Numbers*): void { n.scan_case(&n.text.bytes[0]); }
+
+// One printf("%.*f") case: printed to record again (the value's bits and the digit count), or formatted and hashed.
+fn Numbers_fixed_case(n: Numbers*, value_bits: u64, decimals: u32): void {
+    if PrintCorpus == 2 {
+        var line: u8[40] = default;
+        hex_digits(&line[0], value_bits, 16);
+        line[16] = b' ';
+        var count = decimal_unsigned(&line[17], convert(u64, decimals));
+        line[17 + count] = b'\n';
+        write_text(&line[0], 18 + count);
+        return;
+    }
+    var length = format_fixed(bits(f64, value_bits), decimals, &n.output[0]);
+    n.output[length] = b'\n';
+    n.fixed.add(&n.output[0], length + 1);
+}
+
+var NumbersEdgeTexts: u8*[88] = {"", "-", "+", " ", "0", "-0", "+0", "4294967295", "4294967296", "-1", "-4294967295",
+    "-4294967296", "18446744073709551615", "18446744073709551616", "99999999999999999999999", "0x10", "123abc",
+    "  \t 42", "007", "-007x", "1.7976931348623157e308", "1.7976931348623158e308", "1.7976931348623159e308",
+    "2.2250738585072011e-308", "2.2250738585072014e-308", "4.9406564584124654e-324", "2.4703282292062327e-324",
+    "2.4703282292062328e-324", "1e-400", "1e400", "-1e400", "inf", "-Infinity", "INF", "infinite", "infx", "nan",
+    "NaN(abc)", "-nan", "nan(", "na", "n", "0x1p-1074", "0x1p-1075", "0x1.8p-1075", "0x1.fffffffffffffp1023",
+    "0x1.fffffffffffff8p1023", "0x1.fffffffffffff7p1023", "0x", "0x.8p1", "0X1P3", "0x1p", "0x1p+", "-0x10.8",
+    "0x123456789abcdef012345p-20", "0x0.000000000000000000001p0", ".5", "5.", ".", "e5", "1e", "1e+", "1e+5x", "1.5e-5",
+    "29.97", "30", "60", "0.1", "1e-300", "1e300", "-0.0", "-.0e0", "123456789012345678901234567890",
+    "0.000000000000000000000000000001", "1e1000000000000", "1e-1000000000000", "9007199254740993", "9007199254740992.5",
+    "9007199254740993.0000000000000000000001", "\t\t 12", "+-3", "- 3", "0x+1", "1e99999", "1e-99999", "0e99999",
+    "nan(_09azAZ)", "INFINITY!"};
+
+fn Numbers_edges(n: Numbers*): void {
+    for (var i: usize = 0; i < countof(NumbersEdgeTexts); i++) { n.scan_case(NumbersEdgeTexts[i]); }
+}
+
+// Decimal digits, least significant first.
+struct NumbersBig { digits: u8[1200]; count: usize; }
+
+fn NumbersBig_set(b: NumbersBig*, value: u64): void {
+    b.count = 0;
+    var v = value;
+    loop {
+        b.digits[b.count] = convert(u8, v % 10);
+        b.count += 1;
+        v /= 10;
+        if v == 0 { break; }
+    }
+}
+
+fn NumbersBig_multiply(b: NumbersBig*, factor: u32): void {
+    var carry: u32 = 0;
+    for (var i: usize = 0; i < b.count; i++) {
+        var product = convert(u32, b.digits[i]) * factor + carry;
+        b.digits[i] = convert(u8, product % 10);
+        carry = product / 10;
+    }
+    while carry != 0 {
+        b.digits[b.count] = convert(u8, carry % 10);
+        b.count += 1;
+        carry /= 10;
+    }
+}
+
+// The exact decimal text of the point halfway between the double of these bits and the next one up, then the same
+// with a digit more that makes it a little smaller and a little larger.
+fn Numbers_halfway(n: Numbers*, value_bits: u64, negative: bool): void {
+    var exponent = convert(i64, (value_bits >> 52) & 2047);
+    if exponent == 0 || exponent >= 2046 { return; }
+    var big: NumbersBig = default;
+    big.set((((value_bits & 4503599627370495) | 4503599627370496) << 1) | 1);
+    var power = exponent - 1076;    // the halfway point is big * 2^power
+    var t = &n.text;
+    t.clear();
+    if negative { t.add(b'-'); }
+    if power >= 0 {
+        for (var i: i64 = 0; i < power; i++) { big.multiply(2); }
+        for (var i = big.count; i > 0; i--) { t.add(b'0' + big.digits[i - 1]); }
+        n.scan_text();
+        var length = t.length;
+        t.add_text(".00000000000000000001");
+        n.scan_text();
+        t.length = length;
+        t.bytes[length] = 0;
+        if t.bytes[length - 1] != b'0' {
+            t.bytes[length - 1] -= 1;
+            t.add_text(".99999999999999999999");
+            n.scan_text();
+        }
+        return;
+    }
+    var fraction = convert(usize, 0 - power);
+    for (var i: usize = 0; i < fraction; i++) { big.multiply(5); }
+    // big / 10^fraction: digits above the point, then the point, then fraction digits (zeros first if needed).
+    if big.count <= fraction {
+        t.add(b'0');
+    } else {
+        for (var i = big.count; i > fraction; i--) { t.add(b'0' + big.digits[i - 1]); }
+    }
+    t.add(b'.');
+    for (var i = fraction; i > 0; i--) { t.add(i - 1 < big.count ? b'0' + big.digits[i - 1] : b'0'); }
+    n.scan_text();
+    var length = t.length;
+    t.add(b'1');                                 // a little more than halfway
+    n.scan_text();
+    t.length = length;
+    t.bytes[length - 1] = b'4';                  // the last digit is 5: a little less than halfway
+    t.bytes[length] = b'9';
+    t.length = length + 1;
+    t.bytes[t.length] = 0;
+    n.scan_text();
+}
+
+fn numbers_pick(text: u8*, index: u64): u8 { return text[convert(usize, index)]; }
+
+fn Numbers_random_digits(n: Numbers*, count: u64): void {
+    for (var i: u64 = 0; i < count; i++) { n.text.add(b'0' + convert(u8, n.random.below(10))); }
+}
+
+fn Numbers_random_scan(n: Numbers*): void {
+    var r = &n.random;
+    var t = &n.text;
+    var prefixes: u8*[6] = {" ", "\t", "  ", "+", "-", ""};
+    var suffixes: u8*[6] = {"", "x", " ", "5", ".5", "e"};
+    var words: u8*[8] = {"inf", "INF", "Infinity", "infinitY", "nan", "NAN", "nan(1)", "nAn(x y)"};
+    t.clear();
+    var kind = r.below(8);
+    if kind == 0 {
+        if r.below(3) == 0 { t.add(b'-'); }
+        t.add_unsigned(r.next() >> convert(u64, 24 + r.below(40)));
+    } else if kind == 1 {
+        t.add_text(prefixes[r.below(6)]);
+        t.add_unsigned(r.below(1000000000000));
+        t.add_text(suffixes[r.below(6)]);
+    } else if kind == 2 {
+        // Up to 21 significant digits with a point somewhere and maybe an exponent.
+        if r.below(4) == 0 { t.add(b'-'); }
+        var digits = 1 + r.below(21);
+        var point = r.below(digits + 1);
+        for (var i: u64 = 0; i < digits; i++) {
+            if i == point { t.add(b'.'); }
+            t.add(b'0' + convert(u8, r.below(10)));
+        }
+        if r.below(2) == 0 {
+            t.add(r.below(2) == 0 ? b'e' : b'E');
+            t.add_signed(convert(i64, r.below(700)) - 350);
+        }
+    } else if kind == 3 {
+        // Hexadecimal floats.
+        t.add_text(r.below(2) == 0 ? "0x" : "-0X");
+        var digits = 1 + r.below(16);
+        for (var i: u64 = 0; i < digits; i++) { t.add(numbers_pick("0123456789abcdefABCDEF", r.below(22))); }
+        if r.below(2) == 0 {
+            t.add(b'.');
+            var after = r.below(14);
+            for (var i: u64 = 0; i < after; i++) { t.add(numbers_pick("0123456789abcdef", r.below(16))); }
+        }
+        if r.below(4) != 0 {
+            t.add(b'p');
+            t.add_signed(convert(i64, r.below(2300)) - 1150);
+        }
+    } else if kind == 4 {
+        // Long digit strings: 20 to 800 digits with a point and an exponent.
+        var digits = 20 + r.below(781);
+        n.random_digits(r.below(digits));
+        t.add(b'.');
+        n.random_digits(digits - r.below(digits));
+        t.add(b'e');
+        t.add_signed(convert(i64, r.below(1300)) - 650);
+    } else if kind == 5 {
+        t.add_text(prefixes[r.below(6)]);
+        t.add_text(words[r.below(8)]);
+        t.add_text(suffixes[r.below(6)]);
+    } else if kind == 6 {
+        // Printable junk, digits and signs most of all.
+        var count = r.below(21);
+        for (var i: u64 = 0; i < count; i++) { t.add(numbers_pick("0123456789+-.eExXpPinfa ()\t", r.below(27))); }
+    } else {
+        // Around the smallest and the largest double.
+        if r.below(2) == 0 {
+            t.add_text("4.940656458412465");
+            n.random_digits(1 + r.below(30));
+            t.add_text("e-324");
+        } else {
+            t.add_text("1.79769313486231");
+            n.random_digits(1 + r.below(30));
+            t.add_text("e308");
+        }
+    }
+    n.scan_text();
+}
+
+var NumbersEdgeValues: f64[34] = {0.0, -0.0, 0.5, 1.5, 2.5, 3.5, -0.5, -2.5, 0.125, 0.375, 0.625, 1e21, 1e22,
+    1.2345678901234568e29, 5e-324, 2.2250738585072014e-308, 1.7976931348623157e308, 0.1, 0.2, 0.3, 0.3333333333333333,
+    0.6666666666666666, 29.97, 59.94, 1e-7, 9.5, 99.5, 0.05, 0.15, 0.25, 0.35, 999999.9999995, 4294967295.5, 1e-300};
+
+fn Numbers_fixed_cases(n: Numbers*): void {
+    for (var i: usize = 0; i < countof(NumbersEdgeValues); i++) {
+        var value_bits = bits(u64, NumbersEdgeValues[i]);
+        for (var decimals: u32 = 0; decimals <= 20; decimals++) { n.fixed_case(value_bits, decimals); }
+        n.fixed_case(value_bits, 30);
+        n.fixed_case(value_bits, 40);
+    }
+    var specials: u64[5] = {9221120237041090560, 18444492273895866368, 9218868437227405312, 18442240474082181120,
+                            9221120237041090561};   // nan, -nan, inf, -inf, a nan with a payload
+    for (var i: usize = 0; i < 5; i++) {
+        n.fixed_case(specials[i], 0);
+        n.fixed_case(specials[i], 6);
+    }
+    n.fixed_case(1, 1074);                          // all the digits of the smallest double
+    n.fixed_case(bits(u64, 0.1), 60);
+    n.fixed_case(bits(u64, 1.7976931348623157e308), 5);
+    for (var i: u32 = 0; i < 2000; i++) {
+        var value_bits = n.values.next();
+        if i % 4 == 0 {
+            // Values of a usual size: an exponent from 2^-40 to 2^40.
+            value_bits = (value_bits & 9227875636482146303) | (convert(u64, 983 + n.values.below(80)) << 52);
+        }
+        n.fixed_case(value_bits, convert(u32, n.values.below(26)));
+    }
+}
+
+var numbers: Numbers = default;
+numbers.random.state = 88172645463325252;
+numbers.values.state = 2463534242;
+numbers.scan.value = 14695981039346656037;
+numbers.fixed.value = 14695981039346656037;
+if PrintCorpus != 2 {
+    numbers.edges();
+    for (var i: u32 = 0; i < 300; i++) {
+        var value_bits = numbers.random.next() & 9223372036854775807;
+        numbers.halfway(value_bits, i % 5 == 0);
+    }
+    for (var i: u32 = 0; i < 3000; i++) { numbers.random_scan(); }
+}
+if PrintCorpus != 1 {
+    numbers.fixed_cases();
+}
+if PrintCorpus == 0 {
+    var failures: u32 = 0;
+    var digits: u8[24] = default;
+    if numbers.scan.value != ScanHash {
+        write_zero_terminated("strtoul/strtod hash ");
+        write_text(&digits[0], decimal_unsigned(&digits[0], numbers.scan.value));
+        write_zero_terminated(" differs\n");
+        failures += 1;
+    }
+    if numbers.fixed.value != FixedHash {
+        write_zero_terminated("printf hash ");
+        write_text(&digits[0], decimal_unsigned(&digits[0], numbers.fixed.value));
+        write_zero_terminated(" differs\n");
+        failures += 1;
+    }
+    if failures != 0 {
+        guest_exit(1);
+    }
+    write_zero_terminated("numbers passed\n");
+}

@@ -1,0 +1,9 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// runs: the number of skipped macroblocks before each one, and after the last one.
+import tower;
+import library.graphics.shader_modules;
+import shader_scan;
+
+[compute(256, 1, 1)]
+fn runs(invocation: ComputeInvocation): void { scan(RunsScan, invocation.local_index); }

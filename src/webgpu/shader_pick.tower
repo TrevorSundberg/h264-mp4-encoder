@@ -1,0 +1,53 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// pick: marks macroblocks that look cheaper without motion, judging by the pixels of the picture itself.
+import tower;
+import library.float_vectors;
+import library.vector_lanes;
+import library.vector_bits;
+import library.graphics.shader_modules;
+import shader_common;
+import shader_transform;
+import shader_whole;
+import shader_motion_common;
+
+[workgroup] var pick_sums: i32[4];
+
+[compute(64, 1, 1)]
+fn pick(invocation: ComputeInvocation): void {
+    var id = invocation.local_index;
+    var group = group_of(invocation.workgroup_id, MOVING, COLUMNS);
+    var mb = group.y * COLUMNS + group.x;
+    var luma_at = group.y * 16 * LUMA + group.x * 4;
+    var has_left = group.x > 0;
+    var has_top = group.y > 0;
+    var step = (group.x + group.y + CHAIN - frame.low) % CHAIN;
+    if step == CHAIN - 1 { return; } // Never intra, to end the chains.
+    source[id] = picture[luma_at + id / 4 * LUMA + id % 4];
+    if id < 17 && has_top && (id > 0 || has_left) {
+        var x = group.x * 16 + id - 1;
+        edges[16 + id] = bits(i32, (picture[(group.y * 16 - 1) * LUMA + x / 4] >> (x % 4 * 8)) & 255);
+    }
+    if id < 16 && has_left { edges[15 - id] = bits(i32, picture[luma_at + id * LUMA - 1] >> 24); }
+    workgroup_barrier();
+    if id < 2 { sum_edges(InPick, id, has_left, has_top); }
+    workgroup_barrier();
+    var is_possible: bool[4] = {has_top, has_left, true, has_left && has_top};
+    var p: u32_2 = {id % 4, id / 4 % 4};
+    if is_possible[id / 16] { atomic_add(&pick_sums[id / 16], satd(subtract(source_block(p), predict_16(InPick, id / 16, p)))); }
+    workgroup_barrier();
+    if id == 0 {
+        var least: i32 = 1 << 30;
+        for (var i: u32 = 0; i < 4; i++) { if is_possible[i] { least = min(least, atomic_load(&pick_sums[i])); } }
+        var v = unpack_vector(search[COUNT * 2 + mb]);
+        var i = v - unpack_vector(search[COUNT + mb]) + 3;
+        var place = bits(u32, i.y * 8 + i.x);
+        var inter = bits(i32, (costs[mb * 32 + place / 2] >> (place % 2 * 16)) & 0xffff);
+        // What is left after the prediction usually costs more than after motion.
+        if convert(f32, least) * 0.95 + frame.lambda * 6.0 < convert(f32, inter) {
+            for (var j: u32 = 0; j < 4; j++) { motion[mb * 4 + j] = NO_VECTOR; }
+            search[COUNT * 2 + mb] = 0; // Which is what it counts as for the vectors around it
+            atomic_store(&todo[TODO + step * PER_CHAIN + atomic_add(&todo[step * 4], 1)], mb);
+        }
+    }
+}

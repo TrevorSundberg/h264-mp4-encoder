@@ -1,0 +1,25 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// References to globals that may be missing. JavaScript throws a ReferenceError for an undeclared name, where a
+// property of globalThis read through the bridge would only be undefined.
+import tower;
+import library.js;
+import .api.js_helpers;
+
+// globalThis[name], or a failed value with ReferenceError("<name> is not defined") pending when there
+// is no such global, as V8 and SpiderMonkey word it for a reference to an undeclared name.
+fn global_or_reference_error(name: u8*): JsValue {
+    if js_global_this().has(name) { return js_global(name); }
+    var text: Text = default;
+    defer text.dispose();
+    text.add(name);
+    text.add(" is not defined");
+    return js_throw(text.error(JsErrorKind.ReferenceError));
+}
+
+// `new name(arguments...)` for a global that may be missing.
+fn construct_global(name: u8*, arguments: JsValue*, count: usize): JsValue {
+    var constructor = global_or_reference_error(name);
+    if constructor.failed() { return constructor; }
+    return constructor.construct(arguments, count);
+}

@@ -1,0 +1,235 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import library.js_async;
+import library.js.values;
+import helpers;
+import gpu_helpers;
+
+// Runs in the workers that encode_on_gpu (page/gpu_page.tower) starts, before the library's worker
+// script. By their clocks, reading a canvas takes the next of `copyTimes`, or the last one.
+// `patience` is how many frames of 640x360 WebGL2 has to convert before WebGPU is asked for (the page
+// puts it into the library's source). Every converted frame says which of the two it is from.
+// `change` (a name) runs first, inside the worker. With on_frame(converter, index, act), it can do
+// something right before a converter starts with a frame.
+
+var Converters: u8*[2] = {"webgl", "webgpu"};
+var WebGl: i32 = 0;
+var WebGpu: i32 = 1;
+
+// `act(this)`: done to the context or queue of a converter right before it starts with a frame.
+var GpuAct: type = function(void, JsValue);
+struct Act { converter: i32; index: i32; act: GpuAct; }
+
+struct GpuWorker {
+    now: JsValue;
+    ahead: f64;
+    last_read: f64;
+    copy_start: f64;
+    copy_finished: bool;
+    copy_times: JsValue;
+    post: JsValue;
+    started: JsValue;
+    acts: Act[8];
+    act_count: i32;
+    frames: i32[2];
+    device: JsValue;
+}
+var gpu_worker: GpuWorker = default;
+
+fn on_frame(converter: i32, index: i32, act: GpuAct): void {
+    gpu_worker.acts[gpu_worker.act_count] = {converter: converter, index: index, act: act};
+    gpu_worker.act_count++;
+}
+
+// The worker reads the clock before copyTo and again when its promise resolves.
+// Set the interval between those two reads exactly. A pause at either end of the
+// promise would otherwise count toward the simulated time. Between copies the
+// clock advances normally so the worker can still calibrate its encoder.
+fn patched_now(context: usize, unused: JsValue): JsValue {
+    var now = gpu_worker.now.invoke0().number();
+    if gpu_worker.copy_finished {
+        gpu_worker.copy_finished = false;
+        var times = gpu_worker.copy_times;
+        var taken = times.length() > 1 ? times.call0("shift") : times.at(0);
+        gpu_worker.last_read = gpu_worker.copy_start + taken.number();
+        gpu_worker.ahead = gpu_worker.last_read - now;
+    } else {
+        gpu_worker.last_read = now + gpu_worker.ahead;
+    }
+    return js_number(gpu_worker.last_read);
+}
+
+fn copied(context: usize, layout: JsValue): JsValue {
+    gpu_worker.copy_finished = true;
+    return layout;
+}
+fn timed_copy(context: usize, trap: JsValue): JsValue {
+    // Each worker processes its frames in order, one copy at a time.
+    gpu_worker.copy_start = gpu_worker.last_read;
+    return apply_original(trap).then(copied, null, 0);
+}
+
+// self.postMessage = (message, transfer) =>
+//   post(message.type === "converted" ? { ...message, by: started.shift() } : message, transfer);
+fn post_with_origin(context: usize, arguments: JsValue): JsValue {
+    var message = arguments.at(0);
+    if message.get("type").equals("converted") {
+        message = js_object().assign(message).with("by", gpu_worker.started.call0("shift"));
+    }
+    var parts: JsValue[2] = {message, arguments.at(1)};
+    return gpu_worker.post.invoke(&parts[0], 2);
+}
+
+// The first steps of each converter: texSubImage2D for WebGL2, copyExternalImageToTexture for WebGPU.
+fn converter_starts(converter: usize, trap: JsValue): JsValue {
+    var which = convert(i32, converter);
+    gpu_worker.started.push(js_text(Converters[converter]));
+    var index = gpu_worker.frames[converter];
+    gpu_worker.frames[converter] = index + 1;
+    var due: GpuAct[8] = default;
+    var count = 0;
+    for (var k = 0; k < gpu_worker.act_count; k++) {
+        var act = gpu_worker.acts[k];
+        if act.converter == which && act.index == index {
+            due[count] = act.act;
+            count++;
+        }
+    }
+    for (var k = 0; k < count; k++) {
+        var act = due[k];
+        act(trap.at(1));
+    }
+    return apply_original(trap);
+}
+
+// GPUDevice.prototype.createComputePipelineAsync tells the page when WebGPU is ready.
+fn pipeline_ready(context: usize, pipeline: JsValue): JsValue {
+    js_global_this().call3("setTimeout", gpu_worker.post, js_undefined(), js_parse('{ type: "upgraded" }'));
+    return pipeline;
+}
+fn announce_pipeline(context: usize, trap: JsValue): JsValue { return apply_original(trap).then(pipeline_ready, null, 0); }
+
+// However slowly the frames come, hold the first ones back until there were enough.
+fn timeout_expired(context: usize, trap: JsValue): JsValue { return trap.at(1).get("TIMEOUT_EXPIRED"); }
+fn wait_again_then_request(context: usize, trap: JsValue): JsValue {
+    bits(Replaced*, context).restore();
+    return apply_original(trap);
+}
+
+fn prototype_of(name: u8*): JsValue { return js_global(name).get("prototype"); }
+fn rejected_with(error: JsValue): JsValue { return js_global("Promise").call1("reject", error); }
+
+// The acts and replacements of the changes.
+fn throw_type_no(context: usize, trap: JsValue): JsValue { return js_throw(js_new1("TypeError", js_literal("no"))); }
+fn throw_range_no(context: usize, trap: JsValue): JsValue { return js_throw(js_new1("RangeError", js_literal("no"))); }
+fn throw_error_no(context: usize, trap: JsValue): JsValue { return js_throw(js_error(JsErrorKind.Error, "no")); }
+fn throw_operation_no(context: usize, trap: JsValue): JsValue {
+    return js_throw(js_new2("DOMException", js_literal("no"), js_literal("OperationError")));
+}
+fn reject_operation_no(context: usize, trap: JsValue): JsValue {
+    return rejected_with(js_new2("DOMException", js_literal("no"), js_literal("OperationError")));
+}
+fn reject_error_no(context: usize, trap: JsValue): JsValue { return rejected_with(js_error(JsErrorKind.Error, "no")); }
+fn wait_failed(context: usize, trap: JsValue): JsValue { return trap.at(1).get("WAIT_FAILED"); }
+fn null_context(context: usize, trap: JsValue): JsValue { return js_null(); }
+fn null_adapter(context: usize, trap: JsValue): JsValue { return js_global("Promise").call1("resolve", js_null()); }
+fn never_answers(context: usize, trap: JsValue): JsValue {
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    return js_promise(&resolve, &reject);
+}
+// function (shader) { shaderSource.call(this, shader, "no"); }
+fn source_no(context: usize, trap: JsValue): JsValue {
+    var call = js_array2(trap.at(2).at(0), js_literal("no"));
+    var parts: JsValue[3] = {trap.at(0), trap.at(1), call};
+    js_global("Reflect").call("apply", &parts[0], 3).must();
+    return js_undefined();
+}
+// function (from, _, to) { return copyBufferToBuffer.call(this, from, 0, to, 4, from.size); }
+fn copy_too_much(context: usize, trap: JsValue): JsValue {
+    var parameters = trap.at(2);
+    var from = parameters.at(0);
+    var call = js_array();
+    call.push(from);
+    call.push(js_int(0));
+    call.push(parameters.at(2));
+    call.push(js_int(4));
+    call.push(from.get("size"));
+    var parts: JsValue[3] = {trap.at(0), trap.at(1), call};
+    return js_global("Reflect").call("apply", &parts[0], 3);
+}
+fn keep_device(context: usize, device: JsValue): JsValue {
+    if gpu_worker.device.owned() { gpu_worker.device.release(); }
+    gpu_worker.device = device.dup().keep();
+    return device;
+}
+fn remember_device(context: usize, trap: JsValue): JsValue { return apply_original(trap).then(keep_device, null, 0); }
+fn throw_later(context: usize, unused: JsValue): JsValue { return js_throw(js_error(JsErrorKind.Error, "no")); }
+
+fn act_lose_context(gl: JsValue): void { gl.call1("getExtension", js_literal("WEBGL_lose_context")).call0("loseContext").must(); }
+fn act_refuse_draw(target: JsValue): void { replace_method(prototype_of("WebGL2RenderingContext"), js_literal("drawArrays"), throw_type_no, 0); }
+fn act_wait_fails(target: JsValue): void { replace_method(prototype_of("WebGL2RenderingContext"), js_literal("clientWaitSync"), wait_failed, 0); }
+fn act_read_fails(target: JsValue): void { replace_method(prototype_of("WebGL2RenderingContext"), js_literal("getBufferSubData"), throw_range_no, 0); }
+fn act_destroy_device(target: JsValue): void { gpu_worker.device.call0("destroy").must(); }
+// Too small for what is copied into it.
+fn act_refuse_command(target: JsValue): void { replace_method(prototype_of("GPUCommandEncoder"), js_literal("copyBufferToBuffer"), copy_too_much, 0); }
+fn act_copy_throws(target: JsValue): void { replace_method(prototype_of("GPUQueue"), js_literal("copyExternalImageToTexture"), throw_operation_no, 0); }
+fn act_map_fails(target: JsValue): void { replace_method(prototype_of("GPUBuffer"), js_literal("mapAsync"), reject_operation_no, 0); }
+fn act_worker_fails(target: JsValue): void { js_global_this().call1("setTimeout", js_function(throw_later, 0)).must(); }
+
+// The `change` functions of the tests, by name.
+fn apply_change(name: JsValue): void {
+    if name.equals("the context is lost") { on_frame(WebGl, 4, act_lose_context); }
+    else if name.equals("a frame is refused") { on_frame(WebGl, 4, act_refuse_draw); }
+    else if name.equals("waiting fails") { on_frame(WebGl, 4, act_wait_fails); }
+    else if name.equals("reading fails") { on_frame(WebGl, 4, act_read_fails); }
+    else if name.equals("the device is destroyed") {
+        replace_method(prototype_of("GPUAdapter"), js_literal("requestDevice"), remember_device, 0);
+        on_frame(WebGpu, 4, act_destroy_device);
+    }
+    else if name.equals("a command is refused") { on_frame(WebGpu, 4, act_refuse_command); }
+    else if name.equals("copyExternalImageToTexture throws") { on_frame(WebGpu, 4, act_copy_throws); }
+    else if name.equals("mapAsync fails") { on_frame(WebGpu, 4, act_map_fails); }
+    else if name.equals("the worker fails as a whole") { on_frame(WebGl, 4, act_worker_fails); }
+    else if name.equals("no WebGL2") { replace_method(prototype_of("OffscreenCanvas"), js_literal("getContext"), null_context, 0); }
+    else if name.equals("getContext throws") { replace_method(prototype_of("OffscreenCanvas"), js_literal("getContext"), throw_error_no, 0); }
+    else if name.equals("the shader does not compile") { replace_method(prototype_of("WebGL2RenderingContext"), js_literal("shaderSource"), source_no, 0); }
+    else if name.equals("no adapter") { replace_method(prototype_of("GPU"), js_literal("requestAdapter"), null_adapter, 0); }
+    else if name.equals("requestAdapter fails") { replace_method(prototype_of("GPU"), js_literal("requestAdapter"), reject_error_no, 0); }
+    else if name.equals("requestAdapter never answers") { replace_method(prototype_of("GPU"), js_literal("requestAdapter"), never_answers, 0); }
+    else if name.equals("requestDevice fails") { replace_method(prototype_of("GPUAdapter"), js_literal("requestDevice"), reject_error_no, 0); }
+    else if name.equals("no pipeline") { replace_method(prototype_of("GPUDevice"), js_literal("createComputePipelineAsync"), reject_error_no, 0); }
+}
+
+// In a worker of encode_on_gpu: { change, patience, copyTimes }.
+fn gpu_worker_install(context: usize, options: JsValue): JsValue {
+    var performance = js_global("performance");
+    gpu_worker.now = performance.get("now").call1("bind", performance).keep();
+    gpu_worker.ahead = 0.0;
+    gpu_worker.last_read = 0.0;
+    gpu_worker.copy_finished = false;
+    performance.set("now", js_function(patched_now, 0));
+    gpu_worker.copy_times = options.get("copyTimes").keep();
+    replace_method(prototype_of("VideoFrame"), js_literal("copyTo"), timed_copy, 0);
+    gpu_worker.post = js_global_this().get("postMessage").call1("bind", js_global_this()).keep();
+    gpu_worker.started = js_array().keep();
+    js_global_this().set("postMessage", js_function_arguments(post_with_origin, 0));
+    gpu_worker.act_count = 0;
+    gpu_worker.device = js_undefined();
+    replace_method(prototype_of("WebGL2RenderingContext"), js_literal("texSubImage2D"), converter_starts, 0);
+    replace_method(prototype_of("GPUQueue"), js_literal("copyExternalImageToTexture"), converter_starts, 1);
+    replace_method(prototype_of("GPUDevice"), js_literal("createComputePipelineAsync"), announce_pipeline, 0);
+    apply_change(options.get("change"));
+    if options.get_number("patience") < 100.0 {
+        // However slowly the frames come, hold the first ones back until there were enough.
+        var holding = replace_method(prototype_of("WebGL2RenderingContext"), js_literal("clientWaitSync"), timeout_expired, 0);
+        replace_method(prototype_of("GPU"), js_literal("requestAdapter"), wait_again_then_request, bits(usize, holding));
+    }
+    return js_undefined();
+}
+
+fn gpu_worker_functions(functions: JsValue): void {
+    functions.set("gpu_worker", js_async_function(gpu_worker_install, 0));
+}

@@ -1,0 +1,41 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The exports of the realm instance, the one long-lived glue instance of each JavaScript realm. The package's entry
+// (generated build/templates/entry.js) starts it and calls these. It loads the core and keeps the encoders and what they
+// share.
+//
+//   hme_realm_start(host)                       once, with what the entry hands over (loader.tower)
+//   hme_create_encoder(early)                   createH264MP4Encoder
+//   hme_create_worker_encoder(early)   createH264MP4WorkerEncoder
+//
+// The entry reads the options at the call into the object `early`, because the realm may still be starting while the
+// caller changes its object. `options` is the caller's object, from which the worker encoder reads a few more later.
+import tower;
+import library.js;
+import js_helpers;
+import loader;
+import file_system;
+import encoder;
+import backend;
+import worker_encoder;
+import .browser.capture_services;
+
+export fn hme_realm_start(host: u32): u32 {
+    var services = realm_open(js_value(host));
+    if services.get("FS").is_undefined() {
+        services.set("FS", file_system_object());
+        backend_install(services);
+        var installed = capture_install_services(services);
+        if installed.failed() { return installed.handle; }
+    }
+    return js_undefined().handle;
+}
+
+export fn hme_create_encoder(early: u32): u32 {
+    return create_encoder(js_value(early).get("input")).handle;
+}
+
+export fn hme_create_worker_encoder(early: u32): u32 {
+    var input = js_value(early).get("input");
+    return worker_encoder_create(realm_services(), input, input.get("options")).handle;
+}

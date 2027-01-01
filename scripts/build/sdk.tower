@@ -1,0 +1,102 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The native build and all its children use one wasi-sdk. The container
+// already has it in WASI_SDK. Only the parent downloads and unpacks it.
+import tower;
+import library.bytes;
+import library.bytes_types;
+import library.sha256;
+import library.libc;
+import system;
+import library.build_text;
+
+struct WasmTools { clang: ByteBuffer; linker: ByteBuffer; }
+
+fn sdk_file_matches(path: u8*, wanted: u8*): bool {
+    var file = platform_file_open(path, false);
+    if file < 0 { return false; }
+    defer platform_file_close(file);
+    var hash: Sha256;
+    sha256_init(&hash);
+    var block: u8[32768];
+    loop {
+        var count = platform_file_read(file, &block[0], countof(block));
+        if count < 0 { return false; }
+        if count == 0 { break; }
+        if !sha256_update(&hash, &block[0], convert(usize, count)) { return false; }
+    }
+    var digest = sha256_finish(&hash);
+    var hex: u8[65];
+    sha256_hex(&digest, &hex[0]);
+    return text_equal(&hex[0], wanted);
+}
+
+// The unpacked directory and the SHA-256 of its wasi-sdk 35 release archive.
+struct WasiSdk { home: u8*; digest: u8*; }
+
+fn sdk_release(): WasiSdk {
+    var arm = text_equal(environment("H264_TOOL_ARCH", "x64"), "arm64");
+    if system_is_windows() {
+        return {home: ".toolchain/wasi-sdk-35.0-x86_64-windows", digest: "1b7b1a913800d15a033e70ec0d2ea5809023e683e08d0d57fd88c752545935ab"};
+    }
+    if text_equal(platform_name(), "macos") {
+        if arm { return {home: ".toolchain/wasi-sdk-35.0-arm64-macos", digest: "257b6c4cf1fa06006418c59e7c53a5ccf7d7020a8f18698ddef5550c17db3109"}; }
+        return {home: ".toolchain/wasi-sdk-35.0-x86_64-macos", digest: "6499bc021cfe4d9130505ea54e3fa2334c994db8839051fb400eefbbe55f3b52"};
+    }
+    if arm { return {home: ".toolchain/wasi-sdk-35.0-arm64-linux", digest: "9f80f1cf1a9fcbcd205a9ac1f0a73b3e979b1f21a91838969429a4fd6401c76d"}; }
+    return {home: ".toolchain/wasi-sdk-35.0-x86_64-linux", digest: "92848e3c1e3ba924d88489232ab916af7e7ff143ae9dd5f0e437ee0ba4e88d72"};
+}
+
+fn sdk_install(windows: bool, release: WasiSdk, complete: u8*, tools: WasmTools*): void {
+    var home = release.home;
+    var hash = release.digest;
+    var name: ByteBuffer = default;
+    defer bytes_dispose(&name);
+    text_set(&name, home);
+    text_add(&name, ".tar.gz");
+    var archive = name.data;
+    directory_make_or_fail(".toolchain");
+    if !sdk_file_matches(archive, hash) {
+        var url: ByteBuffer = default;
+        defer bytes_dispose(&url);
+        text_set(&url, "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-35/");
+        text_add(&url, path_name(archive));
+        say("Downloading "); say(url.data); say("\n");
+        var args: u8*[8] = {windows ? "curl.exe" : "curl", "-fsSL", "--retry", "5", "-o", archive, url.data, null};
+        if process_run(&args[0], null) != 0 { fail("curl could not download ", url.data); }
+        if !sdk_file_matches(archive, hash) { fail("SHA-256 mismatch for ", archive); }
+    }
+    // An interrupted installation has no marker. Only this fixed SDK
+    // directory belongs to the installer. Leave other toolchains alone.
+    tree_remove_or_fail(home);
+    var unpack: u8*[6] = {windows ? "tar.exe" : "tar", "-xzf", archive, "-C", ".toolchain", null};
+    if process_run(&unpack[0], null) != 0 { fail("tar could not unpack ", archive); }
+    if !file_exists(tools.clang.data) || !file_exists(tools.linker.data) { fail("missing tools in ", home); }
+    file_write_or_fail(complete, "", 0);
+    platform_file_remove(archive);
+}
+
+fn sdk_open(tools: WasmTools*, parent: bool): void {
+    var windows = system_is_windows();
+    var installed = environment("WASI_SDK", null);
+    var release = sdk_release();
+    var home = installed;
+    if home == null { home = release.home; }
+    path_join(&tools.clang, home, windows ? "bin/clang.exe" : "bin/clang");
+    path_join(&tools.linker, home, windows ? "bin/wasm-ld.exe" : "bin/wasm-ld");
+    if installed == null {
+        var marker: ByteBuffer = default;
+        defer bytes_dispose(&marker);
+        path_join(&marker, home, ".complete");
+        if !file_exists(marker.data) {
+            if !parent { fail("run the build first to install ", home); }
+            sdk_install(windows, release, marker.data, tools);
+        }
+    }
+    if !file_exists(tools.clang.data) || !file_exists(tools.linker.data) { fail("missing wasm tools in ", home); }
+}
+
+fn sdk_close(tools: WasmTools*): void {
+    bytes_dispose(&tools.clang);
+    bytes_dispose(&tools.linker);
+}

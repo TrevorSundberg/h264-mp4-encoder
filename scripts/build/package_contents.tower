@@ -1,0 +1,174 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// What the build makes, and from what. Adding a module, an entry point or a file is a row here.
+import tower;
+import library.bytes;
+import library.vector;
+import library.libc;
+import system;
+import library.build_text;
+import wasm_build;
+import library.javascript_package;
+
+// The WebAssembly modules.
+//   simd, scalar   The library module: one source, with and without 128-bit SIMD. Its units are compiled separately.
+//                  Compiling them together exceeds the pinned compiler's limit for one program.
+//                  Tower selects the kernels at compile time from the target features.
+//   glue           The JavaScript API, the program that the entry points embed (docs/architecture.md); its library
+//                  helpers (bytes_*) are not exported; its function table is, as each encoder on the calling thread
+//                  calls its core through a table.
+//   webgpu         The WebGPU driver, which only the webgpu entry embeds: SIMD (every engine with WebGPU has it) and
+//                  the object rule for addresses (see below), which makes it smaller.
+//   demo, bench_*  The demo page's program and the browser benchmark's page and Node driver, each keeping only
+//                  its entry and what the bridge needs.
+//   cli            The command line (WASI), which keeps function names for profilers.
+//   kernels, ...   Test modules: WASI commands that test/node/kernels_test.tower runs with Node's WASI.
+//   decoder        What the entry points decode the embedded modules with: DEFLATE in base91 text to bytes, before
+//                  any other module runs; embedded as plain base64, import-free and without SIMD.
+// Modules with `objects: true` follow C's rule for addresses (--address-semantics object): an address computed from an
+// object stays inside of it. That lets constant offsets fold into loads and stores.
+var WasmTargetCount: usize = 14;
+
+fn wasm_targets(targets: WasmTarget[14]*): void {
+    var Stack: u32 = 262144;
+    var CommandStack: u32 = 1048576;
+    // The glue calls shallowly: 64 KiB of stack keeps every glue instance (realm, encoders, workers) at 2 pages.
+    var GlueStack: u32 = 65536;
+    var ModuleUnits: u8* = "src/module/module.tower src/module/encoder.tower src/audio/audio.tower src/mp4/muxer.tower";
+    // The worker program, in the core so that a worker has one instance and one memory (JavaScript reaches it through
+    // the core's connector, wasm_connect_bridge), and what JavaScript needs of the core for it.
+    var WorkerUnit: u8* = "src/api/worker_unit.tower";
+    // The internal link between the worker and the encoder stays within the core.
+    var CoreExports: u8* = "-bytes_ hme_encoder_store_rgb_rows";
+    var CoreLink: u8* = "--export=__indirect_function_table";
+    // The inflate tables live on the stack.
+    var DecoderStack: u32 = 65536;
+    // The heap of the tests that look for overflows (test/native/guard.tower).
+    var GuardHeap: u8* = "--wrap=tower_allocate --wrap=tower_reallocate --wrap=tower_deallocate";
+    *targets = {
+        {name: "simd", output: "build/simd.wasm", entry: ModuleUnits, bridge_units: WorkerUnit,
+            kind: WasmKind.Reactor, simd: true, stack: Stack, imports: ImportPolicy.None, objects: true,
+            exports: CoreExports, link: CoreLink, ..default},
+        {name: "scalar", output: "build/scalar.wasm", entry: ModuleUnits, bridge_units: WorkerUnit,
+            kind: WasmKind.Reactor, stack: Stack, imports: ImportPolicy.None, objects: true, exports: CoreExports, link: CoreLink, ..default},
+        {name: "glue", output: "build/glue.wasm", entry: "src/api/glue.tower",
+            kind: WasmKind.Reactor, stack: GlueStack, imports: ImportPolicy.Bridge, size: true, exports: "-bytes_",
+            worker_script: WorkerInput, memory_import: true, link: "--export=__indirect_function_table --growable-table", ..default},
+        {name: "webgpu", output: "build/webgpu.wasm", entry: "src/webgpu/module.tower",
+            kind: WasmKind.Reactor, simd: true, stack: Stack, imports: ImportPolicy.Bridge, size: true, objects: true,
+            exports: "memory jsb_callback jsb_callback3 hme_webgpu_create", ..default},
+        {name: "decoder", output: "build/decoder.wasm", entry: "src/lib/compression/inflate_module.tower", kind: WasmKind.Reactor,
+            stack: DecoderStack, imports: ImportPolicy.None, size: true, exports: "memory unpack_input unpack unpack_output", ..default},
+        {name: "demo", output: "build/programs/demo.wasm", entry: "demo/demo.tower", kind: WasmKind.Reactor, stack: Stack,
+            imports: ImportPolicy.Bridge, size: true, exports: "memory jsb_callback demo_start", ..default},
+        {name: "bench_page", output: "build/programs/bench_page.wasm", entry: "bench/browser_page.tower",
+            kind: WasmKind.Reactor, stack: Stack, imports: ImportPolicy.Bridge, exports: "memory jsb_callback bench_page_start",
+            ..default},
+        {name: "bench_driver", output: "build/programs/bench_driver.wasm", entry: "bench/browser_driver.tower",
+            kind: WasmKind.Reactor, stack: Stack, imports: ImportPolicy.Bridge,
+            exports: "memory jsb_callback bench_driver_main", ..default},
+        {name: "cli", output: "build/cli.wasm", entry: "src/cli/cli.tower",
+            kind: WasmKind.Command, simd: true, names: true, stack: CommandStack, imports: ImportPolicy.Wasi, cli: true, objects: true, ..default},
+        {name: "kernels", output: "build/kernels.wasm", entry: "test/native/kernels.tower",
+            kind: WasmKind.Command, simd: true, stack: CommandStack, imports: ImportPolicy.Wasi, cli: true, objects: true, ..default},
+        {name: "inter", output: "build/inter.wasm", entry: "test/native/inter.tower",
+            kind: WasmKind.Command, simd: true, stack: CommandStack, imports: ImportPolicy.Wasi, cli: true, objects: true, ..default},
+        {name: "stress", output: "build/stress.wasm", entry: "test/native/stress.tower",
+            kind: WasmKind.Command, simd: true, stack: CommandStack, imports: ImportPolicy.Wasi, cli: true, link: GuardHeap, objects: true, ..default},
+        {name: "audio", output: "build/audio.wasm", entry: "test/native/audio.tower",
+            kind: WasmKind.Command, simd: true, stack: CommandStack, imports: ImportPolicy.Wasi, cli: true, link: GuardHeap, objects: true, ..default},
+        // The muxer against recorded hashes (prints "muxer hashes passed").
+        {name: "muxer_hashes", output: "build/muxer_hashes.wasm", entry: "test/native/muxer_hashes.tower",
+            kind: WasmKind.Command, simd: true, stack: CommandStack, imports: ImportPolicy.Wasi, cli: true, link: GuardHeap, objects: true, ..default}
+    };
+}
+
+// The worker script: dist/worker.js (with the banner) and build/worker.js, which the glue program embeds
+// to start workers from a Blob URL.
+var WorkerTemplate: u8* = "build/templates/worker.js";
+var WorkerOutput: u8* = "dist/worker.js";
+var WorkerInput: u8* = "build/worker.js";
+// test/browser/page/gpu_page.tower edits this text of dist/worker.js and needs it exactly once.
+var WorkerPatience: u8* = "60*1920*1080";
+
+struct ScriptOutput {
+    output: u8*;
+    template: u8*;
+    format: JsFormat;
+    global_name: u8*;   // a script's global variable (HME), or null
+    minify: bool;
+    es2019: bool;       // webpack 4 must read it
+    slim: bool;         // $build_wasm is the URL of dist/simd.wasm, not the module itself
+    program: u8*;       // linked image for Tower browser output, or null
+    entry: u8*;         // the name of its entry export
+    banner: bool;       // the license banner of the package's files
+}
+
+var ScriptOutputCount: usize = 8;
+
+fn script_outputs(outputs: ScriptOutput[8]*): void {
+    *outputs = {
+        {output: "dist/index.mjs", template: "build/templates/entry.js", format: JsFormat.Module, es2019: true,
+            banner: true, ..default},
+        {output: "dist/index.js", template: "build/templates/entry.js", format: JsFormat.CommonJs, es2019: true,
+            banner: true, ..default},
+        {output: "dist/slim.mjs", template: "build/templates/entry.js", format: JsFormat.Module, slim: true,
+            banner: true, ..default},
+        {output: "dist/h264-mp4-encoder.min.js", template: "build/templates/entry.js", format: JsFormat.Script,
+            global_name: "HME", minify: true, banner: true, ..default},
+        {output: "dist/h264-mp4-encoder.webgpu.min.js", template: "build/templates/webgpu.js", format: JsFormat.Script,
+            minify: true, banner: true, ..default},
+        // Start-up of the demo page and the browser benchmark: synchronous classic scripts, so that they work from
+        // file://; and the benchmark's Node driver.
+        {output: "build/demo/demo.js", format: JsFormat.Script, minify: true,
+            es2019: true, program: "build/programs/demo.wasm", entry: "demo_start", ..default},
+        {output: "build/bench/browser_page.js", format: JsFormat.Script,
+            es2019: true, program: "build/programs/bench_page.wasm", entry: "bench_page_start", ..default},
+        {output: "build/bench/browser_driver.mjs", format: JsFormat.Module,
+            program: "build/programs/bench_driver.wasm", entry: "bench_driver_main", ..default}
+    };
+}
+
+// Files copied as they are, in this order (later rows may copy earlier outputs).
+var CopyCount: usize = 10;
+
+fn copies(rows: u8*[20]*): void {
+    *rows = {
+        "build/simd.wasm", "dist/simd.wasm",
+        "build/scalar.wasm", "dist/scalar.wasm",
+        "types/index.d.ts", "dist/index.d.ts",
+        "types/index.d.ts", "dist/index.d.mts",
+        "types/webgpu.d.ts", "dist/webgpu.d.ts",
+        // The file names of version 1, so that old URLs and imports keep working. embuild-node.js
+        // is copied as it is, one line without a comment of its own.
+        "dist/h264-mp4-encoder.min.js", "embuild/dist/h264-mp4-encoder.web.js",
+        "build/templates/embuild-node.js", "embuild/dist/h264-mp4-encoder.node.js",
+        "types/embuild/h264-mp4-encoder.d.ts", "embuild/dist/h264-mp4-encoder.d.ts",
+        // Everything the demo page needs, ready for the gh-pages branch (with build/demo/demo.js, made above).
+        "demo/index.html", "build/demo/index.html",
+        "dist/h264-mp4-encoder.min.js", "build/demo/h264-mp4-encoder.min.js"
+    };
+}
+
+// The directories that the package build empties first.
+var CleanCount: usize = 4;
+fn clean_directories(rows: u8*[4]*): void { *rows = {"dist", "embuild/dist", "build/demo", "build/bench"}; }
+
+// Shaders written in Tower (library.graphics.shader_modules), emitted by Tower's module-shader backend as generated
+// Tower modules: tower <source> --emit <language> -o <module>, several at once before the modules compile.
+// Three strings for each: the source, the language with its options, the generated module (names_dispose frees them).
+fn generators(rows: vector(u8*)*): void {
+    generator_add(rows, "src/browser/webgl_shader.tower", "glsl-module", "src/generated/webgl_shader.tower");
+    generator_add(rows, "src/browser/converter_shader.tower", "wgsl-module", "src/generated/converter_shader.tower");
+    generator_add(rows, "test/browser/page/gpu_context_shader.tower", "glsl-module", "src/generated/gpu_context_shader.tower");
+    // The browser benchmark's scene.
+    generator_add(rows, "bench/scene_shader.tower", "glsl-module", "src/generated/bench_scene_shader.tower");
+    // Pair WebGPU entry points so each pipeline compiles only a small part of the encoder.
+    generator_add(rows, "src/webgpu/shaders.tower", "wgsl-module --entries-per-module 2", "src/generated/webgpu_shaders.tower");
+}
+
+fn generator_add(rows: vector(u8*)*, source: u8*, language: u8*, output: u8*): void {
+    if !vector_push(rows, text_copy(source)) || !vector_push(rows, text_copy(language)) || !vector_push(rows, text_copy(output)) {
+        out_of_memory();
+    }
+}

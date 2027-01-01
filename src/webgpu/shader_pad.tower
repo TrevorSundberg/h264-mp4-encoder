@@ -1,0 +1,43 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// pad: repeats the pixels at the borders of the reference, for vectors that point outside.
+import tower;
+import library.float_vectors;
+import library.vector_lanes;
+import library.vector_bits;
+import library.graphics.shader_modules;
+import shader_common;
+
+/// Words of the border of luma, and of each plane of chroma.
+[override] var LUMA_BORDER: u32;
+[override] var CHROMA_BORDER: u32;
+
+fn extend(i: u32, base: u32, words: u32, lines: u32, pad: u32): void {
+    var side = pad / 4;
+    var stride = words + side * 2;
+    // First the columns on both sides, then the rows between them.
+    var x = i % (side * 2);
+    var y = i / (side * 2);
+    var sides = (lines + pad * 2) * side * 2;
+    if i < sides { if x >= side { x += words; } }
+    else {
+        x = side + (i - sides) % words;
+        y = (i - sides) / words;
+        if y >= pad { y += lines; }
+    }
+    var row = base + clamp(y, pad, pad + lines - 1) * stride;
+    var word = reference[row + clamp(x, side, side + words - 1)];
+    if x < side { word = (word & 255) * 0x1010101; }
+    if x >= side + words { word = (word >> 24) * 0x1010101; }
+    reference[base + y * stride + x] = word;
+}
+
+[compute(64, 1, 1)]
+fn pad(invocation: ComputeInvocation): void {
+    var id = invocation.global_id;
+    if id.x < LUMA_BORDER { extend(id.x, 0, LUMA, ROWS * 16, bits(u32, PAD)); }
+    else {
+        var i = id.x - LUMA_BORDER;
+        if i < CHROMA_BORDER * 2 { extend(i % CHROMA_BORDER, i >= CHROMA_BORDER ? REF_V : REF_U, CHROMA, ROWS * 8, bits(u32, PAD) / 2); }
+    }
+}

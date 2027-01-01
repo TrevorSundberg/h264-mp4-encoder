@@ -1,0 +1,102 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import library.js.node;
+import library.js_async;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.package;
+import bundle;
+import typed_consumer;
+
+// tsc checks each consumer and its API probes. Load the compiled imports in Node.
+
+struct Types { compiler: JsValue; root: JsValue; }
+var types: Types = default;
+
+// spawnSync(process.execPath, args, { encoding: "utf8" })
+fn run_node(arguments: JsValue): JsValue {
+    var process = js_global("process");
+    return js_node_builtin("node:child_process").call3("spawnSync", process.get("execPath"), arguments, js_parse('{ encoding: "utf8" }')).must();
+}
+
+struct TypesCase { name: u8*; index: i32; options: u8*; runs: u8*; }
+
+fn compile_case(t: Test*): void {
+    var spec = bits(TypesCase*, t.context);
+    var fs = js_node_builtin("node:fs");
+    var config = js_path_join(types.root, fmt("tsconfig.{}.json").i(spec.index).js());
+    var out_dir = js_path_join3(types.root, js_literal("node_modules"), fmt(".out/{}").i(spec.index).js());
+    var options = js_parse(spec.options);
+    var files = options.get("files");
+    if files.call1("includes", js_literal("esm.mts")).truthy() { files.push(js_literal("checks.mts")); }
+    if files.call1("includes", js_literal("cjs.cts")).truthy() { files.push(js_literal("checks.cts")); }
+    var compiler_options = js_parse('{ target: "es2022", lib: ["es2022", "dom"], types: [], strict: true, skipLibCheck: false, noUncheckedSideEffectImports: true, noEmitOnError: true, rootDir: "." }')
+        .with("outDir", out_dir)
+        .assign(options.without("files"));
+    var json = js_object().with("files", files).with("compilerOptions", compiler_options);
+    fs.call2("writeFileSync", config, js_json(json)).must();
+    var compiled = run_node(js_array3(types.compiler, js_literal("--project"), config));
+    assert_equal(fmt("{}{}").v(compiled.get("stdout")).v(compiled.get("stderr")).js(), js_literal(""), js_undefined());
+    assert_equal(compiled.get("status"), js_int(0), js_undefined());
+    if spec.runs != null {
+        var module = test_build_path("bundlers/typescript_test.wasm");
+        var program_arguments = js_array3(test_launcher(), module, js_literal("--consumer"));
+        program_arguments.push(js_path_join(out_dir, js_text(spec.runs)));
+        var program = run_node(program_arguments);
+        assert_equal(program.get("status"), js_int(0), program.get("stderr"));
+        assert_equal(program.get("stderr"), js_literal(""), js_undefined());
+        var files = js_global("JSON").call1("parse", program.get("stdout")).must();
+        if text_equal(spec.runs, "cjs.cjs") {
+            assert_equal(files.get("length"), js_int(2), js_undefined());
+            assert_equal(files.at(0), files.at(1), js_literal("CommonJS worker and synchronous files differ"));
+        } else {
+            assert_equal(files.get("length"), js_int(4), js_undefined());
+            for (var i: u32 = 0; i < 3; i++) {
+                var reads = files.at(i);
+                assert_ok_with(reads.at(0).number() >= 500.0, js_literal("Synchronous file is too short"));
+                assert_ok_with(reads.at(1).number() > 0.0, js_literal("Empty UTF-8 read"));
+                assert_equal(reads.at(0), reads.at(2), js_literal("FS and finalize disagree"));
+            }
+            assert_ok_with(files.at(3).number() >= 500.0, js_literal("Worker file is too short"));
+        }
+    }
+}
+
+fn remove_root(t: Test*): void {
+    js_node_builtin("node:fs").call2("rmSync", types.root, js_parse('{ recursive: true, force: true, maxRetries: 5 }'));
+}
+
+fn register(): void {
+    package_open();
+    var fs = js_node_builtin("node:fs");
+    types.compiler = js_path_join(test_checkout(), js_literal("node_modules/typescript/bin/tsc")).keep();
+    var version = run_node(js_array2(types.compiler, js_literal("--version"))).get("stdout").call0("trim");
+    types.root = fs.call1("mkdtempSync", js_path_join(js_node_builtin("node:os").call0("tmpdir"), js_literal("hme-types-"))).must().keep();
+    after(remove_root, 0);
+    var recursive = js_parse('{ recursive: true }');
+    write_type_inputs(types.root, true);
+    write_type_inputs(types.root, false);
+    fs.call3("cpSync", package_root(), js_path_join3(types.root, js_literal("node_modules"), js_literal("h264-mp4-encoder")), recursive).must();
+    fs.call2("writeFileSync", js_path_join(types.root, js_literal("package.json")), js_literal("{ \"private\": true }\n")).must();
+    var cases = alloc(TypesCase, 5);
+    cases[0] = {name: "moduleResolution bundler", index: 0, options: '{ files: ["esm.mts"], module: "esnext", moduleResolution: "bundler" }', runs: null};
+    cases[1] = {name: "moduleResolution bundler, without the DOM library", index: 1, options: '{ files: ["esm.mts"], module: "esnext", moduleResolution: "bundler", lib: ["es2022"] }', runs: null};
+    cases[2] = {name: "module node16, ES module", index: 2, options: '{ files: ["esm.mts"], module: "node16", moduleResolution: "node16" }', runs: "esm.mjs"};
+    cases[3] = {name: "module node16, CommonJS", index: 3, options: '{ files: ["cjs.cts"], module: "node16", moduleResolution: "node16" }', runs: "cjs.cjs"};
+    cases[4] = {name: "module nodenext, both", index: 4, options: '{ files: ["esm.mts", "cjs.cts"], module: "nodenext", moduleResolution: "nodenext" }', runs: "esm.mjs"};
+    for (var k = 0; k < 5; k++) {
+        test(fmt("{}, {}").v(version).s(cases[k].name).text(), compile_case, bits(usize, &cases[k]));
+    }
+}
+
+export fn test_main(host: u32): u32 {
+    var args = js_value(host).get("argv");
+    if args.length() == 2 && args.at(0).equals("--consumer") {
+        test_set_host(js_value(host));
+        return js_async(typed_consumer, 0).handle;
+    }
+    return run_test_file(host, register);
+}

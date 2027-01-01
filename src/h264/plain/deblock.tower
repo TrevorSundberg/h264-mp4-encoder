@@ -1,0 +1,372 @@
+// Deblocking filter kernels, scalar version.
+//
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md). Based on minih264, see THIRD_PARTY_LICENSES.md.
+//
+// pix points at the first sample after the edge (q0). Vertical edges are filtered across a row of samples,
+// horizontal edges across a column. Samples before the edge are p0, p1, ..., after it q0, q1, ...
+import tower;
+import .types;
+import library.c_integers;
+import library.unaligned;
+import library.optimization;
+
+fn byteclip_deblock(x: i32): u8 {
+    if x > 255 {
+        return 255;
+    }
+    if x < 0 {
+        return 0;
+    }
+    return convert(u8, x);
+}
+
+fn clip_range(range: i32, src: i32): i32 {
+    if src > range {
+        src = range;
+    }
+    if src < -range {
+        src = -range;
+    }
+    return src;
+}
+
+// One chroma edge sample: p1 and p0 before the edge, q0 and q1 after it, each given by its own pointer.
+// Both directions use it: deblock_chroma_v passes four neighbors in a row (constant offsets from one pointer),
+// deblock_chroma_h one column of four rows that have a pointer each.
+[optimize(OptimizeAlwaysInline)]
+fn deblock_chroma_samples(p1p: u8*, p0p: u8*, q0p: u8*, q1p: u8*, alpha: i32, beta: i32, thr: i32, strength: i32): void {
+    if strength == 0 {
+        return;
+    }
+
+    var p1: i32 = *p1p;
+    var p0: i32 = *p0p;
+    var q0: i32 = *q0p;
+    var q1: i32 = *q1p;
+
+    if abs(p0 - q0) >= alpha || abs(p1 - p0) >= beta || abs(q1 - q0) >= beta {
+        return;
+    }
+
+    if strength < 4 {
+        var tC = thr + 1;
+        var delta = ((((q0 - p0) * 4) + (p1 - q1) + 4) >> 3);
+        delta = clip_range(tC, delta);
+        *p0p = byteclip_deblock(p0 + delta);
+        *q0p = byteclip_deblock(q0 - delta);
+    } else {
+        *p0p = wrap_u8(((2 * p1 + p0 + q1 + 2) >> 2));
+        *q0p = wrap_u8(((2 * q1 + q0 + p1 + 2) >> 2));
+    }
+}
+
+// s points at p2, so that the six samples of a row are at offsets 0 to 5, which a load or store carries.
+// WebAssembly offsets cannot be negative, so pix[-3] to pix[-1] would need an addition each.
+fn deblock_luma_v(pix: u8*, stride: i32, alpha: i32, beta: i32, pthr: u8*, pstr: u8*): void {
+    var s = pix - 3;
+    for (var i: i32 = 0; i < 4; i++) {
+        if pstr[i] != 0 {
+            var thr: i32 = pthr[i];
+            var cloop: i32 = 4;
+            loop {
+                var p1: i32 = s[1];
+                var p0: i32 = s[2];
+                var q0: i32 = s[3];
+                var q1: i32 = s[4];
+
+                if ((abs(p0 - q0) - alpha) & (abs(p1 - p0) - beta) & (abs(q1 - q0) - beta)) < 0 {
+                    // a filter without branches
+                    var p2: i32 = s[0];
+                    var q2: i32 = s[5];
+                    var ap = abs(p2 - p0);
+                    var aq = abs(q2 - q0);
+                    var delta = ((((q0 - p0) * 4) + (p1 - q1) + 4) >> 3);
+
+                    var sp = ((ap - beta) >> 31);
+                    var sq = ((aq - beta) >> 31);
+                    var d2 = (((p2 + ((p0 + q0 + 1) >> 1)) >> 1) - p1) & sp;
+                    d2 = clip_range(thr, d2);
+                    s[1] = wrap_u8(p1 + d2);
+                    d2 = (((q2 + ((p0 + q0 + 1) >> 1)) >> 1) - q1) & sq;
+                    d2 = clip_range(thr, d2);
+                    s[4] = wrap_u8(q1 + d2);
+                    var tC = thr - sp - sq;
+                    delta = clip_range(tC, delta);
+                    s[2] = byteclip_deblock(p0 + delta);
+                    s[3] = byteclip_deblock(q0 - delta);
+                }
+                s += stride;
+                cloop--;
+                if cloop == 0 {
+                    break;
+                }
+            }
+        } else {
+            s += 4 * stride;
+        }
+    }
+}
+
+// One column of a strength 4 horizontal luma edge: pointers to its samples p3 to q3 (deblock_luma_h_s4).
+[optimize(OptimizeAlwaysInline)]
+fn deblock_luma_h_s4_column(p3p: u8*, p2p: u8*, p1p: u8*, p0p: u8*, q0p: u8*, q1p: u8*, q2p: u8*, q3p: u8*,
+                            alpha: i32, beta: i32): void {
+    var p1: i32 = *p1p;
+    var p0: i32 = *p0p;
+    var q0: i32 = *q0p;
+    var q1: i32 = *q1p;
+    var abs_p0_q0 = abs(p0 - q0);
+    var abs_p1_p0 = abs(p1 - p0);
+    var abs_q1_q0 = abs(q1 - q0);
+    if abs_p0_q0 < alpha && abs_p1_p0 < beta && abs_q1_q0 < beta {
+        var short_p = (2 * p1 + p0 + q1 + 2);
+        var short_q = (2 * q1 + q0 + p1 + 2);
+
+        if abs_p0_q0 < ((alpha >> 2) + 2) {
+            var p2: i32 = *p2p;
+            var q2: i32 = *q2p;
+            var ap = abs(p2 - p0);
+            var aq = abs(q2 - q0);
+            if ap < beta {
+                var t = p2 + p1 + p0 + q0 + 2;
+                var p3: i32 = *p3p;
+                short_p += t - p1 + q0; // (p2 + 2*p1 + 2*p0 + 2*q0 + q1 + 4) >> 3
+                short_p = (short_p >> 1);
+                *p1p = wrap_u8((t >> 2));
+                *p2p = wrap_u8(((2 * p3 + 2 * p2 + t + 2) >> 3)); // (2*p3 + 3*p2 + p1 + p0 + q0 + 4) >> 3
+            }
+            if aq < beta {
+                var t = q2 + q1 + p0 + q0 + 2;
+                var q3: i32 = *q3p;
+                short_q += (t - q1 + p0); // (q2 + 2*q1 + 2*q0 + 2*p0 + p1 + 4) >> 3
+                short_q = (short_q >> 1);
+                *q1p = wrap_u8((t >> 2));
+                *q2p = wrap_u8(((2 * q3 + 2 * q2 + t + 2) >> 3)); // (2*q3 + 3*q2 + q1 + q0 + p0 + 4) >> 3
+            }
+        }
+        *p0p = wrap_u8((short_p >> 2));
+        *q0p = wrap_u8((short_q >> 2));
+    }
+}
+
+// Each row around the edge has its own pointer, and four columns are written out after each other, so that each
+// sample is one load or store at a constant offset from its row.
+fn deblock_luma_h_s4(pix: u8*, stride: i32, alpha: i32, beta: i32): void {
+    var p3r = pix - 4 * stride;
+    var p2r = pix - 3 * stride;
+    var p1r = pix - 2 * stride;
+    var p0r = pix - stride;
+    var q0r = pix;
+    var q1r = pix + stride;
+    var q2r = pix + 2 * stride;
+    var q3r = pix + 3 * stride;
+    var cloop: i32 = 4;
+    loop {
+        deblock_luma_h_s4_column(p3r, p2r, p1r, p0r, q0r, q1r, q2r, q3r, alpha, beta);
+        deblock_luma_h_s4_column(p3r + 1, p2r + 1, p1r + 1, p0r + 1, q0r + 1, q1r + 1, q2r + 1, q3r + 1, alpha, beta);
+        deblock_luma_h_s4_column(p3r + 2, p2r + 2, p1r + 2, p0r + 2, q0r + 2, q1r + 2, q2r + 2, q3r + 2, alpha, beta);
+        deblock_luma_h_s4_column(p3r + 3, p2r + 3, p1r + 3, p0r + 3, q0r + 3, q1r + 3, q2r + 3, q3r + 3, alpha, beta);
+        p3r += 4;
+        p2r += 4;
+        p1r += 4;
+        p0r += 4;
+        q0r += 4;
+        q1r += 4;
+        q2r += 4;
+        q3r += 4;
+        cloop--;
+        if cloop == 0 {
+            break;
+        }
+    }
+}
+
+// s points at p3 (see deblock_luma_v)
+fn deblock_luma_v_s4(pix: u8*, stride: i32, alpha: i32, beta: i32): void {
+    var s = pix - 4;
+    var cloop: i32 = 16;
+    loop {
+        var p2: i32 = s[1];
+        var p1: i32 = s[2];
+        var p0: i32 = s[3];
+        var q0: i32 = s[4];
+        var q1: i32 = s[5];
+        var q2: i32 = s[6];
+        if abs(p0 - q0) < alpha && abs(p1 - p0) < beta && abs(q1 - q0) < beta {
+            var ap = abs(p2 - p0);
+            var aq = abs(q2 - q0);
+
+            if ap < beta && abs(p0 - q0) < ((alpha >> 2) + 2) {
+                var p3: i32 = s[0];
+                s[3] = wrap_u8(((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3));
+                s[2] = wrap_u8(((p2 + p1 + p0 + q0 + 2) >> 2));
+                s[1] = wrap_u8(((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3));
+            } else {
+                s[3] = wrap_u8(((2 * p1 + p0 + q1 + 2) >> 2));
+            }
+
+            if aq < beta && abs(p0 - q0) < ((alpha >> 2) + 2) {
+                var q3: i32 = s[7];
+                s[4] = wrap_u8(((q2 + 2 * q1 + 2 * q0 + 2 * p0 + p1 + 4) >> 3));
+                s[5] = wrap_u8(((q2 + q1 + p0 + q0 + 2) >> 2));
+                s[6] = wrap_u8(((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3));
+            } else {
+                s[4] = wrap_u8(((2 * q1 + q0 + p1 + 2) >> 2));
+            }
+        }
+        s += stride;
+        cloop--;
+        if cloop == 0 {
+            break;
+        }
+    }
+}
+
+// One column of a horizontal luma edge of strength 1 to 3: pointers to its samples p2 to q2 (deblock_luma_h).
+[optimize(OptimizeAlwaysInline)]
+fn deblock_luma_h_column(p2p: u8*, p1p: u8*, p0p: u8*, q0p: u8*, q1p: u8*, q2p: u8*, alpha: i32, beta: i32, thr: i32): void {
+    var p1: i32 = *p1p;
+    var p0: i32 = *p0p;
+    var q0: i32 = *q0p;
+    var q1: i32 = *q1p;
+
+    if ((abs(p0 - q0) - alpha) & (abs(p1 - p0) - beta) & (abs(q1 - q0) - beta)) < 0 {
+        var p2: i32 = *p2p;
+        var q2: i32 = *q2p;
+        var ap = abs(p2 - p0);
+        var aq = abs(q2 - q0);
+        var delta = ((((q0 - p0) * 4) + (p1 - q1) + 4) >> 3);
+
+        var sp = ((ap - beta) >> 31);
+        var d2 = (((p2 + ((p0 + q0 + 1) >> 1)) >> 1) - p1) & sp;
+        d2 = clip_range(thr, d2);
+        *p1p = wrap_u8(p1 + d2);
+
+        var sq = ((aq - beta) >> 31);
+        d2 = (((q2 + ((p0 + q0 + 1) >> 1)) >> 1) - q1) & sq;
+        d2 = clip_range(thr, d2);
+        *q1p = wrap_u8(q1 + d2);
+
+        var tC = thr - sp - sq;
+        delta = clip_range(tC, delta);
+
+        *p0p = byteclip_deblock(p0 + delta);
+        *q0p = byteclip_deblock(q0 - delta);
+    }
+}
+
+// One pointer per row and the four columns of a strength written out (see deblock_luma_h_s4)
+fn deblock_luma_h(pix: u8*, stride: i32, alpha: i32, beta: i32, pthr: u8*, pstr: u8*): void {
+    var p2r = pix - 3 * stride;
+    var p1r = pix - 2 * stride;
+    var p0r = pix - stride;
+    var q0r = pix;
+    var q1r = pix + stride;
+    var q2r = pix + 2 * stride;
+    for (var i: i32 = 0; i < 4; i++) {
+        if pstr[i] != 0 {
+            var thr: i32 = pthr[i];
+            deblock_luma_h_column(p2r, p1r, p0r, q0r, q1r, q2r, alpha, beta, thr);
+            deblock_luma_h_column(p2r + 1, p1r + 1, p0r + 1, q0r + 1, q1r + 1, q2r + 1, alpha, beta, thr);
+            deblock_luma_h_column(p2r + 2, p1r + 2, p0r + 2, q0r + 2, q1r + 2, q2r + 2, alpha, beta, thr);
+            deblock_luma_h_column(p2r + 3, p1r + 3, p0r + 3, q0r + 3, q1r + 3, q2r + 3, alpha, beta, thr);
+        }
+        p2r += 4;
+        p1r += 4;
+        p0r += 4;
+        q0r += 4;
+        q1r += 4;
+        q2r += 4;
+    }
+}
+
+// s points at p1 of the row (see deblock_luma_v)
+fn deblock_chroma_v(pix: u8*, stride: i32, a: i32, b: i32, thr: u8*, str: u8*): void {
+    var s = pix - 2;
+    for (var i: i32 = 0; i < 8; i++) {
+        deblock_chroma_samples(s, s + 1, s + 2, s + 3, a, b, thr[(i >> 1)], str[(i >> 1)]);
+        s += stride;
+    }
+}
+
+// One pointer per row, and the two columns of each strength written out (see deblock_luma_h_s4)
+fn deblock_chroma_h(pix: u8*, stride: i32, a: i32, b: i32, thr: u8*, str: u8*): void {
+    var p1r = pix - 2 * stride;
+    var p0r = pix - stride;
+    var q0r = pix;
+    var q1r = pix + stride;
+    for (var k: i32 = 0; k < 4; k++) {
+        var t: i32 = thr[k];
+        var strength: i32 = str[k];
+        deblock_chroma_samples(p1r, p0r, q0r, q1r, a, b, t, strength);
+        deblock_chroma_samples(p1r + 1, p0r + 1, q0r + 1, q1r + 1, a, b, t, strength);
+        p1r += 2;
+        p0r += 2;
+        q0r += 2;
+        q1r += 2;
+    }
+}
+
+fn deblock_chroma(pix: u8*, stride: i32, par: DeblockParams*): void {
+    var alpha: u8* = &par.alpha[0];
+    var beta: u8* = &par.beta[0];
+    var thr: u8* = &par.tc0[0];
+    var strength: u8* = bits(u8*, &par.strength32[0]);
+    var a: i32 = alpha[0];
+    var b: i32 = beta[0];
+    for (var x: i32 = 0; x < 16; x += 8) {
+        var str = load_u32(strength + x);
+        if str != 0 && a != 0 {
+            deblock_chroma_v(pix + (x >> 1), stride, a, b, thr + x, strength + x);
+        }
+        a = alpha[1];
+        b = beta[1];
+    }
+    thr += 16;
+    strength += 16;
+    a = alpha[2];
+    b = beta[2];
+    for (var y: i32 = 0; y < 16; y += 8) {
+        var str = load_u32(strength + y);
+        if str != 0 && a != 0 {
+            deblock_chroma_h(pix, stride, a, b, thr + y, strength + y);
+        }
+        pix += 4 * stride;
+        a = alpha[3];
+        b = beta[3];
+    }
+}
+
+fn deblock_luma(pix: u8*, stride: i32, par: DeblockParams*): void {
+    var alpha: u8* = &par.alpha[0];
+    var beta: u8* = &par.beta[0];
+    var thr: u8* = &par.tc0[0];
+    var strength: u8* = bits(u8*, &par.strength32[0]);
+    var a: i32 = alpha[0];
+    var b: i32 = beta[0];
+    for (var x: i32 = 0; x < 16; x += 4) {
+        var str = load_u32(strength + x);
+        if wrap_u8(bits(i32, str)) == 4 {
+            deblock_luma_v_s4(pix + x, stride, a, b);
+        } else if str != 0 && a != 0 {
+            deblock_luma_v(pix + x, stride, a, b, thr + x, strength + x);
+        }
+        a = alpha[1];
+        b = beta[1];
+    }
+    a = alpha[2];
+    b = beta[2];
+    thr += 16;
+    strength += 16;
+    for (var y: i32 = 0; y < 16; y += 4) {
+        var str = load_u32(strength + y);
+        if wrap_u8(bits(i32, str)) == 4 {
+            deblock_luma_h_s4(pix, stride, a, b);
+        } else if str != 0 && a != 0 {
+            deblock_luma_h(pix, stride, a, b, thr + y, strength + y);
+        }
+        a = alpha[3];
+        b = beta[3];
+        pix += 4 * stride;
+    }
+}

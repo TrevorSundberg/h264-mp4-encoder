@@ -1,0 +1,703 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Properties, their limits, and every error message, for both encoders.
+import tower;
+import library.js;
+import library.js.node;
+import library.js_async;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.frames;
+import .support.mp4;
+import .support.package;
+
+var Defaults: u8* = '{ width: 0, height: 0, frameRate: 30, kbps: 0, speed: 0, quantizationParameter: 33, groupOfPictures: 20, temporalDenoise: false, desiredNaluBytes: 0, colorSpace: "bt709", onData: null, outputFilename: "output.mp4", debug: false }';
+var Locked: u8* = '["width", "height", "groupOfPictures", "temporalDenoise", "desiredNaluBytes", "colorSpace", "onData"]';
+
+// Settings that both encoders must refuse, and what they must say (the last two only the worker encoder).
+var InvalidCount: usize = 17;
+var Invalid: u8*[38] = {
+    '{ width: 0 }', "width must be an integer from 1 to 8176, not 0",
+    '{ height: 8177 }', "height must be an integer from 1 to 8176, not 8177",
+    '{ width: "64" }', "width must be an integer from 1 to 8176, not 64",
+    '{ width: NaN }', "width must be an integer from 1 to 8176, not NaN",
+    '{ speed: 11 }', "speed must be an integer from 0 to 10, not 11",
+    '{ speed: -1 }', "speed must be an integer from 0 to 10, not -1",
+    '{ quantizationParameter: 9 }', "quantizationParameter must be an integer from 10 to 51, not 9",
+    '{ quantizationParameter: 52 }', "quantizationParameter must be an integer from 10 to 51, not 52",
+    '{ kbps: -1 }', "kbps must be an integer from 0 to 2147483647, not -1",
+    '{ kbps: Infinity }', "kbps must be an integer from 0 to 2147483647, not Infinity",
+    '{ frameRate: 0 }', "frameRate must be greater than 0, not 0",
+    '{ frameRate: -30 }', "frameRate must be greater than 0, not -30",
+    '{ frameRate: NaN }', "frameRate must be greater than 0, not NaN",
+    '{ frameRate: Infinity }', "frameRate must be greater than 0, not Infinity",
+    '{ groupOfPictures: -1 }', "groupOfPictures must be an integer from 0 to 2147483647, not -1",
+    '{ desiredNaluBytes: -1 }', "desiredNaluBytes must be an integer from 0 to 2147483647, not -1",
+    '{ colorSpace: "srgb" }', 'colorSpace must be "bt709" or "bt601", not srgb',
+    // FRACTIONS, for the worker encoder.
+    '{ width: 64.5 }', "width must be an integer from 1 to 8176, not 64.5",
+    '{ speed: 1.5 }', "speed must be an integer from 0 to 10, not 1.5",
+};
+
+fn create(settings: JsValue): JsValue {
+    var encoder = wait(hme().call0("createH264MP4Encoder"));
+    js_global("Object").call3("assign", encoder, js_parse('{ width: 64, height: 48 }'), settings).must();
+    return encoder;
+}
+fn start(settings: JsValue): JsValue {
+    var encoder = create(settings);
+    encoder.call0("initialize").must();
+    return encoder;
+}
+
+// ---------------------------------------------------------------- synchronous encoder
+
+fn defaults(t: Test*): void {
+    var encoder = wait(hme().call0("createH264MP4Encoder"));
+    var all = js_parse(Defaults);
+    var names = js_global("Object").call1("keys", all);
+    var count = names.length();
+    for (var i: u32 = 0; i < count; i++) {
+        var name = names.at(i);
+        assert_equal(encoder.get_key(name), all.get_key(name), name);
+    }
+    // So that { ...encoder } and Object.assign see them, as they did in version 1.
+    var own = js_global("Object").call1("keys", encoder);
+    for (var i: u32 = 0; i < count; i++) {
+        var name = names.at(i);
+        assert_ok_with(js_includes(own, name), name);
+    }
+}
+
+fn initialize_with(t: Test*): void {
+    var settings = js_parse(Invalid[t.context * 2]);
+    var message = js_text(Invalid[t.context * 2 + 1]);
+    var encoder = create(settings);
+    assert_throws(encoder.call0("initialize"), error_like("RangeError", message), js_undefined());
+    // The mistake can be corrected.
+    encoder.assign(js_parse(Defaults).with("width", js_int(64)).with("height", js_int(48))).must();
+    encoder.call0("initialize").must();
+    encoder.call1("addFrameRgba", pattern(64, 48, 0)).must();
+    assert_equal(video_track(encoder.call0("finalize").must()).get("samples").get("length"), js_int(1), js_undefined());
+    encoder.call0("delete").must();
+}
+
+fn encode_five(settings: JsValue): JsValue {
+    var encoder = start(settings);
+    for (var i = 0; i < 5; i++) { encoder.call1("addFrameRgba", pattern(64, 48, i)).must(); }
+    var file = encoder.call0("finalize").must();
+    encoder.call0("delete").must();
+    return file;
+}
+
+fn fractions(t: Test*): void {
+    var settings = js_parse('{ width: 64.9, height: 48.5, speed: 2.9, quantizationParameter: 22.4, groupOfPictures: 3.5, desiredNaluBytes: 300.5 }');
+    var rounded = js_parse('{ width: 64, height: 48, speed: 2, quantizationParameter: 22, groupOfPictures: 3, desiredNaluBytes: 300 }');
+    var encoder = create(settings);
+    var names = js_global("Object").call1("keys", rounded);
+    var count = names.length();
+    for (var i: u32 = 0; i < count; i++) {
+        var name = names.at(i);
+        assert_equal(encoder.get_key(name), rounded.get_key(name), name);
+    }
+    encoder.call0("delete").must();
+    assert_deep_equal(encode_five(settings), encode_five(rounded), js_undefined());
+    assert_deep_equal(encode_five(js_parse('{ kbps: 1234.5 }')), encode_five(js_parse('{ kbps: 1234 }')), js_undefined());
+    assert_deep_equal(encode_five(js_parse('{ kbps: 900000 }')), encode_five(js_parse('{ kbps: 800000 }')), js_undefined());
+}
+
+fn reject_invalid_rate(encoder: JsValue, after_frame: bool): void {
+    var changes = js_parse('[["speed", 11], ["quantizationParameter", 9], ["kbps", -1], ["frameRate", 0]]');
+    for (var i: u32 = 0; i < 4; i++) {
+        var name = changes.at(i).at(0);
+        var good = encoder.get_key(name);
+        if after_frame { encoder.call1("addFrameRgba", pattern(64, 48, convert(i32, i))).must(); }
+        encoder.set_key(name, changes.at(i).at(1));
+        assert_throws(encoder.call1("addFrameRgba", pattern(64, 48, 0)), error_class("RangeError"), name);
+        encoder.set_key(name, good);
+    }
+}
+
+fn rate_settings(t: Test*): void {
+    var encoder = start(js_object());
+    reject_invalid_rate(encoder, false);
+    encoder.call1("addFrameRgba", pattern(64, 48, 0)).must();
+    encoder.set_number("speed", 10.0);
+    encoder.set_number("quantizationParameter", 45.0);
+    encoder.call1("addFrameRgba", pattern(64, 48, 1)).must();
+    encoder.set_number("kbps", 500.0);
+    encoder.call1("addFrameRgba", pattern(64, 48, 2)).must();
+    encoder.set_number("frameRate", 0.0 / 0.0);
+    assert_throws(encoder.call0("finalize"), error_message("frameRate must be greater than 0, not NaN"), js_undefined());
+    encoder.set_number("frameRate", 25.0);
+    assert_equal(video_track(encoder.call0("finalize").must()).get("samples").get("length"), js_int(3), js_undefined());
+    encoder.call0("delete").must();
+}
+
+// A successful check can be reused only until the next change, including one after a successful frame.
+fn changed_rate(t: Test*): void {
+    var encoder = start(js_object());
+    reject_invalid_rate(encoder, true);
+    assert_equal(video_track(encoder.call0("finalize").must()).get("samples").get("length"), js_int(4), js_undefined());
+    encoder.call0("delete").must();
+}
+
+fn locked(t: Test*): void {
+    var encoder = start(js_object());
+    var names = js_parse(Locked);
+    var count = names.length();
+    for (var i: u32 = 0; i < count; i++) {
+        var name = names.at(i);
+        var before_value = encoder.get_key(name);
+        assert_throws(encoder.store_key(name, js_int(2)), js_object().with("message", fmt("Cannot set {} after initialize").v(name).js()), js_undefined());
+        assert_equal(encoder.get_key(name), before_value, js_undefined());
+    }
+    var all = js_parse(Defaults);
+    var keys = js_global("Object").call1("keys", all);
+    var key_count = keys.length();
+    for (var i: u32 = 0; i < key_count; i++) {
+        var name = keys.at(i);
+        if !js_includes(names, name) { encoder.set_key(name, all.get_key(name)); }
+    }
+    encoder.call1("addFrameRgba", pattern(64, 48, 0)).must();
+    encoder.call0("finalize").must();
+    for (var i: u32 = 0; i < count; i++) {
+        var name = names.at(i);
+        encoder.store_key(name, all.get_key(name)).must();
+    }
+    encoder.call0("delete").must();
+}
+
+var UseCount: u32 = 7;
+var UseNames: u8*[7] = {"addFrameRgba", "addFrameYuv", "addFrame", "addFrameCanvas", "addAudioTrack", "addAudioChunk", "finalize"};
+
+fn use_encoder(encoder: JsValue, use: u32): JsValue {
+    if use == 0 { return encoder.call1("addFrameRgba", pattern(64, 48, 0)); }
+    if use == 1 { return encoder.call1("addFrameYuv", js_new1("Uint8Array", js_number(64.0 * 48.0 * 1.5))); }
+    if use == 2 { return encoder.call2("addFrame", pattern(64, 48, 0), js_literal("bgra")); }
+    if use == 3 { return encoder.call1("addFrameCanvas", js_parse('{ width: 64, height: 48 }')); }
+    if use == 4 { return encoder.call1("addAudioTrack", js_parse('{ codec: "aac", sampleRate: 48000, numberOfChannels: 2 }')); }
+    if use == 5 { return encoder.call1("addAudioChunk", js_new1("Uint8Array", js_int(10))); }
+    return encoder.call0("finalize");
+}
+
+fn each_throws(encoder: JsValue, message: u8*): void {
+    for (var use: u32 = 0; use < UseCount; use++) {
+        assert_throws(use_encoder(encoder, use), error_message(message), js_text(UseNames[use]));
+    }
+}
+
+fn use_at_wrong_time(t: Test*): void {
+    var encoder = create(js_object());
+    each_throws(encoder, "Function initialize has not been called");
+    encoder.call0("initialize").must();
+    assert_throws(encoder.call0("initialize"), error_message("Cannot call initialize more than once without calling finalize"), js_undefined());
+    assert_throws(encoder.call0("finalize"), error_message("No frames were added"), js_undefined());
+    encoder.call1("addFrameRgba", pattern(64, 48, 0)).must();
+    encoder.call0("finalize").must();
+    each_throws(encoder, "Function initialize has not been called");
+    encoder.call0("delete").must();
+    each_throws(encoder, "The encoder was deleted");
+    assert_throws(encoder.call0("initialize"), error_message("The encoder was deleted"), js_undefined());
+    encoder.call0("delete").must(); // Harmless.
+}
+
+fn frame_message(format: u8*, wanted: i32, actual: i32): JsValue {
+    return error_like("RangeError", fmt("A 64x48 {} frame has {} bytes, not {}").s(format).i(wanted).i(actual).js());
+}
+
+fn wrong_frames(t: Test*): void {
+    var encoder = start(js_object());
+    assert_throws(encoder.call1("addFrameRgba", js_new1("Uint8Array", js_int(64 * 48 * 3))), frame_message("rgba", 12288, 9216), js_undefined());
+    assert_throws(encoder.call1("addFrameRgba", js_new1("Uint8Array", js_int(0))), frame_message("rgba", 12288, 0), js_undefined());
+    var detached = pattern(64, 48, 0);
+    transfer_away(detached);
+    assert_throws(encoder.call1("addFrameRgba", detached), error_class("TypeError"), js_literal("detached frame"));
+    assert_throws(encoder.call1("addFrameYuv", js_new1("Uint8Array", js_int(12288))), frame_message("i420", 4608, 12288), js_undefined());
+    assert_throws(encoder.call2("addFrame", js_new1("Uint8Array", js_int(1)), js_literal("nv12")), frame_message("nv12", 4608, 1), js_undefined());
+    assert_throws(encoder.call2("addFrame", js_new1("Uint8Array", js_int(12288)), js_literal("argb")),
+        error_named("RangeError", "Unknown pixel format: argb"), js_undefined());
+    var durations = js_parse('[0, -1, NaN, Infinity]');
+    for (var i: u32 = 0; i < 4; i++) {
+        var duration = durations.at(i);
+        assert_throws(encoder.call2("addFrameRgba", pattern(64, 48, 0), js_object().with("duration", duration)),
+            error_like("RangeError", fmt("duration must be greater than 0, not {}").v(duration).js()), js_undefined());
+    }
+    // None of them left anything behind.
+    encoder.call1("addFrameRgba", pattern(64, 48, 0)).must();
+    assert_equal(video_track(encoder.call0("finalize").must()).get("samples").get("length"), js_int(1), js_undefined());
+    encoder.call0("delete").must();
+}
+
+fn encode_buffer(buffer: JsValue): JsValue {
+    var encoder = start(js_object());
+    encoder.call1("addFrameRgba", buffer).must();
+    var file = encoder.call0("finalize").must();
+    encoder.call0("delete").must();
+    return file;
+}
+
+fn buffer_types(t: Test*): void {
+    var rgba = pattern(64, 48, 3);
+    var length = rgba.get_i32("length");
+    var padded = js_new1("Uint8Array", js_int(length + 7));
+    padded.call2("set", rgba, js_int(7)).must();
+    var shared = js_new1("Uint8Array", js_new1("SharedArrayBuffer", js_int(length)));
+    shared.call1("set", rgba).must();
+    var wanted = encode_buffer(rgba);
+    var buffer = rgba.get("buffer");
+    var names = js_array();
+    var buffers = js_array();
+    names.push(js_literal("ArrayBuffer")); buffers.push(buffer);
+    names.push(js_literal("Uint8ClampedArray")); buffers.push(js_new1("Uint8ClampedArray", rgba));
+    names.push(js_literal("Int8Array")); buffers.push(js_new1("Int8Array", buffer));
+    names.push(js_literal("Uint32Array")); buffers.push(js_new1("Uint32Array", buffer));
+    names.push(js_literal("DataView")); buffers.push(js_new1("DataView", buffer));
+    names.push(js_literal("offset view")); buffers.push(padded.call1("subarray", js_int(7)));
+    names.push(js_literal("Buffer")); buffers.push(js_global("Buffer").call1("from", rgba));
+    var shadowed = rgba.call0("slice").must();
+    js_global("Object").call3("defineProperty", shadowed, js_literal("length"), js_object().with("value", js_int(1))).must();
+    names.push(js_literal("shadowed length")); buffers.push(shadowed);
+    names.push(js_literal("SharedArrayBuffer")); buffers.push(shared.get("buffer"));
+    names.push(js_literal("shared view")); buffers.push(shared);
+    var growable = js_new2("SharedArrayBuffer", js_int(length), js_object().with("maxByteLength", js_int(length + 16))).must();
+    js_new1("Uint8Array", growable).call1("set", rgba).must();
+    names.push(js_literal("growable shared buffer")); buffers.push(growable);
+    var count = names.length();
+    for (var i: u32 = 0; i < count; i++) { assert_deep_equal(encode_buffer(buffers.at(i)), wanted, names.at(i)); }
+    var text = js_literal("~").call1("repeat", js_int(64 * 48 * 4));
+    assert_deep_equal(encode_buffer(text), encode_buffer(js_new0("TextEncoder").call1("encode", text)), js_literal("string"));
+}
+
+fn once(encoder: JsValue, width: i32, height: i32): JsValue {
+    encoder.assign(js_object().with("width", js_int(width)).with("height", js_int(height))).must();
+    encoder.call0("initialize").must();
+    for (var i = 0; i < 5; i++) { encoder.call1("addFrameRgba", pattern(width, height, i)).must(); }
+    return encoder.call0("finalize").must();
+}
+
+fn reuse(t: Test*): void {
+    var reused = wait(hme().call0("createH264MP4Encoder"));
+    var sizes: i32[10] = {64, 48, 64, 48, 130, 66, 16, 16, 320, 180};
+    for (var s = 0; s < 5; s++) {
+        var fresh = wait(hme().call0("createH264MP4Encoder"));
+        var width = sizes[s * 2];
+        var height = sizes[s * 2 + 1];
+        assert_deep_equal(once(reused, width, height), once(fresh, width, height), fmt("{}x{}").i(width).i(height).js());
+        fresh.call0("delete").must();
+    }
+    reused.call0("delete").must();
+}
+
+fn debug_logs(t: Test*): void {
+    var log = t.mock_method(js_global("console"), js_literal("log"), js_undefined());
+    var encoder = start(js_parse('{ debug: true }'));
+    for (var i = 0; i < 3; i++) { encoder.call1("addFrameRgba", pattern(64, 48, i)).must(); }
+    encoder.call0("finalize").must();
+    encoder.call0("delete").must();
+    assert_equal_int(convert(i64, log.call_count()), 3, js_undefined());
+    assert_match(log.arguments(0).at(0), "^frame=0, key=true, bytes=\\d+$", "", js_undefined());
+    assert_match(log.arguments(2).at(0), "^frame=2, key=false, bytes=\\d+$", "", js_undefined());
+}
+
+fn alone(index: i32): JsValue {
+    var encoder = start(js_object());
+    for (var i = 0; i < 6; i++) { encoder.call1("addFrameRgba", pattern(64, 48, i * index)).must(); }
+    var file = encoder.call0("finalize").must();
+    encoder.call0("delete").must();
+    return file;
+}
+
+fn two_encoders(t: Test*): void {
+    var a = start(js_parse('{ outputFilename: "a.mp4" }'));
+    var b = start(js_parse('{ outputFilename: "b.mp4" }'));
+    for (var i = 0; i < 6; i++) {
+        a.call1("addFrameRgba", pattern(64, 48, i)).must();
+        b.call1("addFrameRgba", pattern(64, 48, i * 9)).must();
+    }
+    var a_file = a.call0("finalize").must();
+    assert_deep_equal(a_file, alone(1), js_undefined());
+    a.call0("delete").must();
+    var b_file = b.call0("finalize").must();
+    assert_deep_equal(b_file, alone(9), js_undefined());
+    b.call0("delete").must();
+}
+
+fn proxy(t: Test*): void {
+    var direct = start(js_object());
+    direct.call1("addFrameRgba", pattern(64, 48, 0)).must();
+    var proxied = js_new2("Proxy", wait(hme().call0("createH264MP4Encoder")), js_object());
+    proxied.set_number("width", 64.0);
+    proxied.set_number("height", 48.0);
+    proxied.call0("initialize").must();
+    proxied.call1("addFrameRgba", pattern(64, 48, 0)).must();
+    var file = proxied.call0("finalize").must();
+    assert_deep_equal(file, direct.call0("finalize").must(), js_undefined());
+    assert_deep_equal(proxied.get("FS").call1("readFile", proxied.get("outputFilename")), file, js_undefined());
+    proxied.call0("delete").must();
+    direct.call0("delete").must();
+}
+
+fn synchronous_suite(context: usize): void {
+    test("defaults", defaults, 0);
+    for (var i: usize = 0; i < InvalidCount; i++) {
+        test(fmt("initialize with {}").j(js_parse(Invalid[i * 2])).text(), initialize_with, i);
+    }
+    test("fractions are rounded down and any bitrate is accepted, as in version 1", fractions, 0);
+    test("rate settings may change between frames, and are checked then", rate_settings, 0);
+    test("after a valid frame, every changed rate setting is checked again", changed_rate, 0);
+    test("the size and structure are locked between initialize and finalize", locked, 0);
+    test("use before initialize, after finalize, and after delete", use_at_wrong_time, 0);
+    test("wrong frames", wrong_frames, 0);
+    test("every documented buffer type", buffer_types, 0);
+    test("reuse after finalize, also with another size", reuse, 0);
+    test("debug logs every frame", debug_logs, 0);
+    test("two encoders do not disturb each other", two_encoders, 0);
+    test("works behind a Proxy (issue #19)", proxy, 0);
+}
+
+// ---------------------------------------------------------------- FS
+
+fn holds_the_file(t: Test*): void {
+    var encoder = start(js_parse('{ outputFilename: "movie.mp4" }'));
+    encoder.call1("addFrameRgba", solid(64, 48, 10, 200, 30)).must();
+    var file = encoder.call0("finalize").must();
+    encoder.call0("delete").must();
+    // Files outlive the encoder, and all encoders share them.
+    var fs = wait(hme().call0("createH264MP4Encoder")).get("FS");
+    assert_deep_equal(fs.call1("readFile", js_literal("movie.mp4")), file, js_undefined());
+    assert_deep_equal(fs.call1("readFile", js_literal("/movie.mp4")), file, js_undefined());
+    assert_deep_equal(fs.call2("readFile", js_literal("./movie.mp4"), js_parse('{ encoding: "binary" }')), file, js_undefined());
+    assert_deep_equal(fs.call1("stat", js_literal("movie.mp4")), js_object().with("size", file.get("length")), js_undefined());
+    assert_ok(js_includes(fs.call1("readdir", js_literal("/")).must(), js_literal("movie.mp4")), "readdir includes movie.mp4");
+    fs.call2("rename", js_literal("movie.mp4"), js_literal("renamed.mp4")).must();
+    assert_throws(fs.call1("readFile", js_literal("movie.mp4")), error_message("No such file: movie.mp4"), js_undefined());
+    assert_equal(fs.call1("stat", js_literal("renamed.mp4")).must().get("size"), file.get("length"), js_undefined());
+    fs.call1("unlink", js_literal("renamed.mp4")).must();
+    assert_ok(!js_includes(fs.call1("readdir", js_literal("/")).must(), js_literal("renamed.mp4")), "readdir does not include renamed.mp4");
+    var pattern_matcher = js_regex("No such file: renamed\\.mp4", "");
+    assert_throws(fs.call1("unlink", js_literal("renamed.mp4")), pattern_matcher, js_undefined());
+    assert_throws(fs.call1("stat", js_literal("renamed.mp4")), pattern_matcher, js_undefined());
+    assert_throws(fs.call2("rename", js_literal("renamed.mp4"), js_literal("x")), pattern_matcher, js_undefined());
+}
+
+fn transfer_away(file: JsValue): void {
+    var buffers = js_array();
+    buffers.push(file.get("buffer"));
+    js_global_this().call2("structuredClone", file, js_object().with("transfer", buffers)).must();
+}
+
+fn copies_in_and_out(t: Test*): void {
+    var encoder = start(js_object());
+    encoder.call1("addFrameRgba", pattern(64, 48, 0)).must();
+    var file = encoder.call0("finalize").must();
+    encoder.call0("delete").must();
+    var original = file.call0("slice");
+    transfer_away(file);
+    var fs = encoder.get("FS");
+    assert_deep_equal(fs.call1("readFile", js_literal("output.mp4")), original, js_undefined());
+    fs.call1("readFile", js_literal("output.mp4")).must().call1("fill", js_int(0)).must();
+    assert_deep_equal(fs.call1("readFile", js_literal("output.mp4")), original, js_undefined());
+    var data = js_new1("Uint8Array", js_parse('[1, 2, 3]'));
+    fs.call2("writeFile", js_literal("bytes"), data).must();
+    data.call1("fill", js_int(0)).must();
+    assert_deep_equal(fs.call1("readFile", js_literal("bytes")), js_new1("Uint8Array", js_parse('[1, 2, 3]')), js_undefined());
+    fs.call1("unlink", js_literal("bytes")).must();
+}
+
+fn folders(t: Test*): void {
+    var encoder = wait(hme().call0("createH264MP4Encoder"));
+    var fs = encoder.get("FS");
+    fs.call1("mkdir", js_literal("/videos")).must();
+    encoder.assign(js_parse('{ width: 64, height: 48, outputFilename: "/videos/first.mp4" }')).must();
+    encoder.call0("initialize").must();
+    encoder.call1("addFrameRgba", pattern(64, 48, 0)).must();
+    var file = encoder.call0("finalize").must();
+    encoder.call0("delete").must();
+    assert_deep_equal(fs.call1("readFile", js_literal("/videos/first.mp4")), file, js_undefined());
+    var paths = js_parse('["/videos", "videos/", "./videos"]');
+    for (var i: u32 = 0; i < 3; i++) {
+        assert_deep_equal(fs.call1("readdir", paths.at(i)), js_parse('[".", "..", "first.mp4"]'), js_undefined());
+    }
+    var roots = js_parse('["/", ".", "./", ""]');
+    for (var i: u32 = 0; i < 4; i++) {
+        assert_ok_with(js_includes(fs.call1("readdir", roots.at(i)).must(), js_literal("videos")), roots.at(i));
+    }
+    fs.call1("unlink", js_literal("/videos/first.mp4")).must();
+}
+
+fn write_text(t: Test*): void {
+    var fs = wait(hme().call0("createH264MP4Encoder")).get("FS");
+    fs.call2("writeFile", js_literal("note.txt"), js_literal("héllo")).must();
+    assert_equal(fs.call2("readFile", js_literal("note.txt"), js_parse('{ encoding: "utf8" }')), js_literal("héllo"), js_undefined());
+    assert_deep_equal(fs.call1("readFile", js_literal("note.txt")), js_new0("TextEncoder").call1("encode", js_literal("héllo")), js_undefined());
+    fs.call2("writeFile", js_literal("note.txt"), js_new1("Uint8Array", js_parse('[1, 2]')).call1("subarray", js_int(1))).must();
+    assert_deep_equal(fs.call1("readFile", js_literal("note.txt")), js_new1("Uint8Array", js_parse('[2]')), js_undefined());
+    fs.call1("unlink", js_literal("note.txt")).must();
+}
+
+fn own_copy(t: Test*): void {
+    var encoder = start(js_parse('{ outputFilename: "kept.mp4" }'));
+    encoder.call1("addFrameRgba", solid(64, 48, 10, 200, 30)).must();
+    var file = encoder.call0("finalize").must();
+    var wanted = file.call0("slice");
+    transfer_away(file);
+    assert_equal(file.get("length"), js_int(0), js_undefined());
+    encoder.get("FS").call1("readFile", js_literal("kept.mp4")).must().call1("fill", js_int(0)).must();
+    assert_deep_equal(encoder.get("FS").call1("readFile", js_literal("kept.mp4")), wanted, js_undefined());
+    encoder.get("FS").call1("unlink", js_literal("kept.mp4")).must();
+    encoder.call0("delete").must();
+}
+
+fn fs_suite(context: usize): void {
+    test("holds the file that finalize returns, under outputFilename", holds_the_file, 0);
+    test("copies what goes in and out, so a file can be transferred or changed", copies_in_and_out, 0);
+    test("folders", folders, 0);
+    test("writeFile and text", write_text, 0);
+    test("keeps its own copy, so transferring or changing an array does not harm the file", own_copy, 0);
+}
+
+// ---------------------------------------------------------------- worker encoder
+
+struct SettingsTests { collect: JsValue; }
+var settings_tests: SettingsTests = default;
+
+// Bytes in arrays. Node frees them some time after collecting them, and those of a worker when it has ended.
+fn memory(): f64 {
+    for (var i = 0; i < 10; i++) {
+        wait(sleep(20.0));
+        settings_tests.collect.invoke0().must();
+    }
+    return js_global("process").call0("memoryUsage").get_number("arrayBuffers");
+}
+
+fn open(settings: JsValue): JsValue {
+    return hme().call1("createH264MP4WorkerEncoder", js_parse('{ width: 64, height: 48, workers: 1 }').assign(settings));
+}
+
+fn create_with(t: Test*): void {
+    var settings = js_parse(Invalid[t.context * 2]);
+    assert_rejects(open(settings), error_like("RangeError", js_text(Invalid[t.context * 2 + 1])), js_undefined());
+}
+
+var WorkerValues: u8* = '[0, -1, 1.5, NaN]';
+
+fn bad_workers(t: Test*): void {
+    var workers = js_parse(WorkerValues).at(convert(u32, t.context));
+    assert_rejects(open(js_object().with("workers", workers)),
+        error_like("RangeError", fmt("workers must be a positive integer, not {}").v(workers).js()), js_undefined());
+}
+
+fn worker_defaults(t: Test*): void {
+    var encoder = wait(hme().call1("createH264MP4WorkerEncoder", js_parse('{ width: 64, height: 48 }')));
+    var values = js_array();
+    values.push(encoder.get("frameRate"));
+    values.push(encoder.get("kbps"));
+    values.push(encoder.get("speed"));
+    values.push(encoder.get("quantizationParameter"));
+    assert_deep_equal(values, js_parse('[30, 0, 0, 33]'), js_undefined());
+    var workers = encoder.get_number("workers");
+    assert_ok(workers >= 1.0 && workers <= 8.0, "encoder.workers >= 1 && encoder.workers <= 8");
+    encoder.call0("delete").must();
+    var single = wait(open(js_parse('{ workers: 4, groupOfPictures: 0 }')));
+    assert_equal(single.get("workers"), js_int(1), js_literal("There is only one group to encode"));
+    single.call0("delete").must();
+}
+
+fn short_queue(t: Test*): void {
+    var cases = js_parse('[[{ maxQueuedFrames: 20 }, 2], [{ maxQueuedFrames: 40 }, 3], [{}, 8], [{ maxQueuedFrames: 1000 }, 8]]');
+    for (var i: u32 = 0; i < 4; i++) {
+        var settings = cases.at(i).at(0);
+        var encoder = wait(open(js_parse('{ workers: 8, groupOfPictures: 20 }').assign(settings)));
+        encoder.call0("delete").must();
+        assert_equal(encoder.get("workers"), cases.at(i).at(1), js_json(settings));
+    }
+}
+
+fn key_frame_distance(t: Test*): void {
+    var sizes: i32[12] = {64, 48, 20, 1920, 1080, 20, 2560, 1440, 12, 3840, 2160, 5};
+    for (var s = 0; s < 4; s++) {
+        var width = sizes[s * 3];
+        var height = sizes[s * 3 + 1];
+        var wanted = sizes[s * 3 + 2];
+        var data = js_new1("Uint8Array", js_int(width * height * 3 / 2)).call1("fill", js_int(128));
+        var worker_counts: i32[2] = {1, 3};
+        for (var w = 0; w < 2; w++) {
+            var settings = js_object().with("width", js_int(width)).with("height", js_int(height)).with("workers", js_int(worker_counts[w]))
+                .with("speed", js_int(10));
+            var encoder = wait(open(settings));
+            for (var i = 0; i <= wanted; i++) {
+                wait(encoder.call1("addFrame", js_object().with("data", data).with("format", js_literal("i420"))));
+            }
+            var samples = video_track(wait(encoder.call0("finalize"))).get("samples");
+            var keys = js_array();
+            var count = samples.length();
+            for (var i: u32 = 0; i < count; i++) {
+                if samples.at(i).get("isKey").truthy() { keys.push(js_number(convert(f64, i))); }
+            }
+            encoder.call0("delete").must();
+            assert_deep_equal(keys, js_array2(js_int(0), js_int(wanted)), fmt("{}x{} with {} workers").i(width).i(height).i(worker_counts[w]).js());
+        }
+        data.release();
+    }
+}
+
+fn transferred_not_kept(t: Test*): void {
+    var size = 640 * 480 * 4;
+    var encoder = wait(open(js_parse('{ width: 640, height: 480, speed: 10 }')));
+    var before_bytes = memory();
+    for (var i = 0; i < 100; i++) {
+        var scope = js_scope_open();
+        var frame_data = js_new1("Uint8Array", js_int(size));
+        wait(encoder.call1("addFrame", js_object().with("data", frame_data).with("format", js_literal("rgba")).with("transfer", js_bool(true))));
+        scope.close();
+    }
+    var ending = js_scope_open();
+    wait(encoder.call0("finalize"));
+    ending.close();
+    var kept = (memory() - before_bytes) / convert(f64, size);
+    encoder.call0("delete").must();
+    assert_ok_with(kept < 10.0, fmt("{} of 100 frames are still in memory").fixed(kept, 0).js());
+}
+
+fn video_not_kept(t: Test*): void {
+    var size = 32 << 20;
+    var ends: u8*[2] = {"finalize", "delete"};
+    for (var e = 0; e < 2; e++) {
+        var encoder = wait(open(js_object()));
+        wait(encoder.call1("addFrame", js_object().with("data", pattern(64, 48, 0)).with("format", js_literal("rgba"))));
+        encoder.call1("addAudioTrack", js_parse('{ codec: "aac", sampleRate: 48000, numberOfChannels: 2 }')).must();
+        var before_bytes = memory();
+        var scope = js_scope_open();
+        encoder.call1("addAudioChunk", js_new1("Uint8Array", js_int(size))).must(); // Kept in the same way as video.
+        scope.close();
+        assert_ok(memory() - before_bytes > convert(f64, size / 2), "the chunk is in memory");
+        // The encoder keeps neither the promise nor the file, which hold the chunk: a scope releases both.
+        var ending = js_scope_open();
+        if e == 0 { wait(encoder.call0("finalize")); } else { wait(encoder.call0("delete")); }
+        ending.close();
+        var kept = memory() - before_bytes;
+        assert_ok_with(kept < convert(f64, size / 2), fmt("{} MB are still in memory after {}").fixed(kept / 1000000.0, 0).s(ends[e]).js());
+        encoder.call0("delete").must();
+    }
+}
+
+fn delete_after_finalize(t: Test*): void {
+    var encoder = wait(open(js_parse('{ groupOfPictures: 1 }')));
+    wait(encoder.call1("addFrame", js_object().with("data", pattern(64, 48, 0)).with("format", js_literal("rgba"))));
+    encoder.call1("addAudioTrack", js_parse('{ codec: "aac", sampleRate: 48000, numberOfChannels: 2 }')).must();
+    wait(sleep(500.0)); // Now the worker is done.
+    var file = encoder.call0("finalize").must();
+    encoder.call0("delete").must();
+    assert_equal(video_track(wait(file)).get("samples").get("length"), js_int(1), js_undefined());
+    var empty = wait(open(js_object()));
+    var nothing = empty.call0("finalize").must();
+    empty.call0("delete").must();
+    assert_rejects(nothing, error_message("No frames were added"), js_undefined());
+}
+
+fn worker_wrong_frames(t: Test*): void {
+    var encoder = wait(open(js_object()));
+    var frame_data = pattern(64, 48, 0);
+    var frame_object = js_object().with("data", frame_data).with("format", js_literal("rgba"));
+    // ImageData can keep its width and height after the pixels have been transferred away.
+    var image = js_object().with("width", js_int(64)).with("height", js_int(48));
+    image.set_key(js_global("Symbol").get("toStringTag"), js_literal("ImageData"));
+    var pixels = js_new1("Uint8ClampedArray", frame_data);
+    image.set("data", pixels);
+    transfer_away(pixels);
+    assert_rejects(encoder.call1("addFrame", image), error_class("RangeError"), js_literal("detached image"));
+    image.set("data", js_new1("Uint8ClampedArray", js_int(64 * 48 * 4 - 1)));
+    assert_rejects(encoder.call1("addFrame", image), error_class("RangeError"), js_literal("short image"));
+    assert_rejects(encoder.call1("addFrame", js_object().with("data", js_new1("Uint8Array", js_int(5))).with("format", js_literal("rgba"))),
+        error_named("RangeError", "A 64x48 rgba frame has 12288 bytes, not 5"), js_undefined());
+    assert_rejects(encoder.call1("addFrame", js_object().with("data", frame_data).with("format", js_literal("argb"))),
+        error_named("TypeError", "Unsupported frame source or pixel format"), js_undefined());
+    assert_rejects(encoder.call1("addFrame", frame_data), error_named("TypeError", "Unsupported frame source or pixel format"), js_undefined());
+    assert_rejects(encoder.call2("addFrame", frame_object, js_parse('{ duration: 0 }')),
+        error_named("RangeError", "duration must be greater than 0, not 0"), js_undefined());
+    var changes = js_parse('[["speed", 11], ["quantizationParameter", 9], ["kbps", 1.5], ["frameRate", -1]]');
+    for (var i: u32 = 0; i < 4; i++) {
+        var name = changes.at(i).at(0);
+        var good = encoder.get_key(name);
+        encoder.set_key(name, changes.at(i).at(1));
+        assert_rejects(encoder.call1("addFrame", frame_object), error_class("RangeError"), name);
+        encoder.set_key(name, good);
+    }
+    wait(encoder.call1("addFrame", frame_object));
+    assert_equal(video_track(wait(encoder.call0("finalize"))).get("samples").get("length"), js_int(1), js_undefined());
+    assert_rejects(encoder.call1("addFrame", frame_object), error_message("The video is already finished"), js_undefined());
+    assert_rejects(encoder.call0("finalize"), error_message("The video is already finished"), js_undefined());
+    encoder.call0("delete").must();
+    assert_rejects(encoder.call1("addFrame", frame_object), error_message("The encoder was deleted"), js_undefined());
+    assert_rejects(encoder.call0("finalize"), error_message("The encoder was deleted"), js_undefined());
+    assert_throws(encoder.call1("addAudioChunk", js_new1("Uint8Array", js_int(1))), error_message("The encoder was deleted"), js_undefined());
+    encoder.call0("delete").must(); // Harmless.
+}
+
+fn without_frames(t: Test*): void {
+    var encoder = wait(open(js_object()));
+    assert_rejects(encoder.call0("finalize"), error_message("No frames were added"), js_undefined());
+    encoder.call0("delete").must();
+}
+
+fn encode_with_worker(worker: JsValue): JsValue {
+    var encoder = wait(open(js_object().with("worker", worker)));
+    wait(encoder.call1("addFrame", js_object().with("data", pattern(64, 48, 0)).with("format", js_literal("rgba"))));
+    var file = wait(encoder.call0("finalize"));
+    encoder.call0("delete").must();
+    return file;
+}
+
+fn worker_script(t: Test*): void {
+    var wanted = encode_with_worker(js_undefined());
+    assert_deep_equal(encode_with_worker(js_new1("URL", package_resolve(js_literal("h264-mp4-encoder/worker")))), wanted, js_literal("URL"));
+    assert_deep_equal(encode_with_worker(package_require_resolve("h264-mp4-encoder/worker").must()), wanted, js_literal("path"));
+    var here = js_path_join(tests_root(), js_literal("node"));
+    var missing = js_node_builtin("node:url").call1("pathToFileURL", js_path_join(here, js_literal("missing.js")));
+    assert_rejects(open(js_object().with("worker", missing)), js_regex("missing\\.js", ""), js_undefined());
+}
+
+fn transfer_gives_away(t: Test*): void {
+    var encoder = wait(open(js_object()));
+    var kept = pattern(64, 48, 0);
+    var given = pattern(64, 48, 1);
+    wait(encoder.call1("addFrame", js_object().with("data", kept).with("format", js_literal("rgba"))));
+    wait(encoder.call1("addFrame", js_object().with("data", given).with("format", js_literal("rgba")).with("transfer", js_bool(true))));
+    assert_equal(kept.get("length"), js_int(12288), js_undefined());
+    assert_equal(given.get("length"), js_int(0), js_undefined());
+    assert_equal(video_track(wait(encoder.call0("finalize"))).get("samples").get("length"), js_int(2), js_undefined());
+    encoder.call0("delete").must();
+}
+
+fn worker_suite(context: usize): void {
+    for (var i: usize = 0; i < InvalidCount + 2; i++) {
+        test(fmt("create with {}").j(js_parse(Invalid[i * 2])).text(), create_with, i);
+    }
+    var values = js_parse(WorkerValues);
+    for (var i: usize = 0; i < 4; i++) {
+        test(fmt("{} workers").v(values.at(convert(u32, i))).text(), bad_workers, i);
+    }
+    test("defaults, and the number of workers", worker_defaults, 0);
+    test("workers that a short queue cannot keep busy are not started", short_queue, 0);
+    test("the default distance between key frames depends on the size, not on the machine", key_frame_distance, 0);
+    test("transferred frames are not kept", transferred_not_kept, 0);
+    test("a finished or deleted encoder does not keep the video", video_not_kept, 0);
+    test("delete right after finalize does not harm a file that is complete", delete_after_finalize, 0);
+    test("wrong frames reject, and leave the encoder usable", worker_wrong_frames, 0);
+    test("a video without frames", without_frames, 0);
+    test("the worker script from a file", worker_script, 0);
+    test("transfer gives the memory away, and the default does not", transfer_gives_away, 0);
+}
+
+fn register(): void {
+    package_open();
+    js_node_builtin("node:v8").call1("setFlagsFromString", js_literal("--expose-gc")).must();
+    settings_tests.collect = js_node_builtin("node:vm").call1("runInNewContext", js_literal("gc")).must().keep();
+    describe("synchronous encoder", synchronous_suite, 0);
+    describe("FS", fs_suite, 0);
+    describe("worker encoder", worker_suite, 0);
+}
+
+export fn test_main(host: u32): u32 { return run_test_file(host, register); }

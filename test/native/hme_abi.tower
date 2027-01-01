@@ -1,0 +1,54 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The C ABI of the module as foreign declarations, for test programs that link the module's units
+// (src/module/encoder.tower, src/audio/audio.tower, src/mp4/muxer.tower) as separately compiled objects, as the
+// package build does: the units together are larger than one compilation of Tower allows. The values (formats,
+// tracks, codecs...) are in src/module/hme.tower.
+import tower;
+
+// H.264 encoder (src/module/encoder.tower)
+extern fn hme_encoder_create(width: u32, height: u32, gop: u32, denoise: u32, matrix: u32, fps: f64, kbps: u32): void*;
+extern fn hme_encoder_destroy(encoder: void*): void;
+extern fn hme_encoder_rate(encoder: void*, speed: u32, qp: u32, kbps: u32, fps: f64, nalu_bytes: u32): void;
+extern fn hme_encoder_input(encoder: void*, format: u32): u8*;
+extern fn hme_encoder_begin_group(encoder: void*, index: u32): void;
+extern fn hme_encoder_encode(encoder: void*, format: u32): i32;
+extern fn hme_encoder_store(encoder: void*, format: u32): u8*;
+extern fn hme_encoder_encode_stored(encoder: void*, stored: u8*): i32;
+extern fn hme_encoder_output(encoder: void*): u8*;
+extern fn hme_encoder_is_key(encoder: void*): u32;
+extern fn hme_encoder_sps(encoder: void*): u8*;
+extern fn hme_encoder_sps_size(encoder: void*): u32;
+extern fn hme_encoder_pps(encoder: void*): u8*;
+extern fn hme_encoder_pps_size(encoder: void*): u32;
+
+// MP4 muxer (src/mp4/muxer.tower)
+extern fn hme_muxer_create(): void*;
+extern fn hme_muxer_destroy(muxer: void*): void;
+extern fn hme_muxer_video(muxer: void*, width: u32, height: u32, matrix: u32, sps: u8*, sps_size: u32, pps: u8*, pps_size: u32): i32;
+extern fn hme_muxer_audio(muxer: void*, codec: u32, sample_rate: u32, channels: u32, delay: u32, config: u8*, config_size: u32): i32;
+extern fn hme_muxer_sample(muxer: void*, track: u32, size: u32, seconds: f64, is_key: u32): i32;
+extern fn hme_muxer_samples(muxer: void*, records: u8*, count: u32, seconds: f64): i32;
+extern fn hme_muxer_faststart(muxer: void*): i32;
+extern fn hme_muxer_init_segment(muxer: void*): i32;
+extern fn hme_muxer_fragment(muxer: void*): i32;
+extern fn hme_muxer_output(muxer: void*): u8*;
+
+// Audio encoder (src/audio/audio.tower)
+extern fn hme_audio_create(codec: u32, rate: u32, channels: u32, bitrate: u32): void*;
+extern fn hme_audio_destroy(audio: void*): void;
+extern fn hme_audio_source(audio: void*, rate: u32, channels: u32, speakers: u32): i32;
+extern fn hme_audio_add(audio: void*, data: u8*, frames: u32, format: u32, planar: u32, big_endian: u32): i32;
+extern fn hme_audio_finish(audio: void*): i32;
+extern fn hme_audio_encode(audio: void*): i32;
+extern fn hme_audio_output(audio: void*): u8*;
+extern fn hme_audio_duration(audio: void*): u32;
+extern fn hme_audio_config(audio: void*): u8*;
+extern fn hme_audio_config_size(audio: void*): u32;
+extern fn hme_audio_rate(audio: void*): u32;
+extern fn hme_audio_channels(audio: void*): u32;
+extern fn hme_audio_delay(audio: void*): u32;
+
+// Memory (src/module/memory.tower, in the encoder's unit)
+extern fn hme_alloc(size: usize): u8*;
+extern fn hme_free(pointer: u8*): void;

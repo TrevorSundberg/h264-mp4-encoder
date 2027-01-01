@@ -1,0 +1,19 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The glue module, build/glue.wasm: everything of the library that runs on the page, built once without SIMD and
+// embedded in every entry of the package. Its instance is the realm instance, which keeps every encoder of its
+// JavaScript realm; the shared converter worker runs the module too. The encoding workers run the core module
+// (simd.wasm or scalar.wasm, with the worker program of worker_unit.tower), and so does each encoder's core instance.
+// See docs/architecture.md.
+//
+//   realm.tower                        hme_realm_start, hme_create_encoder, hme_create_worker_encoder
+//   encoder.tower                      createH264MP4Encoder
+//   worker_encoder_engine.tower        createH264MP4WorkerEncoder
+//   browser/converter_worker.tower     hme_converter_receive (the converter worker)
+//   mp4/muxer.tower                    hme_muxer_*, which the containers of worker encoders call (realm_native)
+import tower;
+import realm;
+import encoder;
+import worker_encoder_engine;
+import .browser.converter_worker;
+import .mp4.muxer;

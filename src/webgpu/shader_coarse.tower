@@ -1,0 +1,69 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// coarse: tries every vector of up to 64 by 48 pixels on pictures of a quarter of the size, for four
+// macroblocks at a time.
+import tower;
+import library.float_vectors;
+import library.vector_lanes;
+import library.vector_bits;
+import library.graphics.shader_modules;
+import shader_common;
+import shader_motion_common;
+
+[workgroup] var mine: u32[16];
+[workgroup] var there: u32[341];
+[workgroup] var best: u32;
+[workgroup] var first: u32;
+
+/// Compares 8x8 pixels. The vector counts from (-16, -12) on.
+fn coarse_examine(place: u32_2): void {
+    var shift = place.x % 4 * 8;
+    var sum: i32 = 0;
+    for (var row: u32 = 0; row < 8; row++) {
+        var at = (place.y + row) * 11 + place.x / 4;
+        var a = there[at];
+        var b = there[at + 1];
+        if shift > 0 {
+            a = (a >> shift) | (b << (32 - shift));
+            b = (b >> shift) | (there[at + 2] << (32 - shift));
+        }
+        var d = abs(unpack(a) - unpack(mine[row * 2])) + abs(unpack(b) - unpack(mine[row * 2 + 1]));
+        sum += d.x + d.y + d.z + d.w;
+    }
+    var origin: i32_2 = {16, 12};
+    var cost = convert(u32, convert(f32, sum * 4) + frame.lambda * vector_bits((bits_lanes(i32_2, place) - origin) * 16));
+    atomic_min(&best, (cost << 10) | (place.y * 32 + place.x));
+}
+
+[compute(64, 1, 1)]
+fn coarse(invocation: ComputeInvocation): void {
+    var id = invocation.local_index;
+    var group = group_of(invocation.workgroup_id, MOVING_SQUARES, (COLUMNS + 1) / 2);
+    // The macroblocks start 20 pixels right and down of this, which is the padding.
+    var origin = group.y * 8 * LOW_WORDS + group.x * 2;
+    var current = frame.low * LOW_ROWS * LOW_WORDS + origin;
+    var previous = (1 - frame.low) * LOW_ROWS * LOW_WORDS + origin;
+    if id < 16 { mine[id] = low[current + (20 + id / 2) * LOW_WORDS + 5 + id % 2]; }
+    for (var i = id; i < 341; i += 64) { there[i] = low[previous + (8 + i / 11) * LOW_WORDS + 1 + i % 11]; }
+    if id == 0 { atomic_store(&best, 0xffffffff); }
+    workgroup_barrier();
+
+    // Every second vector in both directions, and then those around the best one
+    for (var i = id; i < 384; i += 64) { coarse_examine({i % 16 * 2 + i / 16 % 2, i / 16}); }
+    workgroup_barrier();
+    if id == 0 { first = atomic_load(&best) & 1023; }
+    var middle = workgroup_uniform_load(&first);
+    var around: u32_2 = {middle % 32, middle / 32};
+    var step: u32_2 = {id % 8, id / 8};
+    var v = bits_lanes(i32_2, around) + bits_lanes(i32_2, step) - 3;
+    var end: i32_2 = {32, 24};
+    if all(greater_equal_lanes(v, splat2i(0))) && all(less_lanes(v, end)) { coarse_examine(bits_lanes(u32_2, v)); }
+    workgroup_barrier();
+    var corner: u32_2 = {id % 2, id / 2};
+    var mb = group * 2 + corner;
+    if id < 4 && all(less_lanes(mb, size())) {
+        var i = atomic_load(&best) & 1023;
+        var vector: i32_2 = {bits(i32, i % 32) - 16, bits(i32, i / 32) - 12};
+        search[mb.y * COLUMNS + mb.x] = pack_vector(vector * 4);
+    }
+}

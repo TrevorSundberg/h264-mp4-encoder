@@ -1,0 +1,214 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import {text_length} from library.byte_span;
+import library.js;
+import library.js.node;
+import library.js_async;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.package;
+import .support.browsers;
+import library.js.test_server;
+
+// The app in page/page.tower uses the functions imported by the temporary
+// project's main.js. The bundler must resolve those static imports.
+// typed_consumer.tower supplies the separate inputs to tsc.
+
+struct Bundling { browser: JsValue; created: JsValue; marker: u8*; }
+var bundling: Bundling = default;
+
+fn bundlers_directory(): JsValue { return js_path_join(tests_root(), js_literal("bundlers")); }
+
+// require() and import() of the packages that test/bundlers/package.json installs, resolved from
+// test/bundlers.
+fn bundler_require(name: u8*): JsValue {
+    var require = js_node_builtin("node:module").call1("createRequire", js_path_join(bundlers_directory(), js_literal("package.json"))).must();
+    return require.invoke1(js_literal(name)).must();
+}
+fn bundler_import(name: u8*): JsValue {
+    var require = js_node_builtin("node:module").call1("createRequire", js_path_join(bundlers_directory(), js_literal("package.json"))).must();
+    var file = require.get("resolve").invoke1(js_literal(name)).must();
+    return wait(test_import(js_node_builtin("node:url").call1("pathToFileURL", file).get("href")));
+}
+
+// The last one stands for an app that also imports the backend "webgpu".
+var EntryCount: u32 = 3;
+fn entry_name(i: u32): u8* {
+    if i == 0 { return "h264-mp4-encoder"; }
+    if i == 1 { return "h264-mp4-encoder/slim"; }
+    return "h264-mp4-encoder/webgpu";
+}
+fn ends_with(text: u8*, suffix: u8*): bool {
+    var a = text_length(text);
+    var b = text_length(suffix);
+    return a >= b && text_equal(text + (a - b), suffix);
+}
+
+// Only the static imports and their exports to the page go through the
+// bundler. An explicit side-effect import opts the app into WebGPU.
+fn app_entry(entry: u8*): JsValue {
+    var lines = js_array();
+    var webgpu = ends_with(entry, "/webgpu");
+    if webgpu { lines.push(fmt("import {};").j(js_text(entry)).js()); }
+    var names = "{ createH264MP4Encoder, createH264MP4WorkerEncoder }";
+    lines.push(fmt("import {} from {};").s(names).j(js_text(webgpu ? entry_name(0) : entry)).js());
+    lines.push(fmt("window.encoders = {};\n").s(names).js());
+    return lines.call1("join", js_literal("\n"));
+}
+
+// An isolated project with a real installation of the published files.
+fn create_app(entry: u8*): JsValue {
+    var fs = js_node_builtin("node:fs");
+    // Not inside the repository, so nothing resolves from there by accident.
+    // Vite wants the real path, but the one of temporary files is a link on macOS and shortened on Windows.
+    var temporary = fs.call1("mkdtempSync", js_path_join(js_node_builtin("node:os").call0("tmpdir"), js_literal("hme-app-"))).must();
+    var directory = fs.get("realpathSync").call1("native", temporary).must();
+    bundling.created.push(directory);
+    var recursive = js_parse('{ recursive: true }');
+    fs.call3("cpSync", package_root(), js_path_join3(directory, js_literal("node_modules"), js_literal("h264-mp4-encoder")), recursive).must();
+    fs.call2("writeFileSync", js_path_join(directory, js_literal("package.json")), js_literal("{ \"private\": true, \"type\": \"module\" }\n")).must();
+    var page = js_literal("<!DOCTYPE html>\n<meta charset=\"utf-8\">\n<title>Bundled app</title>\n<link rel=\"icon\" href=\"data:,\">\n<script type=\"module\" src=\"./main.js\"></script>\n");
+    fs.call2("writeFileSync", js_path_join(directory, js_literal("index.html")), page).must();
+    fs.call2("writeFileSync", js_path_join(directory, js_literal("main.js")), app_entry(entry)).must();
+    return directory;
+}
+
+// What Chrome itself says about looking for a graphics card where there is none.
+fn is_no_gpu(text: JsValue): bool {
+    return js_new2("RegExp", js_literal("^No available adapters\\.|^Failed to create WebGPU Context Provider"), js_literal("")).call1("test", text).truthy();
+}
+
+fn close_bundling(t: Test*): void {
+    js_await(bundling.browser.call0("close"));
+    var count = bundling.created.length();
+    for (var i: u32 = 0; i < count; i++) {
+        js_node_builtin("node:fs").call2("rmSync", bundling.created.at(i), js_parse('{ recursive: true, force: true, maxRetries: 5 }'));
+    }
+}
+
+// Launches Chrome for the file's tests, which close it at the end.
+fn bundle_open(): void {
+    package_open();
+    bundling.created = js_array().keep();
+    var browser = launch(test_checkout(), "chrome");
+    if browser.is_string() { js_throw(js_new1("Error", browser)).must(); }
+    bundling.browser = browser.keep();
+    // The text that only the webgpu bundle has: the build guarantees H264_MP4_ENCODER_WEBGPU in
+    // dist/h264-mp4-encoder.webgpu.min.js only. Older packages (--package) have the shader constant NO_VECTOR.
+    var webgpu = js_node_builtin("node:fs").call2("readFileSync", js_path_join3(package_root(), js_literal("dist"), js_literal("h264-mp4-encoder.webgpu.min.js")), js_literal("utf8")).must();
+    bundling.marker = webgpu.call1("includes", js_literal("NO_VECTOR")).truthy() ? "NO_VECTOR" : "H264_MP4_ENCODER_WEBGPU";
+    after(close_bundling, 0);
+}
+
+// Completes the output of the bundlers that do not know `new URL("./simd.wasm", import.meta.url)`
+// as an asset: esbuild and Rollup leave it as it is, so an app that uses slim copies the file.
+fn copy_assets(root: JsValue, entry: u8*): void {
+    var fs = js_node_builtin("node:fs");
+    fs.call2("copyFileSync", js_path_join(root, js_literal("index.html")), js_path_join3(root, js_literal("dist"), js_literal("index.html"))).must();
+    if ends_with(entry, "/slim") {
+        fs.call2("copyFileSync", js_path_join3(package_root(), js_literal("dist"), js_literal("simd.wasm")), js_path_join3(root, js_literal("dist"), js_literal("simd.wasm"))).must();
+    }
+}
+
+// Install the test module after bundling. Its Wasm is embedded, so a separate
+// .wasm request still unambiguously identifies a package asset.
+fn install_app(directory: JsValue): void {
+    var source = test_build_path("bundlers/app.mjs");
+    js_node_builtin("node:fs").call2("copyFileSync", source, js_path_join(directory, js_literal("tower-app.mjs"))).must();
+}
+
+// What a page of an app says while it runs.
+struct AppPage { messages: JsValue; separate: bool; closed: bool; }
+
+fn app_request(context: usize, request: JsValue): JsValue {
+    var app = bits(AppPage*, context);
+    if app.closed { return js_undefined(); }
+    var path = js_new1("URL", request.call0("url")).get("pathname");
+    if path.call1("endsWith", js_literal(".wasm")).truthy() { app.separate = true; }
+    return js_undefined();
+}
+fn app_page_error(context: usize, error: JsValue): JsValue {
+    var app = bits(AppPage*, context);
+    if !app.closed { app.messages.push(error.to_string()); }
+    return js_undefined();
+}
+fn app_console(context: usize, message: JsValue): JsValue {
+    var app = bits(AppPage*, context);
+    var type = message.call0("type");
+    var text = message.call0("text");
+    if !app.closed && (type.equals("error") || type.equals("warning")) && !is_no_gpu(text) { app.messages.push(text); }
+    return js_undefined();
+}
+fn app_response(context: usize, response: JsValue): JsValue {
+    var app = bits(AppPage*, context);
+    var status = response.call_number0("status");
+    if !app.closed && status >= 400.0 { app.messages.push(fmt("{} {}").n(status).v(response.call0("url")).js()); }
+    return js_undefined();
+}
+
+struct UrlCheck { page: JsValue; app: AppPage*; url: JsValue; entry: u8*; }
+fn check_url_body(context: usize, unused: JsValue): JsValue {
+    var check = bits(UrlCheck*, context);
+    wait(check.page.call1("goto", check.url));
+    var result = wait(check.page.call1("evaluate", js_literal("import('/tower-app.mjs').then(m => m.load(window.encoders))")));
+    var messages = check.app.messages;
+    assert_equal(result.get("error"), js_undefined(), fmt("{} {}").v(result.get("error")).v(messages.call1("join", js_literal(" "))).js());
+    var sync = result.get("sync");
+    assert_ok_with(result.get("same").truthy() && sync.number() > 1000.0 && sync.same(result.get("worker")), js_json(result));
+    var shaders = result.get("shaders");
+    if !shaders.is_undefined() {
+        var pattern = ends_with(check.entry, "/webgpu") ? "^\\d{4,}$" : "is a separate file";
+        assert_match(js_global("String").invoke1(shaders), pattern, "", js_undefined());
+    }
+    assert_deep_equal(messages, js_array(), js_undefined());
+    assert_equal(js_bool(check.app.separate), js_bool(ends_with(check.entry, "/slim")), js_literal("Only slim loads the WebAssembly as a file of its own"));
+    return js_undefined();
+}
+
+// Opens the app, which must encode the same file twice without printing a single warning.
+fn check_url(url: JsValue, entry: u8*): void {
+    var page = wait(bundling.browser.call0("newPage"));
+    var app = alloc(AppPage, 1);
+    app.messages = js_array().keep();
+    app.separate = false;
+    app.closed = false;
+    var word = bits(usize, app);
+    page.call2("on", js_literal("request"), js_function(app_request, word));
+    page.call2("on", js_literal("pageerror"), js_function(app_page_error, word));
+    page.call2("on", js_literal("console"), js_function(app_console, word));
+    page.call2("on", js_literal("response"), js_function(app_response, word));
+    var check: UrlCheck = {page: page, app: app, url: url, entry: entry};
+    var result = settle(spawn(check_url_body, bits(usize, &check)));
+    settle(page.call0("close"));
+    app.closed = true;
+    result.must();
+}
+
+fn check_directory(directory: JsValue, entry: u8*): void {
+    var fs = js_node_builtin("node:fs");
+    var names = fs.call2("readdirSync", directory, js_parse('{ recursive: true }')).must();
+    var has_marker = false;
+    for (var i: u32 = 0; i < names.length(); i++) {
+        var name = names.at(i);
+        if !name.call1("endsWith", js_literal(".js")).truthy() { continue; }
+        var text = fs.call2("readFileSync", js_path_join(directory, name), js_literal("utf8")).must();
+        if text.call1("includes", js_text(bundling.marker)).truthy() { has_marker = true; }
+    }
+    assert_equal(js_bool(has_marker), js_bool(ends_with(entry, "/webgpu")), js_literal("Only apps that import it get the code of the backend \"webgpu\""));
+    install_app(directory);
+    var server = serve(js_object().with("/", directory), null, 0);
+    var check: DirectoryCheck = {server: server, entry: entry};
+    var checked = settle(spawn(check_directory_url, bits(usize, &check)));
+    Server_close(server);
+    checked.must();
+}
+
+// checkUrl(`${server.origin}/index.html`, entry), inside try { } finally { server.close(); }.
+struct DirectoryCheck { server: Server*; entry: u8*; }
+fn check_directory_url(context: usize, unused: JsValue): JsValue {
+    var check = bits(DirectoryCheck*, context);
+    check_url(fmt("{}/index.html").v(check.server.origin).js(), check.entry);
+    return js_undefined();
+}

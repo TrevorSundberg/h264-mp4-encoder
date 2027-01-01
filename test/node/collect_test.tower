@@ -1,0 +1,497 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// What the package keeps of an encoder that has ended or that the caller has dropped: nothing. The realm's handles are
+// roots of JavaScript's garbage collector: if one leads back to the encoder's object, the object stays forever, and so
+// does all that waits for its collection. The caller's own functions are such a way back whenever they can reach the
+// encoder. And the realm instance's memory never shrinks, so whatever stays behind adds up.
+import tower;
+import library.js;
+import library.js.node;
+import library.js_async;
+import library.vector;
+import ..src.api.encoders;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.frames;
+import .support.package;
+
+struct CollectTests {
+    // WebAssembly.instantiate while the package starts, and the memory of its realm instance.
+    instantiate: JsValue;
+    memory: JsValue;
+    // The garbage collector, as a function.
+    gc: JsValue;
+    // Tells which of the registered objects have been collected: they are registered with an index into `is_gone`.
+    registry: JsValue;
+    is_gone: vector(bool);
+    // A frame of 16x16 pixels: { data, format: "rgba" }.
+    frame: JsValue;
+    // The last worker that the option `worker` made.
+    worker: JsValue;
+    // The methods that detached_life took off its encoder.
+    methods: JsValue;
+}
+
+var collect_tests: CollectTests = default;
+
+fn object_gone(context: usize, index: JsValue): JsValue {
+    collect_tests.is_gone.data[convert(usize, index.number())] = true;
+    return js_undefined();
+}
+
+// The index that tells whether `object` has been collected.
+fn watch(object: JsValue): usize {
+    var index = collect_tests.is_gone.length;
+    vector_push(&collect_tests.is_gone, false);
+    collect_tests.registry.call2("register", object, js_usize(index)).must();
+    return index;
+}
+
+// Runs the collector until every watched object from `first` on is gone, or for about five seconds.
+fn collect(first: usize): void {
+    for (var turn = 0; turn < 250; turn++) {
+        var left = 0;
+        for (var i = first; i < collect_tests.is_gone.length; i++) {
+            if !collect_tests.is_gone.data[i] { left++; }
+        }
+        if left == 0 { return; }
+        collect_tests.gc.invoke0().must();
+        wait(sleep(20.0));
+    }
+}
+
+fn realm_bytes(): JsValue { return collect_tests.memory.get("buffer").get("byteLength"); }
+
+// ---------------------------------------------------------------- the life of one encoder
+
+enum Ending: u32 {
+    // The caller drops it as it is.
+    Dropped, Finalized, FinalizedAndDeleted, Deleted, DeletedWhileFinalizing, Failed, FailedAndDeleted
+}
+
+fn ending_name(ending: Ending): u8* {
+    match ending {
+        Ending.Dropped => { return "dropped"; }
+        Ending.Finalized => { return "finalized"; }
+        Ending.FinalizedAndDeleted => { return "finalized and deleted"; }
+        Ending.Deleted => { return "deleted"; }
+        Ending.DeletedWhileFinalizing => { return "deleted while finalizing"; }
+        Ending.Failed => { return "failed"; }
+        _ => { return "failed and deleted"; }
+    }
+}
+
+// Through what the caller's code can reach the encoder. Setting: `frameRate` is a Number object.
+enum Reach: u32 { Nothing, OnData, Setting, Worker }
+
+fn reach_name(reach: Reach): u8* {
+    match reach {
+        Reach.Nothing => { return ""; }
+        Reach.OnData => { return ", with an onData that can reach it"; }
+        Reach.Setting => { return ", with a frameRate that can reach it"; }
+        _ => { return ", with a worker that can reach it"; }
+    }
+}
+
+struct Life {
+    ending: Ending;
+    reach: Reach;
+    frames: u32;
+    // The object's index (watch).
+    index: usize;
+}
+
+fn ignore_piece(context: usize, piece: JsValue): JsValue { return js_undefined(); }
+
+fn fail_piece(context: usize, piece: JsValue): JsValue { return js_throw_error(JsErrorKind.Error, "The disk is full"); }
+
+fn is_failure(ending: Ending): bool { return ending == Ending.Failed || ending == Ending.FailedAndDeleted; }
+
+fn is_deleted(ending: Ending): bool {
+    return ending == Ending.FinalizedAndDeleted || ending == Ending.FailedAndDeleted || ending == Ending.Deleted;
+}
+
+fn number_object(): JsValue { return js_global("Object").invoke1(js_int(30)); }
+
+// Bind the worker in JavaScript's own object graph. A kept handle here
+// would keep the encoder alive through the worker during the GC check.
+fn page_worker_message(context: usize, arguments: JsValue): JsValue {
+    var event = js_object().with("data", arguments.at(1));
+    return arguments.at(0).call1("onmessage", event);
+}
+
+fn spawn_page_worker(context: usize, unused: JsValue): JsValue {
+    var path = js_path_join3(package_root(), js_literal("dist"), js_literal("worker.js"));
+    var worker = js_node_builtin("node:worker_threads").get("Worker").construct(&path, 1).must();
+    var deliver = js_function_arguments(page_worker_message, 0).call2("bind", js_null(), worker).must();
+    worker.call2("on", js_literal("message"), deliver).must();
+    collect_tests.worker = worker.dup().keep();
+    return worker;
+}
+
+// A worker encoder from its creation to its end, in a fiber: its handles go with it.
+fn worker_life(context: usize, unused: JsValue): JsValue {
+    var life = bits(Life*, context);
+    var fails = is_failure(life.ending);
+    var options = js_parse('{ width: 16, height: 16, workers: 1 }');
+    var on_data = js_function(fails ? fail_piece : ignore_piece, 0);
+    if fails || life.reach == Reach.OnData { options.set("onData", on_data); }
+    var frame_rate = number_object();
+    if life.reach == Reach.Setting { options.set("frameRate", frame_rate); }
+    var worker = js_function(spawn_page_worker, 0);
+    if life.reach == Reach.Worker { options.set("worker", worker); }
+    var encoder = wait(hme().call1("createH264MP4WorkerEncoder", options));
+    if life.reach == Reach.OnData { on_data.set("encoder", encoder); }
+    if life.reach == Reach.Setting { frame_rate.set("encoder", encoder); }
+    if life.reach == Reach.Worker {
+        worker.set("encoder", encoder);
+        collect_tests.worker.set("encoder", encoder);
+        collect_tests.worker.release();
+    }
+    life.index = watch(encoder);
+    for (var i: u32 = 0; i < life.frames; i++) {
+        var scope = js_scope_open();
+        if settle(encoder.call1("addFrame", collect_tests.frame)).failed() { js_exception(); }
+        scope.close();
+    }
+    if life.ending == Ending.Deleted {
+        encoder.call0("delete").must();
+        return js_undefined();
+    }
+    var file = encoder.call0("finalize");
+    if life.ending == Ending.DeletedWhileFinalizing {
+        encoder.call0("delete").must();
+        assert_rejects(file, error_message("The encoder was deleted"), js_undefined());
+        return js_undefined();
+    }
+    if fails {
+        assert_rejects(file, error_message("The disk is full"), js_undefined());
+    } else {
+        wait(file);
+    }
+    if is_deleted(life.ending) { encoder.call0("delete").must(); }
+    return js_undefined();
+}
+
+// The same for an encoder on this thread.
+fn sync_life(context: usize, unused: JsValue): JsValue {
+    var life = bits(Life*, context);
+    var encoder = wait(hme().call0("createH264MP4Encoder"));
+    life.index = watch(encoder);
+    encoder.set("width", js_int(16));
+    encoder.set("height", js_int(16));
+    var fails = is_failure(life.ending);
+    var on_data = js_function(fails ? fail_piece : ignore_piece, 0);
+    if fails || life.reach == Reach.OnData { encoder.set("onData", on_data); }
+    if life.reach == Reach.OnData { on_data.set("encoder", encoder); }
+    if life.reach == Reach.Setting {
+        var frame_rate = number_object();
+        frame_rate.set("encoder", encoder);
+        encoder.set("frameRate", frame_rate);
+    }
+    encoder.call0("initialize").must();
+    for (var i: u32 = 0; i < life.frames; i++) {
+        encoder.call2("addFrame", collect_tests.frame.get("data"), js_literal("rgba")).must();
+    }
+    if life.ending != Ending.Dropped && life.ending != Ending.Deleted {
+        var file = encoder.call0("finalize");
+        if fails {
+            assert_throws(file, error_message("The disk is full"), js_undefined());
+        } else {
+            file.must();
+        }
+    }
+    if is_deleted(life.ending) { encoder.call0("delete").must(); }
+    return js_undefined();
+}
+
+// The names of the lives whose encoder is still there after the collector has run.
+fn assert_all_gone(lives: Life*, count: usize, first: usize): void {
+    collect(first);
+    var left = js_array();
+    for (var i: usize = 0; i < count; i++) {
+        if collect_tests.is_gone.data[lives[i].index] { continue; }
+        left.push(fmt("{}{}").s(ending_name(lives[i].ending)).s(reach_name(lives[i].reach)).js());
+    }
+    assert_deep_equal(left, js_array(), js_undefined());
+}
+
+fn worker_encoders_go(t: Test*): void {
+    var first = collect_tests.is_gone.length;
+    var lives: Life[24] = default;
+    var count: usize = 0;
+    for (var ending = convert(u32, Ending.Finalized); ending <= convert(u32, Ending.FailedAndDeleted); ending++) {
+        for (var reach: u32 = 0; reach <= convert(u32, Reach.Worker); reach++) {
+            lives[count] = {ending: convert(Ending, ending), reach: convert(Reach, reach), frames: 5, index: 0};
+            wait(spawn(worker_life, bits(usize, &lives[count])));
+            count++;
+        }
+    }
+    assert_all_gone(&lives[0], count, first);
+}
+
+// A clean core that has encoded a frame can be reused. With no more encoders, the collector must still be able
+// to reclaim that memory. No worker starts and no other synchronous encoder replaces the spare in this test.
+fn idle_core_goes(t: Test*): void {
+    t.mock_method(js_global("WebAssembly"), js_literal("instantiate"), js_function_arguments(watching_instantiate, 0));
+    var first = collect_tests.is_gone.length;
+    var life: Life = {ending: Ending.FinalizedAndDeleted, reach: Reach.Nothing, frames: 1, index: 0};
+    wait(spawn(sync_life, bits(usize, &life)));
+    assert_equal_int(convert(i64, collect_tests.is_gone.length - first), 2, js_literal("one memory and one encoder"));
+    assert_all_gone(&life, 1, first);
+    assert_ok(collect_tests.is_gone.data[first], "the idle memory was collected");
+}
+
+// Also the memories of their instances of the core go. Without them, 36 MB would stay for each encoder of 1080p.
+fn sync_encoders_go(t: Test*): void {
+    t.mock_method(js_global("WebAssembly"), js_literal("instantiate"), js_function_arguments(watching_instantiate, 0));
+    var first = collect_tests.is_gone.length;
+    var lives: Life[18] = default;
+    var count: usize = 0;
+    for (var ending = convert(u32, Ending.Dropped); ending <= convert(u32, Ending.FailedAndDeleted); ending++) {
+        if ending == convert(u32, Ending.DeletedWhileFinalizing) { continue; }
+        for (var reach: u32 = 0; reach <= convert(u32, Reach.Setting); reach++) {
+            lives[count] = {ending: convert(Ending, ending), reach: convert(Reach, reach), frames: 5, index: 0};
+            wait(spawn(sync_life, bits(usize, &lives[count])));
+            count++;
+        }
+    }
+    // Starting a worker must also leave the old synchronous encoders and their memories collectible.
+    wait(spawn(short_life, convert(usize, convert(u32, Ending.Deleted))));
+    assert_all_gone(&lives[0], count, first);
+    var memories = 0;
+    for (var i = first; i < collect_tests.is_gone.length; i++) {
+        if !collect_tests.is_gone.data[i] { memories++; }
+    }
+    assert_equal_int(convert(i64, memories), 0, js_literal("memories left"));
+}
+
+// Takes the methods off an encoder that is ready for frames, and drops the object.
+fn detached_life(context: usize, unused: JsValue): JsValue {
+    var encoder = wait(hme().call0("createH264MP4Encoder"));
+    watch(encoder);
+    encoder.set("width", js_int(16));
+    encoder.set("height", js_int(16));
+    encoder.call0("initialize").must();
+    var methods = js_object();
+    methods.set("addFrameRgba", encoder.get("addFrameRgba"));
+    methods.set("finalize", encoder.get("finalize"));
+    collect_tests.methods = methods.keep();
+    return js_undefined();
+}
+
+// const { addFrameRgba, finalize } = encoder: the methods need no object.
+fn methods_without_the_object(t: Test*): void {
+    var first = collect_tests.is_gone.length;
+    wait(spawn(detached_life, 0));
+    collect(first);
+    assert_ok(collect_tests.is_gone.data[first], "the object has been collected");
+    var methods = collect_tests.methods;
+    methods.get("addFrameRgba").invoke1(collect_tests.frame.get("data")).must();
+    assert_ok(methods.get("finalize").invoke0().must().length() > 0, "a file");
+    methods.release();
+}
+
+// ---------------------------------------------------------------- the realm's memory
+
+// Without the collector's help: what the realm keeps for an encoder is free when the encoder has ended.
+fn memory_with_frames(t: Test*): void {
+    var life: Life = {ending: Ending.FinalizedAndDeleted, reach: Reach.Nothing, frames: 1000, index: 0};
+    var before = js_undefined();
+    for (var i = 0; i < 36; i++) {
+        if i == 4 { before = realm_bytes(); }
+        wait(spawn(worker_life, bits(usize, &life)));
+    }
+    assert_equal(realm_bytes(), before, js_literal("bytes after 36 encoders and after 4"));
+}
+
+fn memory_of_sync_encoders(t: Test*): void {
+    var life: Life = {ending: Ending.FinalizedAndDeleted, reach: Reach.OnData, frames: 1, index: 0};
+    var before = js_undefined();
+    for (var i = 0; i < 2000; i++) {
+        if i == 200 { before = realm_bytes(); }
+        wait(spawn(sync_life, bits(usize, &life)));
+    }
+    assert_equal(realm_bytes(), before, js_literal("bytes after 2000 encoders and after 200"));
+}
+
+// For the thousands of short-lived encoders a worker only needs to answer
+// the start message. Deliver the reply in a microtask like a real event.
+fn fake_reply(context: usize, worker: JsValue): JsValue {
+    if context == Ending.Failed {
+        var event = js_object().with("message", js_literal("failed")).with("preventDefault", js_function(ignore_piece, 0));
+        return worker.call1("onerror", event);
+    }
+    return worker.call1("onmessage", js_object().with("data", js_object().with("type", js_literal("ready"))));
+}
+
+fn fake_post(context: usize, arguments: JsValue): JsValue {
+    if arguments.at(1).get("type").equals("start") {
+        var reply = js_function(fake_reply, context).call2("bind", js_null(), arguments.at(0)).must();
+        js_global("queueMicrotask").invoke1(reply).must();
+    }
+    return js_undefined();
+}
+
+fn fake_worker(context: usize, unused: JsValue): JsValue {
+    var worker = js_object().with("terminate", js_function(ignore_piece, 0));
+    var post = js_function_arguments(fake_post, context).call2("bind", js_null(), worker).must();
+    return worker.with("postMessage", post);
+}
+
+// An encoder of eight workers that do not exist, which ends in the way that `context` says.
+fn short_life(context: usize, unused: JsValue): JsValue {
+    var options = js_parse('{ width: 16, height: 16, workers: 8 }').with("worker", js_function(fake_worker, context));
+    var encoder = settle(hme().call1("createH264MP4WorkerEncoder", options));
+    if encoder.failed() {
+        js_exception();
+        return js_undefined();
+    }
+    if context == Ending.Deleted {
+        encoder.call0("delete").must();
+    } else if settle(encoder.call0("finalize")).failed() {
+        js_exception();
+    }
+    return js_undefined();
+}
+
+fn memory_of_many(t: Test*): void {
+    var endings: Ending[3] = {Ending.Deleted, Ending.Finalized, Ending.Failed};
+    var before = js_undefined();
+    for (var i = 0; i < 3000; i++) {
+        if i == 300 { before = realm_bytes(); }
+        var scope = js_scope_open();
+        wait(spawn(short_life, convert(usize, convert(u32, endings[i % 3]))));
+        scope.close();
+    }
+    assert_equal(realm_bytes(), before, js_literal("bytes after 3000 encoders and after 300"));
+}
+
+// ---------------------------------------------------------------- after the end
+
+fn rejection(promise: JsValue): JsValue {
+    if settle(promise).ok() { return js_undefined(); }
+    return js_exception();
+}
+
+// The engine of a worker encoder goes when its work has ended, and the object answers without it as before.
+fn object_after_the_end(t: Test*): void {
+    var encoder = wait(hme().call1("createH264MP4WorkerEncoder", js_parse('{ width: 16, height: 16, workers: 2, kbps: 100 }')));
+    wait(encoder.call1("addFrame", collect_tests.frame));
+    wait(encoder.call0("finalize"));
+    wait(sleep(0.0));
+    assert_deep_equal(js_array3(encoder.get("workers"), encoder.get("backend"), encoder.get("kbps")), js_parse('[2, "wasm", 100]'), js_undefined());
+    encoder.set("kbps", js_int(200));
+    assert_equal(encoder.get("kbps"), js_int(200), js_undefined());
+    assert_rejects(encoder.call1("addFrame", collect_tests.frame), error_message("The video is already finished"), js_undefined());
+    assert_throws(encoder.call1("addAudioChunk", js_new1("Uint8Array", js_int(1))), error_message("The video is already finished"), js_undefined());
+    encoder.call0("delete").must();
+    var error = rejection(encoder.call0("finalize"));
+    assert_equal(error.get("message"), js_literal("The encoder was deleted"), js_undefined());
+    encoder.call0("delete").must();
+    assert_equal(rejection(encoder.call1("addFrame", collect_tests.frame)), error, js_literal("Every call gives the same error"));
+}
+
+// What onData throws is the reason of every later rejection, also once the engine has gone, and after delete().
+fn failure_after_the_end(t: Test*): void {
+    var options = js_parse('{ width: 16, height: 16, workers: 1, groupOfPictures: 1 }').with("onData", js_function(fail_piece, 0));
+    var encoder = wait(hme().call1("createH264MP4WorkerEncoder", options));
+    var error = js_undefined();
+    for (var i = 0; i < 100 && error.is_undefined(); i++) { error = rejection(encoder.call1("addFrame", collect_tests.frame)); }
+    assert_equal(error.is_undefined() ? error : error.get("message"), js_literal("The disk is full"), js_undefined());
+    for (var i = 0; i < 2; i++) {
+        wait(sleep(0.0));
+        assert_equal(rejection(encoder.call1("addFrame", collect_tests.frame)), error, js_undefined());
+        assert_equal(rejection(encoder.call0("finalize")), error, js_undefined());
+        encoder.call0("delete").must();
+    }
+}
+
+// finalize() itself fails if onData throws when it gets the last piece.
+fn failure_at_the_end(t: Test*): void {
+    var options = js_parse('{ width: 16, height: 16, workers: 1 }').with("onData", js_function(fail_piece, 0));
+    var encoder = wait(hme().call1("createH264MP4WorkerEncoder", options));
+    wait(encoder.call1("addFrame", collect_tests.frame));
+    assert_rejects(encoder.call0("finalize"), error_message("The disk is full"), js_undefined());
+    wait(sleep(0.0));
+    assert_rejects(encoder.call0("finalize"), error_message("The video is already finished"), js_undefined());
+    encoder.call0("delete").must();
+    assert_rejects(encoder.call0("finalize"), error_message("The encoder was deleted"), js_undefined());
+}
+
+// onData throws nothing in particular, which is no failure to the encoder: it stays open, and only delete() ends what
+// waits for its workers.
+fn fail_with_nothing(context: usize, piece: JsValue): JsValue { return js_throw(js_undefined()); }
+
+fn falsy_failure(t: Test*): void {
+    var options = js_parse('{ width: 16, height: 16, workers: 1, groupOfPictures: 1 }').with("onData", js_function(fail_with_nothing, 0));
+    var encoder = wait(hme().call1("createH264MP4WorkerEncoder", options));
+    for (var i = 0; i < 5; i++) {
+        if settle(encoder.call1("addFrame", collect_tests.frame)).failed() { break; }
+    }
+    js_exception();
+    wait(sleep(0.0));
+    var file = encoder.call0("finalize");
+    assert_rejects(encoder.call0("finalize"), error_message("The video is already finished"), js_undefined());
+    encoder.call0("delete").must();
+    assert_rejects(file, error_message("The encoder was deleted"), js_undefined());
+}
+
+// A function of an encoder that has gone may be called at any time, so its id must not name a later encoder.
+fn ids_never_come_back(t: Test*): void {
+    var old = encoder_open(1);
+    encoder_close(old);
+    for (var i = 0; i < 5000; i++) {
+        var id = encoder_open(2);
+        assert_ok(id != 0 && id != old, "another id each time");
+        encoder_close(id);
+    }
+    assert_ok(encoder_state(old) == 0, "nothing under the old id");
+}
+
+// ---------------------------------------------------------------- the start
+
+fn instance_made(context: usize, result: JsValue): JsValue {
+    var instance = result.has("instance") ? result.get("instance") : result;
+    var exports = instance.get("exports");
+    if exports.has("hme_realm_start") { collect_tests.memory = exports.get("memory").keep(); }
+    if exports.has("hme_encoder_create") { watch(exports.get("memory")); }
+    return js_undefined();
+}
+
+// WebAssembly.instantiate, looking for the realm instance and for instances of the core.
+fn watching_instantiate(context: usize, arguments: JsValue): JsValue {
+    var promise = collect_tests.instantiate.call2("apply", js_global("WebAssembly"), arguments);
+    promise.then(instance_made, null, 0);
+    return promise;
+}
+
+fn register(): void {
+    package_open();
+    js_node_builtin("node:v8").call1("setFlagsFromString", js_literal("--expose-gc")).must();
+    collect_tests.gc = js_node_builtin("node:vm").call1("runInNewContext", js_literal("gc")).must().keep();
+    vector_init(bool, &collect_tests.is_gone);
+    collect_tests.registry = js_new1("FinalizationRegistry", js_function(object_gone, 0)).must().keep();
+    collect_tests.frame = js_object().with("data", pattern(16, 16, 0)).with("format", js_literal("rgba")).keep();
+    var webassembly = js_global("WebAssembly");
+    collect_tests.instantiate = webassembly.get("instantiate").keep();
+    webassembly.set("instantiate", js_function_arguments(watching_instantiate, 0));
+    wait(hme().call0("createH264MP4Encoder")).call0("delete").must();
+    webassembly.set("instantiate", collect_tests.instantiate);
+
+    test("an idle core can be collected without starting another encoder", idle_core_goes, 0);
+    test("a worker encoder can be collected, however it ended", worker_encoders_go, 0);
+    test("a synchronous encoder can be collected with its memory, however it ended", sync_encoders_go, 0);
+    test("the methods of a synchronous encoder work without the object", methods_without_the_object, 0);
+    test("the realm's memory does not grow with worker encoders that had many frames", memory_with_frames, 0);
+    test("the realm's memory does not grow with thousands of worker encoders", memory_of_many, 0);
+    test("the realm's memory does not grow with thousands of synchronous encoders", memory_of_sync_encoders, 0);
+    test("a worker encoder answers as before once its engine has gone", object_after_the_end, 0);
+    test("a worker encoder that failed keeps its error", failure_after_the_end, 0);
+    test("a worker encoder whose finalize() failed is finished", failure_at_the_end, 0);
+    test("a worker encoder stays open after a falsy failure", falsy_failure, 0);
+    test("an id never comes back", ids_never_come_back, 0);
+}
+
+export fn test_main(host: u32): u32 { return run_test_file(host, register); }

@@ -1,0 +1,320 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Runs build/bench/browser.html in a real browser and prints the results as JSON (see bench/README.md).
+// The Node launcher passes its URL and an ES module loader to bench_driver_main. The driver serves the
+// repository on 127.0.0.1 and starts the browser with Playwright. The page reads the command-line settings
+// through Playwright before it starts measuring.
+import tower;
+import library.js;
+import {playwright_launch} from library.js.test_server;
+import {check_integer_of, MaxSide} from .src.api.settings;
+
+struct Driver {
+    host: JsValue;        // { url, import }
+    fs: JsValue;          // node:fs/promises
+    http: JsValue;        // node:http
+    path: JsValue;        // node:path
+    url: JsValue;         // node:url
+    util: JsValue;        // node:util
+    playwright: JsValue;  // playwright-core
+    options: JsValue;     // the parsed command line
+    root: JsValue;        // the repository
+    server: JsValue;
+    browser: JsValue;     // undefined until it is launched
+    page: JsValue;
+    headless: bool;
+}
+
+fn new_driver(): Driver* {
+    var driver = alloc(Driver, 1);
+    *driver = default;
+    return driver;
+}
+fn driver_state(): Driver* { return comptime(new_driver()); }
+
+fn joined(parts: JsValue*, count: usize): JsValue { return js_literal("").call("concat", parts, count); }
+
+// The pending exception as a rejected promise.
+fn rejected(): JsValue { return js_global("Promise").call1("reject", js_exception()); }
+
+// An option of parseArgs: { type, default }.
+fn string_option(fallback: u8*): JsValue {
+    var option = js_object();
+    option.set_literal("type", "string");
+    if fallback != null { option.set_literal("default", fallback); }
+    return option;
+}
+
+// ----- The server
+
+struct Reply { response: JsValue; path: JsValue; }
+
+fn Reply_dispose(reply: Reply*): void {
+    reply.response.release();
+    reply.path.release();
+    free(reply);
+}
+
+// The content type of a file, by the end of its name.
+fn content_type(path: JsValue): JsValue {
+    var extension = driver_state().path.call1("extname", path);
+    if extension.equals(".html") { return js_literal("text/html"); }
+    if extension.equals(".js") { return js_literal("text/javascript"); }
+    if extension.equals(".wasm") { return js_literal("application/wasm"); }
+    return js_literal("application/octet-stream");
+}
+
+// Answers with a status alone.
+fn refuse(response: JsValue, status: i32): JsValue {
+    var ended = response.call1("writeHead", js_int(status)).call0("end");
+    if ended.failed() { return rejected(); }
+    return js_undefined();
+}
+
+fn not_found(response: JsValue): JsValue { return refuse(response, 404); }
+
+// For an address that cannot be read, whose exception is pending.
+fn bad_request(response: JsValue): JsValue {
+    js_exception();
+    return refuse(response, 400);
+}
+
+fn served(context: usize, body: JsValue): JsValue {
+    var reply = bits(Reply*, context);
+    var response = reply.response;
+    var headers = js_object();
+    headers.set("content-type", content_type(reply.path));
+    var ended = response.call2("writeHead", js_int(200), headers).call1("end", body);
+    var result = ended.failed() ? not_found(response) : js_undefined();
+    Reply_dispose(reply);
+    return result;
+}
+
+fn serve_failed(context: usize, error: JsValue): JsValue {
+    var reply = bits(Reply*, context);
+    var result = not_found(reply.response);
+    Reply_dispose(reply);
+    return result;
+}
+
+// Answers a request with a file of the repository, or for /v1.js with the file of --v1.
+fn serve(context: usize, arguments: JsValue): JsValue {
+    var driver = driver_state();
+    var request = arguments.at(0);
+    var response = arguments.at(1);
+    var pathname = js_new2("URL", request.get("url"), js_literal("http://localhost")).get("pathname");
+    if pathname.failed() { return bad_request(response); }
+    var is_v1 = pathname.equals("/v1.js");
+    var path = js_undefined();
+    if is_v1 && driver.options.get("v1").truthy() {
+        path = driver.path.call1("resolve", driver.options.get("v1"));
+    } else {
+        var decoded = js_global("decodeURIComponent").invoke1(pathname);
+        if decoded.failed() { return bad_request(response); }
+        path = driver.path.call1("normalize", driver.path.call2("join", driver.root, decoded));
+    }
+    if path.failed() { return rejected(); }
+    // Nothing outside of the repository but /v1.js.
+    var inside = path.call1("startsWith", joined_root_separator());
+    if inside.failed() { js_exception(); return not_found(response); }
+    if !is_v1 && !inside.truthy() { return not_found(response); }
+    var read = driver.fs.call1("readFile", path);
+    if read.failed() { js_exception(); return not_found(response); }
+    var reply = alloc(Reply, 1);
+    reply.response = response.dup().keep();
+    reply.path = path.dup().keep();
+    return read.then(served, serve_failed, bits(usize, reply));
+}
+
+// The start of every path inside of the repository.
+fn joined_root_separator(): JsValue {
+    var driver = driver_state();
+    var parts: JsValue[2] = {driver.root, driver.path.get("sep")};
+    return joined(&parts[0], 2);
+}
+
+// ----- The run
+
+// Progress goes to standard error, as standard output is the result.
+fn report_progress(context: usize, text: JsValue): JsValue {
+    var parts: JsValue[2] = {text, js_literal("\n")};
+    return js_global("process").get("stderr").call1("write", joined(&parts[0], 2));
+}
+
+fn driver_evaluated(context: usize, result: JsValue): JsValue {
+    var driver = driver_state();
+    var output = js_object();
+    var name: JsValue[3] = {driver.options.get("browser"), js_literal(" "), driver.browser.call0("version")};
+    output.set("browser", joined(&name[0], 3));
+    output.set_bool("headless", driver.headless);
+    if js_global("Object").call2("assign", output, result).failed() { return js_failed(); }
+    var text = js_global("JSON").call3("stringify", output, js_null(), js_int(2));
+    return js_global("console").call1("log", text);
+}
+
+fn driver_settings(context: usize, ignored: JsValue): JsValue {
+    var driver = driver_state();
+    var options = driver.options;
+    var settings = js_object();
+    settings.set("width", options.get("width"));
+    settings.set("height", options.get("height"));
+    settings.set("canvas", options.get("canvas"));
+    settings.set("speed", options.get("speed"));
+    settings.set("repeats", options.get("repeats"));
+    settings.set("v1", options.get("v1").truthy() ? js_literal("/v1.js") : js_null());
+    return settings;
+}
+
+fn driver_exposed(context: usize, ignored: JsValue): JsValue {
+    var page = driver_state().page;
+    return page.call1("evaluate", js_literal("benchmarkFromDriver()"));
+}
+
+fn driver_progress_exposed(context: usize, ignored: JsValue): JsValue {
+    var page = driver_state().page;
+    var exposed = page.call2("exposeFunction", js_literal("benchmarkSettings"), js_function(driver_settings, 0));
+    return exposed.then(driver_exposed, null, 0);
+}
+
+fn driver_navigated(context: usize, ignored: JsValue): JsValue {
+    var page = driver_state().page;
+    var exposed = page.call2("exposeFunction", js_literal("reportProgress"), js_function(report_progress, 0));
+    return exposed.then(driver_progress_exposed, null, 0);
+}
+
+fn driver_page(context: usize, page: JsValue): JsValue {
+    var driver = driver_state();
+    driver.page = page.dup().keep();
+    // A page error may leave the evaluation pending forever. Fail the run and close the browser.
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var failure = js_promise(&resolve, &reject);
+    if page.call2("once", js_literal("pageerror"), reject).failed() { return js_failed(); }
+    var address: JsValue[3] = {
+        js_literal("http://127.0.0.1:"), driver.server.call0("address").get("port"), js_literal("/build/bench/browser.html")
+    };
+    var run = page.call1("goto", joined(&address[0], 3)).then(driver_navigated, null, 0);
+    if run.failed() { return js_failed(); }
+    var either = js_array();
+    either.push(run);
+    either.push(failure);
+    return js_global("Promise").call1("race", either).then(driver_evaluated, null, 0);
+}
+
+fn driver_launched(context: usize, browser: JsValue): JsValue {
+    driver_state().browser = browser.dup().keep();
+    return browser.call0("newPage").then(driver_page, null, 0);
+}
+
+fn driver_closed(context: usize, ignored: JsValue): JsValue {
+    var closed = driver_state().server.call0("close");
+    if closed.failed() { return js_failed(); }
+    return js_undefined();
+}
+
+// Always close the server, even on a failed browser shutdown.
+fn driver_finally(context: usize, ignored: JsValue): JsValue {
+    var browser = driver_state().browser;
+    if browser.is_nullish() { return driver_closed(0, js_undefined()); }
+    var closing = browser.call0("close");
+    if closing.failed() { closing = rejected(); }
+    return closing.call1("finally", js_function(driver_closed, 0));
+}
+
+fn driver_listening(context: usize, ignored: JsValue): JsValue {
+    var driver = driver_state();
+    var options = driver.options;
+    driver.browser = js_undefined();
+    driver.headless = !options.get_bool("headed");
+    var name = options.get("browser");
+    var settings = js_object();
+    settings.set_bool("headless", driver.headless);
+    if !name.equals("firefox") && !name.equals("webkit") {
+        // The first two keep the GPU in use without a window, and the others prevent throttling behind other windows.
+        var args = js_array();
+        var flags: u8*[5] = {
+            "--enable-gpu", "--ignore-gpu-blocklist", "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding", "--disable-features=CalculateNativeWinOcclusion"
+        };
+        for (var i = 0; i < 5; i++) { args.push(js_literal(flags[i])); }
+        if js_global("process").get("platform").equals("win32") { args.push(js_literal("--use-angle=d3d11")); }
+        settings.set("args", args);
+    }
+    var launched = playwright_launch(driver.playwright, name, settings);
+    if launched.failed() { launched = rejected(); }
+    return launched.then(driver_launched, null, 0).call1("finally", js_function(driver_finally, 0));
+}
+
+// Validate settings before opening a socket or starting the browser. The page counts rounds in an i32.
+fn driver_options(options: JsValue): JsValue {
+    var repeats = js_number(options.get("repeats").number());
+    var speed = js_number(options.get("speed").number());
+    if check_integer_of("--repeats", repeats, 1, 2147483647).failed() { return js_failed(); }
+    if options.get("speed").call0("trim").equals("") { return js_throw_error(JsErrorKind.RangeError, "--speed needs a number"); }
+    if check_integer_of("--speed", speed, 0, 10).failed() { return js_failed(); }
+    var size = options.get("size").call1("split", js_literal("x")).call1("map", js_global("Number"));
+    if size.failed() { return js_failed(); }
+    if size.length() != 2 { return js_throw_error(JsErrorKind.RangeError, "--size must be WIDTHxHEIGHT"); }
+    if check_integer_of("--size width", size.at(0), 1, convert(i64, MaxSide)).failed()
+        || check_integer_of("--size height", size.at(1), 1, convert(i64, MaxSide)).failed() { return js_failed(); }
+    var canvas = options.get("canvas");
+    if !canvas.equals("2d") && !canvas.equals("memory") && !canvas.equals("webgl") {
+        return js_throw_error(JsErrorKind.RangeError, "--canvas must be 2d, memory or webgl");
+    }
+    options.set("repeats", repeats);
+    options.set("speed", speed);
+    options.set("width", size.at(0));
+    options.set("height", size.at(1));
+    return options;
+}
+
+fn driver_loaded(context: usize, modules: JsValue): JsValue {
+    var driver = driver_state();
+    driver.fs = modules.at(0).keep();
+    driver.http = modules.at(1).keep();
+    driver.path = modules.at(2).keep();
+    driver.url = modules.at(3).keep();
+    driver.util = modules.at(4).keep();
+    driver.playwright = modules.at(5).keep();
+    var choices = js_object();
+    choices.set("browser", string_option("chrome"));
+    choices.set("size", string_option("1920x1080"));
+    choices.set("canvas", string_option("2d"));
+    choices.set("speed", string_option("5"));
+    choices.set("repeats", string_option("3"));
+    choices.set("v1", string_option(null));
+    var headed = js_object();
+    headed.set_literal("type", "boolean");
+    headed.set_bool("default", false);
+    choices.set("headed", headed);
+    var config = js_object();
+    config.set("options", choices);
+    var values = driver.util.call1("parseArgs", config).get("values");
+    if values.failed() { return js_failed(); }
+    driver.options = driver_options(values).keep();
+    if driver.options.failed() { return js_failed(); }
+    // The program is build/bench/browser_driver.mjs in the repository.
+    var file = driver.url.call1("fileURLToPath", driver.host.get("url"));
+    driver.root = driver.path.call1("dirname", driver.path.call1("dirname", driver.path.call1("dirname", file))).keep();
+    driver.server = driver.http.call1("createServer", js_function_arguments(serve, 0)).keep();
+    if driver.root.failed() || driver.server.failed() { return js_failed(); }
+    // Any free port.
+    var done = js_undefined();
+    var failed = js_undefined();
+    var listening = js_promise(&done, &failed);
+    if driver.server.call2("once", js_literal("error"), failed).failed() { return js_failed(); }
+    if driver.server.call3("listen", js_int(0), js_literal("127.0.0.1"), done).failed() { return js_failed(); }
+    return listening.then(driver_listening, null, 0);
+}
+
+// The entry: host = { url: the URL of build/bench/browser_driver.mjs, import: specifier => import(specifier) }.
+export fn bench_driver_main(host_handle: u32): u32 {
+    var driver = driver_state();
+    var host = js_value(host_handle);
+    driver.host = host.dup().keep();
+    var load = host.get("import");
+    var specifiers: u8*[6] = {"node:fs/promises", "node:http", "node:path", "node:url", "node:util", "playwright-core"};
+    var modules = js_array();
+    for (var i = 0; i < 6; i++) { modules.push(load.invoke1(js_literal(specifiers[i]))); }
+    return js_global("Promise").call1("all", modules).then(driver_loaded, null, 0).handle;
+}

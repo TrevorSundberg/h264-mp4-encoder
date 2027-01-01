@@ -1,0 +1,18 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The library's WebAssembly module: dist/simd.wasm and dist/scalar.wasm. It exports the functions that
+// src/module/hme.tower lists, `memory` and `_initialize`, and it imports nothing. scripts/build compiles it twice, with
+// HME_SIMD (src/module/hme.tower) and the wasm SIMD128 instructions, and without, from these units, each compiled on
+// its own and then linked (scripts/build/package_contents.tower, ModuleUnits):
+//   src/module/module.tower    this file: _initialize
+//   src/module/encoder.tower   hme_encoder_*, and hme_alloc/hme_free of src/module/memory.tower
+//   src/audio/audio.tower      hme_audio_*
+//   src/mp4/muxer.tower        hme_muxer_*
+// The program of the workers is linked in as well (src/api/worker_unit.tower, see docs/architecture.md). Its
+// hme_encoder_store_rgb_rows call stays inside this module. The build compiles them so that a failed check is
+// the `unreachable` instruction and print does not exist (tower --no-tower-imports).
+import tower;
+
+// By WASI's convention for libraries (reactors), a host calls _initialize once before any other export. This library
+// has nothing to set up (its tables are data), so it does nothing.
+export fn _initialize(): void {}

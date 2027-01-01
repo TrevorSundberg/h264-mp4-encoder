@@ -1,0 +1,352 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The program of the demo page, demo/index.html: it draws an animated canvas, composes a melody, and records
+// both into an H.264 MP4 with the worker encoder or with the encoder of version 1. The page itself is HTML.
+// This runs in it as WebAssembly through the JavaScript bridge of the Tower library (library/js.tower), and
+// uses the package only as a page would, through the global HME of h264-mp4-encoder.min.js. The build embeds
+// it in build/demo/demo.js, which the page loads after the package; demo_start runs when that script runs.
+//
+// The drawing calls Math.sin and Math.cos of the page's JavaScript engine. The melody needs 20 million sines
+// and powers, too many for calls through the bridge, so it takes them from Tower's library.
+import tower;
+import library.js;
+import library.exponential;
+import library.float_math;
+import library.optimization;
+import library.trigonometry;
+
+var FrameRate: i32 = 60;
+var Seconds: i32 = 5;
+var Frames: i32 = 300; // FrameRate * Seconds
+var SampleRate: i32 = 48000;
+var Samples: usize = 240000; // SampleRate * Seconds
+var Circles: i32 = 40;
+
+
+// Math.round: the nearest integer, halves upward.
+fn js_round(x: f64): f64 {
+    var whole = f64_floor(x);
+    var result = x - whole >= 0.5 ? whole + 1.0 : whole;
+    if result == 0.0 && x < 0.0 { return -0.0; }
+    return result;
+}
+
+// e to the power x, precise enough for sound.
+fn decay(x: f64): f64 { return convert(f64, power_of_two(convert(f32, x * 1.4426950408889634))); }
+
+// ----- The page
+
+// What lives as long as the page.
+struct Demo {
+    canvas: JsValue;
+    context: JsValue;
+    math: JsValue; // Math
+    video: JsValue; // The URL of the last recording, or undefined
+    // The colors of the circles, hsl(${i * 9} 90% 60%).
+    colors: JsValue[Circles];
+}
+
+fn new_demo(): Demo* {
+    var demo = alloc(Demo, 1);
+    *demo = default;
+    return demo;
+}
+fn demo_state(): Demo* { return comptime(new_demo()); }
+
+// The element of the page with this id.
+fn element(id: u8*): JsValue { return js_global("document").call1("getElementById", js_literal(id)); }
+
+// The texts of `parts` joined, as a template literal joins its parts.
+fn joined(parts: JsValue*, count: usize): JsValue { return js_literal("").call("concat", parts, count); }
+
+// value.toFixed(digits)
+fn fixed(value: f64, digits: i32): JsValue { return js_number(value).call1("toFixed", js_int(digits)); }
+
+fn now(): f64 { return js_global("performance").call_number0("now"); }
+
+// Math[name](x) of the page's engine.
+fn engine_math(name: u8*, x: f64): f64 { return demo_state().math.call_number1(name, js_number(x)); }
+
+// The picture at `time` seconds: a sky and 40 circles that move on their own curves.
+fn draw(time: f64): void {
+    var demo = demo_state();
+    var context = demo.context;
+    var width = demo.canvas.get("width");
+    var height = demo.canvas.get("height");
+    var sky = context.call4("createLinearGradient", js_int(0), js_int(0), js_int(0), height);
+    sky.call2("addColorStop", js_int(0), js_literal("#0b1d51"));
+    sky.call2("addColorStop", js_int(1), js_literal("#e43e3e"));
+    context.set("fillStyle", sky);
+    context.call4("fillRect", js_int(0), js_int(0), width, height);
+    var w = width.number();
+    var h = height.number();
+    for (var i = 0; i < Circles; i++) {
+        var angle = time * (0.3 + convert(f64, i) * 0.02) + convert(f64, i);
+        context.set("fillStyle", demo.colors[i]);
+        context.call0("beginPath");
+        var arc: JsValue[5] = {
+            js_number(w * (0.5 + 0.4 * engine_math("sin", angle))),
+            js_number(h * (0.5 + 0.4 * engine_math("cos", angle * 1.3))),
+            js_number(h * 0.03), js_int(0), js_int(7)
+        };
+        context.call("arc", &arc[0], 5);
+        context.call0("fill");
+    }
+}
+
+// The scale of the melody: the semitones above its lowest note.
+fn semitones(step: i32): f32 {
+    var scale: i32[8] = {0, 3, 5, 7, 10, 12, 15, 17};
+    return convert(f32, scale[step % 8]);
+}
+
+// One plucked note, which rings until the end, added to both channels. It is a call of its own for each note,
+// because JavaScript engines run the first call of a WebAssembly function with their quick compiler and switch
+// to optimized code only for later calls.
+[optimize(OptimizeNoInline)]
+fn compose_note(note: i32, left: f32*, right: f32*): void {
+    var frequency = 220.0 * convert(f64, power_of_two(semitones(note * 5 + (note >> 3)) / 12.0));
+    var pan = 0.5 + 0.4 * sine(convert(f64, note) * 0.7);
+    var i = 0;
+    for (var at: usize = convert(usize, note * SampleRate / 8); at < Samples; at++) {
+        var time = convert(f64, i) / convert(f64, SampleRate);
+        var attack = time * 200.0; // Math.min(1, time * 200)
+        if attack > 1.0 { attack = 1.0; }
+        var value = 0.25 * attack * decay(-5.0 * time) *
+            sine(2.0 * Pi * frequency * time + 2.0 * decay(-9.0 * time) * sine(4.0 * Pi * frequency * time));
+        left[at] = convert(f32, convert(f64, left[at]) + value * (1.0 - pan));
+        right[at] = convert(f32, convert(f64, right[at]) + value * pan);
+        i++;
+    }
+}
+
+// Raw audio: eight plucked notes per second, which move from left to right and back.
+fn compose(): JsValue {
+    var left = alloc(f32, Samples);
+    var right = alloc(f32, Samples);
+    defer free(left);
+    defer free(right);
+    fill(left, 0, Samples * sizeof(f32));
+    fill(right, 0, Samples * sizeof(f32));
+    for (var note = 0; note < Seconds * 8; note++) { compose_note(note, left, right); }
+    var channels = js_array();
+    channels.push(js_typed_copy(JsArray.Float32, left, Samples));
+    channels.push(js_typed_copy(JsArray.Float32, right, Samples));
+    var sound = js_object();
+    sound.set("data", channels);
+    sound.set("sampleRate", js_int(SampleRate));
+    return sound;
+}
+
+// Adds the sound track that the page asks for, and the melody. The result is something to wait for, and a
+// failure is a failed value.
+fn add_sound(encoder: JsValue): JsValue {
+    var codec = element("sound").get("value");
+    if !codec.truthy() { return js_undefined(); }
+    var track = js_object();
+    track.set("codec", codec);
+    track.set("sampleRate", js_int(SampleRate));
+    track.set("numberOfChannels", js_int(2));
+    track.set("bitrate", js_int(128000));
+    if encoder.call1("addAudioTrack", track).failed() { return js_failed(); }
+    return encoder.call1("addAudio", compose());
+}
+
+// One recording, from a click until the button works again.
+struct Recording {
+    encoder: JsValue; // undefined until there is one
+    start: f64;
+    frame: i32;
+}
+
+// The text of the status line.
+fn show_status(text: JsValue): void { element("status").set("textContent", text); }
+
+fn frame_status(frame: i32): void {
+    var parts: JsValue[4] = {js_literal("Frame "), js_int(frame), js_literal(" of "), js_int(Frames)};
+    show_status(joined(&parts[0], 4));
+}
+
+// The worker encoder: each frame waits for addFrame.
+fn worker_frame(context: usize, ignored: JsValue): JsValue {
+    var recording = bits(Recording*, context);
+    if recording.frame > 0 { frame_status(recording.frame); }
+    if recording.frame == Frames { return recording.encoder.call0("finalize"); }
+    draw(convert(f64, recording.frame) / convert(f64, FrameRate));
+    var added = recording.encoder.call1("addFrame", demo_state().canvas);
+    recording.frame++;
+    return added.then(worker_frame, null, context);
+}
+
+fn worker_created(context: usize, encoder: JsValue): JsValue {
+    var recording = bits(Recording*, context);
+    recording.encoder = encoder.dup().keep();
+    return add_sound(encoder).then(worker_frame, null, context);
+}
+
+// The encoder of version 1: it encodes in addFrameCanvas, and the page gets a display frame to update.
+fn sync_frame(context: usize, ignored: JsValue): JsValue {
+    var recording = bits(Recording*, context);
+    if recording.frame == Frames { return recording.encoder.call0("finalize"); }
+    draw(convert(f64, recording.frame) / convert(f64, FrameRate));
+    if recording.encoder.call1("addFrameCanvas", demo_state().canvas).failed() { return js_failed(); }
+    recording.frame++;
+    frame_status(recording.frame);
+    // Let the page update.
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var displayed = js_promise(&resolve, &reject);
+    js_global_this().call1("requestAnimationFrame", resolve);
+    return displayed.then(sync_frame, null, context);
+}
+
+struct SyncStart { recording: Recording*; settings: JsValue; }
+
+fn sync_failed(context: usize, error: JsValue): JsValue {
+    var start = bits(SyncStart*, context);
+    start.settings.release();
+    free(start);
+    return js_throw(error);
+}
+
+fn sync_created(context: usize, encoder: JsValue): JsValue {
+    var start = bits(SyncStart*, context);
+    var recording = start.recording;
+    var settings = start.settings;
+    free(start);
+    recording.encoder = encoder.dup().keep();
+    var keys: u8*[4] = {"width", "height", "frameRate", "speed"};
+    var assigned = true;
+    for (var i = 0; i < 4; i++) {
+        if assigned && !encoder.set(keys[i], settings.get(keys[i])) { assigned = false; }
+    }
+    settings.release();
+    if !assigned || encoder.call0("initialize").failed() { return js_failed(); }
+    return add_sound(encoder).then(sync_frame, null, bits(usize, recording));
+}
+
+// The file is done: how long it took, and the video.
+fn recorded(context: usize, file: JsValue): JsValue {
+    var recording = bits(Recording*, context);
+    var seconds = (now() - recording.start) / 1000.0;
+    var parts: JsValue[8] = {
+        js_int(Frames), js_literal(" frames in "), fixed(seconds, 1), js_literal(" s ("),
+        js_number(js_round(convert(f64, Frames) / seconds)), js_literal(" per second), "),
+        fixed(file.get_number("length") / 1e6, 1), js_literal(" MB")
+    };
+    show_status(joined(&parts[0], 8));
+    var options = js_object();
+    options.set_literal("type", "video/mp4");
+    var contents = js_array();
+    contents.push(file);
+    var demo = demo_state();
+    // The page would keep the last recording in memory for as long as its URL is valid.
+    if !demo.video.is_undefined() { js_global("URL").call1("revokeObjectURL", demo.video); }
+    demo.video.release();
+    var url = js_global("URL").call1("createObjectURL", js_new2("Blob", contents, options));
+    demo.video = url.dup().keep();
+    var video = element("video");
+    if !video.set("src", url) || !video.set_bool("hidden", false) { return js_failed(); }
+    var download = element("download");
+    if !download.set("href", url) || !download.set_bool("hidden", false) { return js_failed(); }
+    return js_undefined();
+}
+
+// Frees the encoder and enables the button again.
+fn finish_recording(recording: Recording*): JsValue {
+    var encoder = recording.encoder;
+    free(recording);
+    if !encoder.is_nullish() {
+        var deleted = encoder.call0("delete");
+        encoder.release();
+        if deleted.failed() { return js_failed(); }
+    }
+    if !element("record").set_bool("disabled", false) { return js_failed(); }
+    return js_undefined();
+}
+
+fn record_done(context: usize, ignored: JsValue): JsValue {
+    return finish_recording(bits(Recording*, context));
+}
+
+// Shows the message of the error.
+fn record_failed(context: usize, error: JsValue): JsValue {
+    var message = error.get("message");
+    if message.ok() && element("status").set("textContent", message) {
+        return finish_recording(bits(Recording*, context));
+    }
+    // The message could not be shown. The recording still ends, and an exception of that would win.
+    var thrown = js_exception().keep();
+    var finished = finish_recording(bits(Recording*, context));
+    if finished.failed() {
+        thrown.release();
+        return finished;
+    }
+    var result = js_throw(thrown);
+    thrown.release();
+    return result;
+}
+
+// The pending exception as a rejected promise.
+fn rejected(): JsValue { return js_global("Promise").call1("reject", js_exception()); }
+
+// The click on "Record 5 seconds".
+fn record(context: usize, event: JsValue): JsValue {
+    var canvas = demo_state().canvas;
+    var size = element("size").get("value").call1("split", js_literal("x")).call1("map", js_global("Number"));
+    if size.failed() { return rejected(); }
+    var width = size.at(0);
+    var height = size.at(1);
+    if !canvas.set("width", width) || !canvas.set("height", height) { return rejected(); }
+    var speed = element("speed").get("value");
+    if speed.failed() { return rejected(); }
+    var settings = js_object();
+    settings.set("width", width);
+    settings.set("height", height);
+    settings.set("frameRate", js_int(FrameRate));
+    settings.set_number("speed", speed.number());
+    if !element("record").set_bool("disabled", true) { return rejected(); }
+
+    var recording = alloc(Recording, 1);
+    recording.encoder = js_undefined();
+    recording.frame = 0;
+    recording.start = now();
+    var library = js_global("HME");
+    var workers = element("workers").get("checked");
+    var created = workers;
+    if workers.truthy() {
+        created = library.call1("createH264MP4WorkerEncoder", settings);
+        if created.ok() { created = created.then(worker_created, null, bits(usize, recording)); }
+    } else if workers.ok() {
+        created = library.call0("createH264MP4Encoder");
+        if created.ok() {
+            var start = alloc(SyncStart, 1);
+            start.recording = recording;
+            start.settings = settings.keep();
+            created = created.then(sync_created, sync_failed, bits(usize, start));
+        }
+    }
+    if created.failed() {
+        // It failed before there was anything to wait for.
+        if record_failed(bits(usize, recording), js_exception()).failed() { return rejected(); }
+        return js_global("Promise").call1("resolve", js_undefined());
+    }
+    var file = created.then(recorded, null, bits(usize, recording));
+    return file.then(record_done, record_failed, bits(usize, recording));
+}
+
+// Called by demo.js when the page has loaded it: the first picture, and the button.
+export fn demo_start(): u32 {
+    var demo = demo_state();
+    demo.canvas = element("canvas").keep();
+    demo.context = demo.canvas.call1("getContext", js_literal("2d")).keep();
+    demo.math = js_global("Math").keep();
+    demo.video = js_undefined();
+    for (var i = 0; i < Circles; i++) {
+        var parts: JsValue[3] = {js_literal("hsl("), js_int(i * 9), js_literal(" 90% 60%)")};
+        demo.colors[i] = joined(&parts[0], 3).keep();
+    }
+    draw(0.0);
+    element("record").set("onclick", js_function(record, 0));
+    return js_undefined().handle;
+}

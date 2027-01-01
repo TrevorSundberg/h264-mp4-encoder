@@ -1,0 +1,140 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Samples, slices and key frames.
+import tower;
+import library.js;
+import library.js_async;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.frames;
+import .support.mp4;
+import .support.ffmpeg;
+import .support.package;
+
+var width = 176;
+var height = 144;
+
+// The file of the frames; with `fragmented`, the pieces that onData received, joined.
+fn encode(settings: JsValue, fragmented: bool, frames: JsValue): JsValue {
+    var pieces = js_array();
+    var encoder = wait(hme().call0("createH264MP4Encoder"));
+    var base = js_object().with("width", js_int(width)).with("height", js_int(height))
+        .with("onData", fragmented ? collector(pieces) : js_null());
+    js_global("Object").call3("assign", encoder, base, settings).must();
+    encoder.call0("initialize").must();
+    var count = frames.length();
+    for (var i: u32 = 0; i < count; i++) { encoder.call1("addFrameRgba", frames.at(i)).must(); }
+    var file = encoder.call0("finalize").must();
+    encoder.call0("delete").must();
+    return fragmented ? js_concat_pieces(pieces) : file;
+}
+
+fn index_first(t: Test*): void {
+    var types = js_pluck(boxes(encode(js_object(), false, patterns(width, height, 3))), "type");
+    assert_deep_equal(types, js_parse('["ftyp", "moov", "mdat"]'), js_undefined());
+}
+
+var Groups: i32[4] = {1, 7, 20, 0};
+
+fn is_key(group: i32, i: i32): bool {
+    if group == 1 { return true; }
+    if group == 0 { return i == 0; }
+    return i % group == 0;
+}
+
+// context: fragmented * 10 + the index of the group
+fn true_key_frames(t: Test*): void {
+    var fragmented = t.context >= 10;
+    var group = Groups[t.context % 10];
+    var file = encode(js_object().with("groupOfPictures", js_int(group)), fragmented, patterns(width, height, 45));
+    var samples = video_track(file).get("samples");
+    assert_equal(samples.get("length"), js_int(45), js_undefined());
+    var wanted = js_array();
+    for (var i = 0; i < 45; i++) {
+        var sample = samples.at(convert(u32, i));
+        var key = is_key(group, i);
+        wanted.push(js_bool(key));
+        var message = fmt("frame {}").i(i).js();
+        assert_equal(sample.get("isKey"), js_bool(key), message);
+        var types = js_pluck(nal_units(sample.get("data")), "type");
+        var expected_types = js_array();
+        expected_types.push(js_int(key ? 5 : 1));
+        assert_deep_equal(types, expected_types, message);
+    }
+    if has_ffmpeg() {
+        var path = save_mp4(file);
+        var packets = probe(path).get("packets");
+        var flags = js_array();
+        var count = packets.length();
+        for (var i: u32 = 0; i < count; i++) {
+            flags.push(packets.at(i).get("flags").call1("startsWith", js_literal("K")));
+        }
+        assert_deep_equal(flags, wanted, js_undefined());
+        assert_equal(decode(path, width, height).get("length"), js_int(45), js_undefined());
+    }
+}
+
+fn slices(t: Test*): void {
+    var fragmented = t.context != 0;
+    var frames = js_array();
+    for (var i: u32 = 0; i < 12; i++) { frames.push(noise(convert(usize, width * height * 4), i + 1)); }
+    var settings = js_parse('{ desiredNaluBytes: 1000, groupOfPictures: 5, quantizationParameter: 28 }');
+    var file = encode(settings, fragmented, frames);
+    var samples = video_track(file).get("samples");
+    assert_equal(samples.get("length"), js_int(12), js_undefined());
+    for (var i: u32 = 0; i < 12; i++) {
+        var units = nal_units(samples.at(i).get("data"));
+        var unit_count = units.length();
+        assert_ok_with(unit_count > 5, fmt("frame {} has {} slices").u(i).u(unit_count).js());
+        for (var u: u32 = 0; u < unit_count; u++) {
+            var unit = units.at(u);
+            assert_equal(unit.get("type"), js_int(i % 5 != 0 ? 1 : 5), js_undefined());
+            var size = unit.get_number("size");
+            assert_ok_with(size < 2000.0, fmt("a slice of {} bytes").n(size).js());
+        }
+    }
+    if has_ffmpeg() {
+        var path = save_mp4(file);
+        assert_equal(probe(path).get("packets").get("length"), js_int(12), js_undefined());
+        assert_equal(decode(path, width, height).get("length"), js_int(12), js_undefined());
+    }
+}
+
+// try { assert.equal(decode(path, 64, 64).length, 3) }: in a fiber of its own, so that its failure can be caught.
+fn decodes_three(context: usize, unused: JsValue): JsValue {
+    assert_equal(decode(js_value(convert(u32, context)), 64, 64).get("length"), js_int(3), js_undefined());
+    return js_undefined();
+}
+
+fn smallest_slices(t: Test*): void {
+    // One slice per macroblock at most, and ffmpeg warns about more than 32 slices.
+    var frames = js_array();
+    for (var i: u32 = 0; i < 3; i++) { frames.push(noise(64 * 64 * 4, i + 1)); }
+    var broken = js_array();
+    var sizes: i32[6] = {1, 2, 3, 4, 20, 100};
+    for (var s = 0; s < 6; s++) {
+        var settings = js_parse('{ width: 64, height: 64 }').with("desiredNaluBytes", js_int(sizes[s]));
+        var path = save_mp4(encode(settings, false, frames));
+        if settle(spawn(decodes_three, convert(usize, path.handle))).failed() {
+            js_exception();
+            broken.push(js_int(sizes[s]));
+        }
+    }
+    assert_deep_equal(broken, js_array(), js_literal("These values give a video with errors"));
+}
+
+fn register(): void {
+    package_open();
+    test("the index precedes the media, so that a download plays at once", index_first, 0);
+    for (var f: usize = 0; f < 2; f++) {
+        var kind = f != 0 ? "fragmented" : "plain";
+        for (var g: usize = 0; g < 4; g++) {
+            test(fmt("{}, groups of {}: only true key frames are marked as such").s(kind).i(Groups[g]).text(), true_key_frames, f * 10 + g);
+        }
+        test(fmt("{}: desiredNaluBytes splits frames into slices, still one sample per frame").s(kind).text(), slices, f);
+    }
+    test_options("the smallest desiredNaluBytes still give a valid video", needs_ffmpeg(), 0.0, smallest_slices, 0);
+}
+
+export fn test_main(host: u32): u32 { return run_test_file(host, register); }

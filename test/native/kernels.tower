@@ -1,0 +1,16 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Runs every kernel of the H.264 encoder in plain and in SIMD on the same random input and requires identical
+// results, including the bytes around each destination (the comparisons are in kernel_check.tower).
+// Prints "all kernels match", or the first failure of each check and "N mismatches" with exit status 1.
+import tower;
+import kernel_sets;
+import kernel_check;
+
+extern fn guest_exit(status: i32): void;
+
+var plain = plain_kernel_set();
+var simd = simd_kernel_set();
+if kernels_report(kernels_compare(&plain, &simd, ROUNDS) + kernels_compare_more(&plain, &simd, ROUNDS)) != 0 {
+    guest_exit(1);
+}

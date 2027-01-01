@@ -1,0 +1,170 @@
+// SIMD kernels of the H.264 encoder: temporal noise suppression.
+//
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md). Based on minih264, see THIRD_PARTY_LICENSES.md.
+//
+// The vector loop takes 16 log2(x), rounded down, as the exponent of the float x^16 (four squarings; 256^16 overflows
+// to infinity and gives 128). The scalar loop for the last columns reads g_diff_to_gainQ8 instead.
+import tower;
+import library.simd128;
+import library.sse2;
+import library.optimization;
+import .tables;
+import library.c_integers;
+
+// 8 pixels widened to 16 bits
+[optimize(OptimizeAlwaysInline)]
+fn load_8to16(p: u8*): m128i {
+    return u16x8_load8x8(p);
+}
+
+// floor(log2(x^16)) for the four 32-bit lanes x, from the exponent of the float x^16
+[optimize(OptimizeAlwaysInline)]
+fn log2_x16(lanes: m128i, exp: m128i): m128i {
+    var float_val = mm_cvtepi32_ps(lanes);
+    float_val = mm_mul_ps(float_val, float_val);
+    float_val = mm_mul_ps(float_val, float_val);
+    float_val = mm_mul_ps(float_val, float_val);
+    float_val = mm_mul_ps(float_val, float_val);
+    return mm_sub_epi32(mm_srli_epi32(mm_and_si128(mm_castps_si128(float_val), exp), 23), mm_set1_epi32(127));
+}
+
+fn denoise_run(frm: u8*, frmprev: u8*, w: i32, h_arg: i32, stride_frm: i32, stride_frmprev: i32): void {
+    var cloop: i32;
+    var h = h_arg;
+    var zero = mm_setzero_si128();
+    var exp = mm_set1_epi32(0x7F800000);
+
+    w -= 2;
+    h -= 2;
+    if w <= 2 || h <= 2 {
+        return;
+    }
+
+    loop {
+        frm += stride_frm;
+        frmprev += stride_frmprev;
+        var pf = frm;
+        var pp = frmprev;
+        cloop = w >> 3;
+        pp[-stride_frmprev] = pf[0];
+        pf++;
+        pp++;
+
+        while cloop > 0 {
+            cloop--;
+            var log_neighbour: m128i;
+            var log_d: m128i;
+            var log_neighbour_h: m128i;
+            var log_neighbour_l: m128i;
+            var log_d_h: m128i;
+            var log_d_l: m128i;
+            var a: m128i;
+            var b: m128i;
+            var gain: m128i;
+            var abs_d: m128i;
+            var abs_neighbour: m128i;
+            a = load_8to16(pf);
+            b = load_8to16(pp);
+            abs_d = mm_or_si128(mm_subs_epu16(a, b), mm_subs_epu16(b, a));
+            a = load_8to16(pf - stride_frm);
+            a = mm_add_epi16(a, load_8to16(pf - 1));
+            a = mm_add_epi16(a, load_8to16(pf + 1));
+            a = mm_add_epi16(a, load_8to16(pf + stride_frm));
+            b = load_8to16(pp - stride_frmprev);
+            b = mm_add_epi16(b, load_8to16(pp - 1));
+            b = mm_add_epi16(b, load_8to16(pp + 1));
+            b = mm_add_epi16(b, load_8to16(pp + stride_frmprev));
+
+            abs_neighbour = mm_or_si128(mm_subs_epu16(a, b), mm_subs_epu16(b, a));
+
+            abs_neighbour = mm_srai_epi16(abs_neighbour, 2);
+
+            abs_d = mm_add_epi16(abs_d, mm_set1_epi16(1));
+            abs_neighbour = mm_add_epi16(abs_neighbour, mm_set1_epi16(1));
+
+            log_neighbour_l = log2_x16(mm_srai_epi32(mm_slli_epi32(mm_unpacklo_epi16(abs_neighbour, zero), 16), 16), exp);
+            log_neighbour_h = log2_x16(mm_srai_epi32(mm_slli_epi32(mm_unpackhi_epi16(abs_neighbour, zero), 16), 16), exp);
+            log_d_l = log2_x16(mm_srai_epi32(mm_slli_epi32(mm_unpacklo_epi16(abs_d, zero), 16), 16), exp);
+            log_d_h = log2_x16(mm_srai_epi32(mm_slli_epi32(mm_unpackhi_epi16(abs_d, zero), 16), 16), exp);
+
+            log_d = mm_packs_epi32(log_d_l, log_d_h);
+            log_neighbour = mm_packs_epi32(log_neighbour_l, log_neighbour_h);
+
+            log_neighbour = mm_slli_epi16(log_neighbour, 8);
+            log_neighbour = mm_adds_epu16(log_neighbour, log_neighbour);
+            log_neighbour = mm_adds_epu16(log_neighbour, log_neighbour);
+            log_neighbour = mm_srli_epi16(log_neighbour, 8);
+
+            log_neighbour = mm_subs_epu16(mm_set1_epi16(255), log_neighbour);
+            log_d = mm_subs_epu16(mm_set1_epi16(255), log_d);
+
+            gain = mm_mullo_epi16(log_d, log_neighbour);
+
+            a = load_8to16(pf);
+            b = load_8to16(pp);
+            {
+                var gain_inv = mm_sub_epi16(mm_set1_epi8(wrap_i8(255)), gain);
+                var s = mm_add_epi16(mm_mulhi_epu16(a, gain_inv), mm_mulhi_epu16(b, gain));
+                b = mm_mullo_epi16(b, gain);
+                a = mm_mullo_epi16(a, gain_inv);
+                a = mm_sub_epi16(mm_avg_epu16(a, b), mm_and_si128(mm_xor_si128(a, b), mm_set1_epi16(1)));
+                a = mm_avg_epu16(mm_srli_epi16(a, 14), mm_set1_epi16(0));
+                a = mm_add_epi16(a, s);
+                mm_storel_epi64(bits(m128i*, pp - stride_frmprev), mm_packus_epi16(a, zero));
+            }
+            pf += 8;
+            pp += 8;
+        }
+
+        cloop = w & 7;
+        while cloop > 0 {
+            cloop--;
+            var d = convert(i32, pf[0]) - convert(i32, pp[0]);
+            var neighbourhood = convert(i32, pf[-1]) - convert(i32, pp[-1]);
+            neighbourhood += convert(i32, pf[1]) - convert(i32, pp[1]);
+            neighbourhood += convert(i32, pf[-stride_frm]) - convert(i32, pp[-stride_frmprev]);
+            neighbourhood += convert(i32, pf[stride_frm]) - convert(i32, pp[stride_frmprev]);
+
+            if d < 0 {
+                d = -d;
+            }
+            if neighbourhood < 0 {
+                neighbourhood = -neighbourhood;
+            }
+            neighbourhood >>= 2;
+
+            var gd = convert(u32, g_diff_to_gainQ8[d]);
+            var gn = convert(u32, g_diff_to_gainQ8[neighbourhood]);
+
+            gn <<= 2;
+            if gn > 255 {
+                gn = 255;
+            }
+
+            gn = 255 - gn;
+            gd = 255 - gd;
+            var g = gn * gd;  // Q8*Q8 = Q16
+
+            var out_val = (convert(u32, pp[0]) * g + (0xffff - g) * convert(u32, pf[0]) + (1 << 15)) >> 16;
+
+            pp[-stride_frmprev] = convert(u8, out_val & 255);
+
+            pf++;
+            pp++;
+        }
+        pp[-stride_frmprev] = pf[0];
+        pf++;
+        h--;
+        if h == 0 { break; }
+    }
+
+    copy(frmprev + stride_frmprev, frm + stride_frm, bits(u32, w + 2));
+    h = h_arg - 2;
+    loop {
+        copy(frmprev, frmprev - stride_frmprev, bits(u32, w + 2));
+        frmprev -= stride_frmprev;
+        h--;
+        if h == 0 { break; }
+    }
+    copy(frmprev, frm - stride_frm * (h_arg - 2), bits(u32, w + 2));
+}

@@ -1,0 +1,628 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import {wait, settle, spawn} from library.js.testing;
+import library.js_async;
+import library.base64;
+import library.bytes;
+import library.bytes_types;
+import library.js.values;
+import helpers;
+
+// Runs in the page: the parts of test/browser/webcodecs.tower (the backend that uses the browser's
+// own encoder) that run in the page, their helpers, and the VideoEncoder that misbehaves on purpose
+// in page/broken-worker.js.
+
+// settles(promise): the promise, or a rejection "The promise never settled" after 40 s.
+fn codec_settles(promise: JsValue): JsValue {
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var late = js_promise(&resolve, &reject);
+    var timer = js_global_this().call3("setTimeout", reject, js_int(40000), js_error(JsErrorKind.Error, "The promise never settled"));
+    var raced = js_global("Promise").call1("race", js_array2(promise, late));
+    return raced.call1("finally", js_global("clearTimeout").call2("bind", js_global_this(), timer));
+}
+
+// numbered(i): an I420 frame that shows its number as 8 black or white blocks.
+fn numbered_bytes(i: i32, width: i32, height: i32): u8* {
+    var pixels = width * height;
+    var length = convert(usize, pixels + 2 * ((width + 1) / 2) * ((height + 1) / 2));
+    var data = alloc(u8, length);
+    fill(data + convert(usize, pixels), 128, length - convert(usize, pixels));
+    var block = convert(f64, width) / 8.0;
+    for (var y = 0; y < height; y++) {
+        for (var x = 0; x < width; x++) {
+            var value = 0;
+            if y < 32 {
+                var bit = convert(i32, convert(f64, x) / block);
+                if bit > 7 { bit = 7; }
+                value = ((i >> bit) & 1) != 0 ? 235 : 16;
+            } else {
+                value = 60 + (((x >> 3) + (y >> 3) + i) % 8) * 12;
+            }
+            data[convert(usize, y * width + x)] = convert(u8, value);
+        }
+    }
+    return data;
+}
+fn numbered(i: i32, width: i32, height: i32): JsValue {
+    var data = numbered_bytes(i, width, height);
+    defer free(data);
+    return js_typed_copy(JsArray.Uint8, data, convert(usize, width * height + 2 * ((width + 1) / 2) * ((height + 1) / 2)));
+}
+
+// `each(encoder, i)` of encodeNumbered: what happens before frame i.
+var Each: type = function(void, usize, JsValue, i32);
+fn each_nothing(context: usize, encoder: JsValue, i: i32): void {}
+
+struct Numbered { settings: JsValue; each: Each; context: usize; encoder: JsValue; pieces: JsValue; }
+
+fn encode_numbered_run(context: usize, unused: JsValue): JsValue {
+    var run = bits(Numbered*, context);
+    var settings = run.settings;
+    var width = settings.get("width").is_undefined() ? 320 : settings.get_i32("width");
+    var height = settings.get("height").is_undefined() ? 180 : settings.get_i32("height");
+    var frames = settings.get("frames").is_undefined() ? 45 : settings.get_i32("frames");
+    var durations = settings.get("durations").is_undefined() ? js_array() : settings.get("durations");
+    var stream = settings.get("stream").truthy();
+    var wait_each = settings.get("wait").is_undefined() || settings.get("wait").truthy();
+    var rest = settings.without("frames").without("each").without("durations").without("stream").without("wait");
+    var options = js_object().with("width", js_int(width)).with("height", js_int(height)).with("backend", js_literal("webcodecs")).assign(rest);
+    if stream { options.set("onData", run.pieces.get("push").call1("bind", run.pieces)); }
+    var encoder = wait(codec_settles(js_global("HME").call1("createH264MP4WorkerEncoder", options)));
+    run.encoder = encoder.dup().keep();     // for encode_numbered, after this fiber has ended
+    var backends = js_array();
+    backends.push(encoder.get("backend"));
+    var pending = js_array();
+    for (var i = 0; i < frames; i++) {
+        run.each(run.context, encoder, i);
+        var frame = js_object().with("data", numbered(i, width, height)).with("format", js_literal("i420"));
+        var added = encoder.call2("addFrame", frame, js_object().with("duration", durations.at(convert(u32, i)))).must();
+        pending.push(added);
+        if wait_each { wait(codec_settles(added)); }
+    }
+    wait(codec_settles(js_global("Promise").call1("all", pending)));
+    var rest_file = wait(codec_settles(encoder.call0("finalize")));
+    backends.push(encoder.get("backend"));
+    var file = rest_file;
+    if stream {
+        var blob = js_new1("Blob", run.pieces).must();
+        file = js_new1("Uint8Array", wait(blob.call0("arrayBuffer"))).must();
+    }
+    return js_object()
+        .with("file", to_base64(file))
+        .with("pieces", js_int(convert(i32, run.pieces.length())))
+        .with("rest", rest_file.get("length"))
+        .with("backends", backends)
+        .with("workers", encoder.get("workers"));
+}
+
+// encodeNumbered({ frames = 45, each, durations = [], stream = false, wait = true, ...settings }):
+// encodes numbered frames; { file, pieces, rest, backends, workers } or { error }.
+fn encode_numbered(settings: JsValue, each: Each, context: usize): JsValue {
+    var run: Numbered = {settings: settings, each: each, context: context, encoder: js_undefined(), pieces: js_array()};
+    var result = settle(spawn(encode_numbered_run, bits(usize, &run)));
+    if result.failed() {
+        var error = js_exception();
+        result = js_object().with("error", fmt("{}: {}").v(error.get("name")).v(error.get("message")).js());
+    }
+    if !run.encoder.is_undefined() {
+        run.encoder.call0("delete");
+        run.encoder.release();
+    }
+    return result;
+}
+
+// The `each` of the tests: { finalRate } changes the frame rate before frame 44; { changes } assigns
+// changes[i] to the encoder before frame i.
+struct EachChange { settings: JsValue; changes: JsValue; }
+fn each_final_rate(context: usize, encoder: JsValue, i: i32): void {
+    var change = bits(EachChange*, context);
+    if i == 44 { encoder.set("frameRate", change.settings.get("finalRate")); }
+}
+fn each_changes(context: usize, encoder: JsValue, i: i32): void {
+    var change = bits(EachChange*, context);
+    js_global("Object").call2("assign", encoder, change.changes.get_key(js_int(i))).must();
+}
+
+// encodeNumbered(settings) with the `each` that the argument names: { settings, each, changes }.
+fn webcodecs_numbered(context: usize, argument: JsValue): JsValue {
+    var settings = argument.get("settings");
+    var change: EachChange = {settings: settings, changes: argument.get("changes")};
+    var each: Each = each_nothing;
+    if argument.get("each").equals("finalRate") && settings.get("finalRate").truthy() { each = each_final_rate; }
+    if argument.get("each").equals("changes") { each = each_changes; }
+    return encode_numbered(settings, each, bits(usize, &change));
+}
+
+// Why there is no such encoder: (await encodeNumbered({ frames: 1, ...(only && { worker }) })).error.
+fn webcodecs_reason(context: usize, only: JsValue): JsValue {
+    var settings = js_object().with("frames", js_int(1));
+    if only.truthy() { settings.set("worker", fmt("/page/broken-worker.js?only={}").v(only).js()); }
+    return encode_numbered(settings, each_nothing, 0).get("error");
+}
+
+fn created(context: usize, encoder: JsValue): JsValue {
+    encoder.call0("delete");
+    return js_literal("created");
+}
+fn error_message_of(context: usize, error: JsValue): JsValue { return error.get("message"); }
+fn webcodecs_message_of(settings: JsValue): JsValue {
+    var options = js_parse('{ width: 320, height: 180, backend: "webcodecs" }');
+    if !settings.is_undefined() { options.assign(settings); }
+    var created_or_message = js_global("HME").call1("createH264MP4WorkerEncoder", options).must().then(created, error_message_of, 0);
+    return wait(created_or_message);
+}
+
+fn webcodecs_without_encoder(context: usize, argument: JsValue): JsValue {
+    var messages = js_array();
+    if js_global("VideoEncoder").is_undefined() {
+        messages.push(webcodecs_message_of(js_undefined()));
+        return messages;
+    }
+    messages.push(webcodecs_message_of(js_parse('{ width: 8176, height: 64 }')));
+    messages.push(webcodecs_message_of(js_parse('{ worker: "/page/broken-worker.js?only=neither" }')));
+    return messages;
+}
+
+// The colors test: each source of vertical stripes, encoded by the browser.
+struct Stripes { width: i32; height: i32; colors: JsValue; canvas_2d: JsValue; canvas_webgl: JsValue; pixels: JsValue; image: JsValue; bitmap: JsValue; i420_text: JsValue; kind: i32; }
+
+fn color_at(stripes: Stripes*, x: i32): JsValue {
+    var count = convert(i32, stripes.colors.length());
+    var index = convert(i32, convert(f64, x * count) / convert(f64, stripes.width));
+    if index > count - 1 { index = count - 1; }
+    return stripes.colors.at(convert(u32, index));
+}
+
+// draw(type, canvas): the stripes, or undefined without a context of that type.
+fn draw_stripes(stripes: Stripes*, type: u8*, canvas: JsValue): JsValue {
+    var context = canvas.call1("getContext", js_text(type)).must();
+    if !context.truthy() { return js_undefined(); }
+    for (var x = 0; x < stripes.width; x++) {
+        var color = color_at(stripes, x);
+        var scope = js_scope_open();
+        if type == "2d" {
+            context.set("fillStyle", fmt("rgb({})").v(color).js());
+            var corner: JsValue[4] = {js_int(x), js_int(0), js_int(1), js_int(stripes.height)};
+            context.call("fillRect", &corner[0], 4).must();
+        } else {
+            context.call1("enable", context.get("SCISSOR_TEST")).must();
+            var corner: JsValue[4] = {js_int(x), js_int(0), js_int(1), js_int(stripes.height)};
+            context.call("scissor", &corner[0], 4).must();
+            var clear: JsValue[4] = {
+                js_number(color.at(0).number() / 255.0), js_number(color.at(1).number() / 255.0),
+                js_number(color.at(2).number() / 255.0), js_int(1),
+            };
+            context.call("clearColor", &clear[0], 4).must();
+            context.call1("clear", context.get("COLOR_BUFFER_BIT")).must();
+        }
+        scope.close();
+    }
+    return canvas;
+}
+
+// The source of kind `stripes.kind`: 2d canvas, webgl canvas, raw rgba, raw i420, ImageData, ImageBitmap.
+fn stripes_source(stripes: Stripes*): JsValue {
+    var kind = stripes.kind;
+    if kind == 0 { return draw_stripes(stripes, "2d", stripes.canvas_2d); }
+    if kind == 1 { return draw_stripes(stripes, "webgl", stripes.canvas_webgl); }
+    if kind == 2 { return js_object().with("data", stripes.pixels).with("format", js_literal("rgba")); }
+    // A new array each time.
+    if kind == 3 { return js_object().with("data", bytes_of_base64(stripes.i420_text)).with("format", js_literal("i420")); }
+    if kind == 4 { return stripes.image; }
+    return stripes.bitmap;
+}
+fn add_stripes(context: usize, encoder: JsValue, i: i32): JsValue {
+    return encoder.call1("addFrame", stripes_source(bits(Stripes*, context))).must();
+}
+
+// The bytes of base64 text, as a Uint8Array.
+fn bytes_of_base64(text: JsValue): JsValue {
+    var source: ByteBuffer = default;
+    defer bytes_dispose(&source);
+    text.utf8(&source);
+    var capacity = base64_max_decoded_length(source.length);
+    var out = alloc(u8, capacity + 1);
+    defer free(out);
+    var written: usize = 0;
+    if !base64_decode(out, capacity, source.data, source.length, &written) {
+        js_throw(js_error(JsErrorKind.Error, "The string to be decoded is not correctly encoded.")).must();
+    }
+    return js_typed_copy(JsArray.Uint8, out, written);
+}
+
+fn webcodecs_colors(context: usize, argument: JsValue): JsValue {
+    var stripes: Stripes = default;
+    stripes.width = argument.get_i32("width");
+    stripes.height = argument.get_i32("height");
+    stripes.colors = argument.get("colors");
+    stripes.canvas_2d = create_canvas("dom", stripes.width, stripes.height);
+    stripes.canvas_webgl = create_canvas("dom", stripes.width, stripes.height);
+    var count = convert(usize, stripes.width * stripes.height * 4);
+    var data = alloc(u8, count);
+    defer free(data);
+    for (var i = 0; i < stripes.width * stripes.height; i++) {
+        var color = color_at(&stripes, i % stripes.width);
+        var at = convert(usize, i * 4);
+        data[at] = convert(u8, color.at(0).i32());
+        data[at + 1] = convert(u8, color.at(1).i32());
+        data[at + 2] = convert(u8, color.at(2).i32());
+        data[at + 3] = 255;
+    }
+    stripes.pixels = js_typed_copy(JsArray.Uint8Clamped, data, count);
+    stripes.image = js_new3("ImageData", stripes.pixels, js_int(stripes.width), js_int(stripes.height)).must();
+    stripes.bitmap = wait(js_global_this().call1("createImageBitmap", stripes.image));
+    stripes.i420_text = argument.get("i420");
+    var titles: u8*[6] = {"2d canvas", "webgl canvas", "raw rgba", "raw i420", "ImageData", "ImageBitmap"};
+    var settings = js_object()
+        .with("width", js_int(stripes.width))
+        .with("height", js_int(stripes.height))
+        .with("frames", js_int(3))
+        .with("colorSpace", argument.get("colorSpace"))
+        .with("backend", js_literal("webcodecs"))
+        .with("worker", argument.get("worker"))
+        .with("quantizationParameter", js_int(20));
+    var result = js_object();
+    for (var kind = 0; kind < 6; kind++) {
+        stripes.kind = kind;
+        if !stripes_source(&stripes).truthy() { continue; }
+        result.set_key(js_text(titles[kind]), to_base64(encode_worker(add_stripes, bits(usize, &stripes), settings)));
+    }
+    return result;
+}
+
+// The last column and row of an odd size: { ...encodeNumbered(...), luma: numbered(5) }.
+fn webcodecs_odd(context: usize, argument: JsValue): JsValue {
+    var width = argument.get_i32("width");
+    var height = argument.get_i32("height");
+    var settings = js_object()
+        .with("width", js_int(width))
+        .with("height", js_int(height))
+        .with("worker", argument.get("worker"))
+        .with("frames", js_int(6))
+        .with("quantizationParameter", js_int(20));
+    var result = js_object().assign(encode_numbered(settings, each_nothing, 0));
+    return result.with("luma", to_base64(numbered(5, width, height)));
+}
+
+// The frames-keep-their-order test.
+struct Order { canvas: JsValue; context2d: JsValue; buffer: JsValue; pending: JsValue; kind: i32; }
+
+fn show(order: Order*, i: i32): void {
+    var context = order.context2d;
+    context.set_literal("fillStyle", "#456");
+    var all: JsValue[4] = {js_int(0), js_int(0), js_int(320), js_int(180)};
+    context.call("fillRect", &all[0], 4).must();
+    for (var bit = 0; bit < 8; bit++) {
+        context.set_literal("fillStyle", ((i >> bit) & 1) != 0 ? "#fff" : "#000");
+        var block: JsValue[4] = {js_int(bit * 40), js_int(0), js_int(40), js_int(32)};
+        context.call("fillRect", &block[0], 4).must();
+    }
+}
+
+fn order_add(order: Order*, encoder: JsValue, i: i32): JsValue {
+    if order.kind == 0 {
+        show(order, i);
+        var added = encoder.call1("addFrame", order.canvas).must();
+        show(order, 255);
+        return added;
+    }
+    if order.kind == 1 {
+        show(order, i);
+        var frame = js_new2("VideoFrame", order.canvas, js_parse('{ timestamp: 0 }')).must();
+        var added = encoder.call1("addFrame", frame).must();
+        frame.call0("close");
+        show(order, 255);
+        return added;
+    }
+    if order.kind == 2 {
+        order.buffer.call1("set", numbered(i, 320, 180)).must();
+        var added = encoder.call1("addFrame", js_object().with("data", order.buffer).with("format", js_literal("i420"))).must();
+        order.buffer.call1("fill", js_int(255));
+        return added;
+    }
+    return encoder.call1("addFrame", js_object().with("data", numbered(i, 320, 180)).with("format", js_literal("i420")).with("transfer", js_bool(true))).must();
+}
+fn order_frame(context: usize, encoder: JsValue, i: i32): JsValue {
+    var order = bits(Order*, context);
+    order.pending.push(order_add(order, encoder, i));
+    return js_undefined();
+}
+fn order_encode(order: Order*, kind: i32): JsValue {
+    order.kind = kind;
+    order.pending = js_array();
+    var file = encode_worker(order_frame, bits(usize, order), js_parse('{ frames: 60, backend: "webcodecs", groupOfPictures: 20 }'));
+    wait(js_global("Promise").call1("all", order.pending));
+    return to_base64(file);
+}
+
+fn webcodecs_order(context: usize, argument: JsValue): JsValue {
+    var order: Order = default;
+    order.canvas = create_scene_canvas("dom");
+    order.context2d = order.canvas.call1("getContext", js_literal("2d")).must();
+    order.buffer = numbered(0, 320, 180);
+    var result = js_object();
+    result.set("canvas", order_encode(&order, 0));
+    result.set("VideoFrame", order_encode(&order, 1));
+    result.set_key(js_literal("raw data"), order_encode(&order, 2));
+    result.set("transferred", order_encode(&order, 3));
+    return result;
+}
+
+// messageOf(use): "accepted", or the message of what it threw or rejected with.
+fn accepted_or_message(promise: JsValue): JsValue {
+    if promise.failed() { return js_exception().get("message"); }
+    var settled = settle(codec_settles(promise));
+    if settled.failed() { return js_exception().get("message"); }
+    return js_literal("accepted");
+}
+
+fn webcodecs_settings_messages(context: usize, argument: JsValue): JsValue {
+    var encoder = wait(js_global("HME").call1("createH264MP4WorkerEncoder", js_parse('{ width: 320, height: 180, backend: "webcodecs" }')));
+    var frame = js_object().with("data", numbered(0, 320, 180)).with("format", js_literal("i420"));
+    var result = js_array();
+    var names: u8*[4] = {"kbps", "speed", "quantizationParameter", "frameRate"};
+    var values: i32[4] = {-1, 11, 9, 0};
+    for (var k = 0; k < 4; k++) {
+        var name = js_text(names[k]);
+        var good = encoder.get_key(name);
+        if !encoder.set_key(name, js_int(values[k])) { js_rethrow(); }
+        result.push(accepted_or_message(encoder.call1("addFrame", frame)));
+        if !encoder.set_key(name, good) { js_rethrow(); }
+    }
+    var tiny = js_object().with("data", js_new1("Uint8Array", js_int(3))).with("format", js_literal("i420"));
+    result.push(accepted_or_message(encoder.call1("addFrame", tiny)));
+    result.push(accepted_or_message(encoder.call1("addFrame", frame)));
+    result.push(accepted_or_message(encoder.call0("finalize")));
+    result.push(accepted_or_message(encoder.call1("addFrame", frame)));
+    encoder.call0("delete");
+    return result;
+}
+
+// onData, with audio: the audio track and 40 chunks before the frames.
+fn each_audio(context: usize, encoder: JsValue, i: i32): void {
+    var audio = js_value(convert(u32, context));
+    if i == 0 { encoder.call1("addAudioTrack", js_parse('{ codec: "aac", sampleRate: 48000, numberOfChannels: 2 }')).must(); }
+    if i < 40 { encoder.call1("addAudioChunk", js_new1("Uint8Array", js_int(20)).call1("fill", js_int(i + 1))).must(); }
+    audio.push(js_int(i));
+}
+fn webcodecs_ondata_audio(context: usize, argument: JsValue): JsValue {
+    var audio = js_array();
+    var result = encode_numbered(js_parse('{ stream: true, groupOfPictures: 10 }'), each_audio, convert(usize, audio.handle));
+    return js_object().assign(result);
+}
+
+// delete halfway and a throwing onData: the reason of the last promise.
+fn disk_full(context: usize, piece: JsValue): JsValue { return js_throw(js_error(JsErrorKind.Error, "disk full")); }
+fn delete_run(settings: JsValue, delete_at_once: bool): JsValue {
+    var options = js_parse('{ width: 320, height: 180, backend: "webcodecs", groupOfPictures: 5 }').assign(settings);
+    var encoder = wait(js_global("HME").call1("createH264MP4WorkerEncoder", options));
+    var pending = js_array();
+    for (var i = 0; i < 60; i++) {
+        pending.push(encoder.call1("addFrame", js_object().with("data", numbered(i, 320, 180)).with("format", js_literal("i420"))).must());
+    }
+    pending.push(encoder.call0("finalize").must());
+    if delete_at_once { encoder.call0("delete"); }
+    var all = wait(codec_settles(js_global("Promise").call1("allSettled", pending)));
+    var last = all.at(all.length() - 1);
+    encoder.call0("delete");
+    var reason = last.get("reason");
+    return reason.is_nullish() ? js_undefined() : reason.get("message");
+}
+fn webcodecs_delete_halfway(context: usize, argument: JsValue): JsValue {
+    var results = js_array();
+    results.push(delete_run(js_object(), true));
+    results.push(delete_run(js_object().with("onData", js_function(disk_full, 0)), false));
+    return results;
+}
+
+// Semi-transparent canvases are blended with black.
+fn add_semi_transparent(context: usize, encoder: JsValue, i: i32): JsValue {
+    var canvas = js_value(convert(u32, context));
+    var context2d = canvas.call1("getContext", js_literal("2d")).must();
+    var all: JsValue[4] = {js_int(0), js_int(0), js_int(320), js_int(180)};
+    context2d.call("clearRect", &all[0], 4).must();
+    var alphas: f64[4] = {0.0, 0.25, 0.5, 1.0};
+    for (var k = 0; k < 4; k++) {
+        context2d.set("fillStyle", fmt("rgba(228, 62, 62, {})").n(alphas[k]).js());
+        var block: JsValue[4] = {js_int(k * 80), js_int(0), js_int(80), js_int(180)};
+        context2d.call("fillRect", &block[0], 4).must();
+    }
+    return encoder.call1("addFrame", canvas).must();
+}
+fn webcodecs_semi_transparent(context: usize, argument: JsValue): JsValue {
+    var canvas = create_scene_canvas("dom");
+    return to_base64(encode_worker(add_semi_transparent, convert(usize, canvas.handle), js_parse('{ frames: 2, backend: "webcodecs" }')));
+}
+
+// The frames that a <video> shows: { file, shown }.
+fn webcodecs_play(context: usize, argument: JsValue): JsValue {
+    var data = bytes_of_base64(argument.get("file"));
+    var points = js_array();
+    for (var bit = 0; bit < 8; bit++) { points.push(js_array2(js_int(bit * 40 + 20), js_int(16))); }
+    var shown = argument.get("shown");
+    var results = js_array();
+    for (var k: u32 = 0; k < shown.length(); k++) {
+        var time = (shown.at(k).number() + 0.5) / 30.0;
+        var options = js_object().with("width", js_int(320)).with("height", js_int(180)).with("time", js_number(time)).with("points", points);
+        results.push(play_back(data, options));
+    }
+    return results;
+}
+
+// "auto" encodes whatever ours can: { backends, file } or { error }.
+fn auto_run(context: usize, unused: JsValue): JsValue {
+    var settings = js_value(convert(u32, context));
+    var size = settings.get_number("width") * settings.get_number("height") * 1.5;
+    var frame = js_object().with("data", js_new1("Uint8Array", js_number(size)).call1("fill", js_int(90))).with("format", js_literal("i420"));
+    var encoder = wait(codec_settles(js_global("HME").call1("createH264MP4WorkerEncoder", js_parse('{ backend: "auto" }').assign(settings))));
+    for (var i = 0; i < 5; i++) { wait(codec_settles(encoder.call1("addFrame", frame))); }
+    var file = wait(codec_settles(encoder.call0("finalize")));
+    encoder.call0("delete");
+    return js_object().with("backends", encoder.get("backend")).with("file", to_base64(file));
+}
+fn webcodecs_auto(context: usize, settings: JsValue): JsValue {
+    var result = settle(spawn(auto_run, convert(usize, settings.handle)));
+    if result.failed() { return js_object().with("error", js_exception().to_string()); }
+    return result;
+}
+
+// In a worker of the library (page/broken-worker.js): a VideoEncoder that misbehaves on purpose. In
+// the query: only=prefer-hardware|prefer-software (the other kind is not supported); slow (our own
+// encoder claims to be slow, so that "auto" uses the browser's); fault=error|throw|swap|drop|mute and
+// at=N: what goes wrong, from frame N on.
+struct Broken { options: JsValue; fault: JsValue; at: f64; real: JsValue; post: JsValue; }
+var broken: Broken = default;
+
+struct BrokenEncoder {
+    output: JsValue;
+    error: JsValue;
+    real: JsValue;
+    // Only the video is broken. The frames that measure an encoder last a millisecond.
+    is_video: bool;
+    submitted: f64;
+    received: f64;
+    delayed: JsValue;
+}
+
+fn broken_fault(name: u8*): bool { return broken.fault.equals(name); }
+
+fn broken_output(context: usize, chunk: JsValue): JsValue {
+    var encoder = bits(BrokenEncoder*, context);
+    var index = -1.0;
+    if encoder.is_video {
+        index = encoder.received;
+        encoder.received += 1.0;
+    }
+    if index < 0.0 || index < broken.at || !broken.fault.truthy() { return encoder.output.call2("apply", js_undefined(), chunk); }
+    if broken_fault("error") && index == broken.at {
+        return encoder.error.invoke1(js_new2("DOMException", js_literal("The GPU process crashed"), js_literal("EncodingError")));
+    }
+    if broken_fault("mute") || (broken_fault("drop") && index == broken.at) { return js_undefined(); }
+    if broken_fault("swap") && index == broken.at {
+        encoder.delayed = chunk.dup().keep();
+        return js_undefined();
+    }
+    encoder.output.call2("apply", js_undefined(), chunk).must();
+    if !encoder.delayed.is_undefined() {
+        encoder.output.call2("apply", js_undefined(), encoder.delayed).must();
+        encoder.delayed.release();
+    }
+    encoder.delayed = js_undefined();
+    return js_undefined();
+}
+
+fn broken_state(context: usize, unused: JsValue): JsValue { return bits(BrokenEncoder*, context).real.get("state"); }
+fn broken_queue_size(context: usize, unused: JsValue): JsValue { return bits(BrokenEncoder*, context).real.get("encodeQueueSize"); }
+fn broken_set_ondequeue(context: usize, callback: JsValue): JsValue {
+    bits(BrokenEncoder*, context).real.set("ondequeue", callback);
+    return js_undefined();
+}
+fn broken_configure(context: usize, config: JsValue): JsValue { return bits(BrokenEncoder*, context).real.call1("configure", config); }
+fn broken_encode(context: usize, arguments: JsValue): JsValue {
+    var encoder = bits(BrokenEncoder*, context);
+    var frame = arguments.at(0);
+    encoder.is_video = frame.get_number("duration") > 1000.0;
+    if encoder.is_video && broken_fault("throw") {
+        var count = encoder.submitted;
+        encoder.submitted += 1.0;
+        if count == broken.at { return js_throw(js_new1("TypeError", js_literal("The frame is refused"))); }
+    }
+    return encoder.real.call2("encode", frame, arguments.at(1));
+}
+fn broken_flush(context: usize, unused: JsValue): JsValue { return bits(BrokenEncoder*, context).real.call0("flush"); }
+fn broken_close(context: usize, unused: JsValue): JsValue { return bits(BrokenEncoder*, context).real.call0("close"); }
+
+fn define_accessor(object: JsValue, name: u8*, getter: JsValue, setter: JsValue): void {
+    var descriptor = js_object().with("configurable", js_bool(true)).with("enumerable", js_bool(true));
+    if !getter.is_undefined() { descriptor.set("get", getter); }
+    if !setter.is_undefined() { descriptor.set("set", setter); }
+    js_global("Object").call3("defineProperty", object, js_text(name), descriptor).must();
+}
+
+// new VideoEncoder({ output, error })
+fn broken_construct(context: usize, trap: JsValue): JsValue {
+    var encoder_init = trap.at(1).at(0);
+    var encoder = alloc(BrokenEncoder, 1);
+    encoder.output = encoder_init.get("output").dup().keep();
+    encoder.error = encoder_init.get("error").dup().keep();
+    encoder.is_video = false;
+    encoder.submitted = 0.0;
+    encoder.received = 0.0;
+    encoder.delayed = js_undefined();
+    var word = bits(usize, encoder);
+    var real_init = js_object().with("error", encoder_init.get("error")).with("output", js_function_arguments(broken_output, word));
+    var real_arguments: JsValue[1] = {real_init};
+    encoder.real = broken.real.construct(&real_arguments[0], 1).must().keep();
+    var wrapper = js_object();
+    define_accessor(wrapper, "state", js_function(broken_state, word), js_undefined());
+    define_accessor(wrapper, "encodeQueueSize", js_function(broken_queue_size, word), js_undefined());
+    define_accessor(wrapper, "ondequeue", js_undefined(), js_function(broken_set_ondequeue, word));
+    wrapper.set("configure", js_function(broken_configure, word));
+    wrapper.set("encode", js_function_arguments(broken_encode, word));
+    wrapper.set("flush", js_function(broken_flush, word));
+    wrapper.set("close", js_function(broken_close, word));
+    return wrapper;
+}
+
+// static async isConfigSupported(config)
+fn broken_supported(context: usize, config: JsValue): JsValue {
+    var only = broken.options.call1("get", js_literal("only"));
+    if only.truthy() && !config.get("hardwareAcceleration").same(only) {
+        return js_global("Promise").call1("resolve", js_object().with("supported", js_bool(false)).with("config", config));
+    }
+    return broken.real.call1("isConfigSupported", config);
+}
+
+// The `get` trap of the replacement class: isConfigSupported is ours, the rest the real class's.
+fn broken_get(context: usize, trap: JsValue): JsValue {
+    var name = trap.at(1);
+    if name.equals("isConfigSupported") { return js_function(broken_supported, 0); }
+    var parts: JsValue[3] = {trap.at(0), name, trap.at(2)};
+    return js_global("Reflect").call("get", &parts[0], 3);
+}
+
+// self.postMessage = (message, transfer) =>
+//   post(message.type === "measured" ? { ...message, milliseconds: 1e6 } : message, transfer)
+fn broken_post(context: usize, arguments: JsValue): JsValue {
+    var message = arguments.at(0);
+    if message.get("type").equals("measured") { message = js_object().assign(message).with("milliseconds", js_number(1000000.0)); }
+    var parts: JsValue[2] = {message, arguments.at(1)};
+    return broken.post.invoke(&parts[0], 2);
+}
+
+fn broken_worker(context: usize, search: JsValue): JsValue {
+    broken.options = js_new1("URLSearchParams", search).must().keep();
+    broken.fault = broken.options.call1("get", js_literal("fault")).keep();
+    broken.at = js_global("Number").invoke1(broken.options.call1("get", js_literal("at"))).number();
+    broken.real = js_global("VideoEncoder").keep();
+    var traps = js_object().with("construct", js_function_arguments(broken_construct, 0)).with("get", js_function_arguments(broken_get, 0));
+    js_global_this().set("VideoEncoder", js_new2("Proxy", broken.real, traps).must());
+    if broken.options.call1("has", js_literal("slow")).truthy() {
+        broken.post = js_global_this().get("postMessage").call1("bind", js_global_this()).keep();
+        js_global_this().set("postMessage", js_function_arguments(broken_post, 0));
+    }
+    return js_undefined();
+}
+
+fn webcodecs_add(functions: JsValue, name: u8*, body: function(JsValue, usize, JsValue)): void {
+    functions.set_key(js_text(name), js_async_function(body, 0));
+}
+
+fn webcodecs_page_functions(functions: JsValue): void {
+    webcodecs_add(functions, "webcodecs_numbered", webcodecs_numbered);
+    webcodecs_add(functions, "webcodecs_reason", webcodecs_reason);
+    webcodecs_add(functions, "webcodecs_without_encoder", webcodecs_without_encoder);
+    webcodecs_add(functions, "webcodecs_colors", webcodecs_colors);
+    webcodecs_add(functions, "webcodecs_odd", webcodecs_odd);
+    webcodecs_add(functions, "webcodecs_order", webcodecs_order);
+    webcodecs_add(functions, "webcodecs_settings_messages", webcodecs_settings_messages);
+    webcodecs_add(functions, "webcodecs_ondata_audio", webcodecs_ondata_audio);
+    webcodecs_add(functions, "webcodecs_delete_halfway", webcodecs_delete_halfway);
+    webcodecs_add(functions, "webcodecs_semi_transparent", webcodecs_semi_transparent);
+    webcodecs_add(functions, "webcodecs_play", webcodecs_play);
+    webcodecs_add(functions, "webcodecs_auto", webcodecs_auto);
+    webcodecs_add(functions, "broken_worker", broken_worker);
+}

@@ -1,0 +1,82 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Prediction of the luma of a whole macroblock from the pixels around it (clause 8.3.3), for
+// `intra` and `pick`. They keep those pixels in different places: E is InIntra or InPick.
+import tower;
+import library.float_vectors;
+import library.vector_lanes;
+import library.vector_bits;
+import library.graphics.shader_modules;
+import shader_common;
+import shader_transform;
+
+[workgroup] var source: u32[64];
+[workgroup] var flat_luma: i32;
+[workgroup] var plane_luma: i32_3; // Its middle and slopes
+
+struct InIntra { unused: u32; }
+struct InPick { unused: u32; }
+/// `intra`: the macroblock with the row above it (and 4 pixels more) and the column to its left, in rows of 32.
+[workgroup] var luma: i32[544];
+/// `pick`: from the last pixel to the left upwards, and then along the row above.
+[workgroup] var edges: i32[33];
+
+fn at(E: type, x: i32, y: i32): i32 {
+    comptime if type_value(E) == type_value(InIntra) { return luma[(y + 1) * 32 + x + 1]; }
+    else { return edges[x < 0 ? 15 - y : 17 + x]; }
+}
+
+fn source_block(p: u32_2): Block {
+    var i = p.y * 16 + p.x;
+    return block_of(unpack(source[i]), unpack(source[i + 4]), unpack(source[i + 8]), unpack(source[i + 12]));
+}
+fn subtract(a: Block, b: Block): Block { return block_of(a.rows[0] - b.rows[0], a.rows[1] - b.rows[1], a.rows[2] - b.rows[2], a.rows[3] - b.rows[3]); }
+fn sloped(plane: i32_3, x: i32, y: i32, middle: i32): i32_4 {
+    var offsets: i32_4 = {0, 1, 2, 3};
+    return clamp(((offsets + x - middle) * plane.y + plane.x + plane.z * (y - middle) + 16) >> 5, splat4i(0), splat4i(255));
+}
+fn row_16(E: type, mode: u32, x: i32, y: i32): i32_4 {
+    if mode == 0 { return {at(E, x, -1), at(E, x + 1, -1), at(E, x + 2, -1), at(E, x + 3, -1)}; }
+    if mode == 1 { return splat4i(at(E, -1, y)); }
+    if mode == 2 { return splat4i(flat_luma); }
+    return sloped(plane_luma, x, y, 7);
+}
+
+// For the SATD comparison each invocation predicts a whole 4x4 block. Choose the
+// mode once per block and share the four rows' common values.
+fn repeat_row(row: i32_4): Block { return block_of(row, row, row, row); }
+fn round_plane_row(row: i32_4): i32_4 { return clamp(row >> 5, splat4i(0), splat4i(255)); }
+fn sloped_block(plane: i32_3, x: i32, y: i32, middle: i32): Block {
+    var offsets: i32_4 = {0, 1, 2, 3};
+    // Advance by the vertical slope before rounding and clipping each row.
+    var first = (offsets + x - middle) * plane.y + plane.x + plane.z * (y - middle) + 16;
+    var second = first + plane.z;
+    var third = second + plane.z;
+    return block_of(round_plane_row(first), round_plane_row(second), round_plane_row(third), round_plane_row(third + plane.z));
+}
+fn predict_16(E: type, mode: u32, p: u32_2): Block {
+    var x = bits(i32, p.x) * 4;
+    var y = bits(i32, p.y) * 4;
+    if mode == 0 { return repeat_row({at(E, x, -1), at(E, x + 1, -1), at(E, x + 2, -1), at(E, x + 3, -1)}); }
+    if mode == 1 {
+        return block_of(splat4i(at(E, -1, y)), splat4i(at(E, -1, y + 1)),
+                        splat4i(at(E, -1, y + 2)), splat4i(at(E, -1, y + 3)));
+    }
+    if mode == 2 { return repeat_row(splat4i(flat_luma)); }
+    return sloped_block(plane_luma, x, y, 7);
+}
+fn sum_edges(E: type, part: u32, has_left: bool, has_top: bool): void {
+    if part == 0 {
+        var row: i32 = 0;
+        var column: i32 = 0;
+        for (var i: i32 = 0; i < 16; i++) { row += at(E, i, -1); column += at(E, -1, i); }
+        flat_luma = has_top ? (has_left ? (row + column + 16) >> 5 : (row + 8) >> 4) : (has_left ? (column + 8) >> 4 : 128);
+    } else {
+        var slope = splat2i(0);
+        for (var i: i32 = 0; i < 8; i++) {
+            var d: i32_2 = {at(E, 8 + i, -1) - at(E, 6 - i, -1), at(E, -1, 8 + i) - at(E, -1, 6 - i)};
+            slope = slope + d * (i + 1);
+        }
+        plane_luma = prepend_lane(16 * (at(E, -1, 15) + at(E, 15, -1)), (slope * 5 + 32) >> 6);
+    }
+}

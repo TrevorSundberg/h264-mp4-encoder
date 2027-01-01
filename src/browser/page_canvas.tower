@@ -1,0 +1,562 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Better ways to capture a canvas in Firefox, and in browsers without VideoFrame. There, `new
+// VideoFrame(canvas)` or getImageData make the page wait for a copy of all pixels from the GPU.
+//
+// A WebGL2 canvas is converted inside its own context instead. That belongs to the page, which may
+// rely on all of its state, so everything that changes here is put back. Nothing here causes a GL
+// error, and getError is not called, because it would take an error away from the page.
+//
+// The WebGL2 context of each canvas is remembered per realm, in the WeakMap `canvasContexts` of the realm object, and
+// the 16x16 canvas of has_content is the realm's (the service `hasContent`); a PageCapture belongs to one encoder.
+import tower;
+import {text_length} from library.byte_span;
+import library.js;
+import library.bytes;
+import library.bytes_types;
+import .api.js_helpers;
+import library.js.webgl2;
+import capture_support;
+import canvas;
+import webgl;
+
+// Frames of a canvas that are converted at the same time, if the caller does not wait for each.
+var PageSlots: u32 = 3;
+// Canvases per encoder that are converted. Each takes about 9 bytes per pixel on the GPU.
+var MaxCanvases: u32 = 4;
+// Smaller ones are copied sooner than the GPU answers.
+var PageMinPixels: u32 = 640 * 360;
+
+// ---------------------------------------------------------------------------------------
+// The state of the page's context
+// ---------------------------------------------------------------------------------------
+
+// Drawing now would be counted by a query, or recorded by transform feedback. And a program that was
+// deleted, or that no longer links, is gone once another one is used. A value whose truthiness says
+// whether the context is busy, or failed.
+fn is_busy(gl: JsWebGl2): JsValue {
+    var program = gl.get_parameter(Gl.CurrentProgram);
+    if program.failed() { return program; }
+    // Firefox answers this only after a wait, so ask only where it is possible.
+    if program.truthy() {
+        var varyings = gl.get_program_parameter(program, Gl.TransformFeedbackVaryings);
+        if varyings.failed() { return varyings; }
+        if varyings.truthy() {
+            var active = gl.get_parameter(Gl.TransformFeedbackActive);
+            if active.failed() || active.truthy() { return active; }
+        }
+    }
+    var query = gl.get_query(Gl.AnySamplesPassed, Gl.CurrentQuery);
+    if query.failed() || query.truthy() { return query; }
+    var conservative = gl.get_query(Gl.AnySamplesPassedConservative, Gl.CurrentQuery);
+    if conservative.failed() || conservative.truthy() { return conservative; }
+    if !program.truthy() { return program; }
+    var deleted = gl.get_program_parameter(program, Gl.DeleteStatus);
+    if deleted.failed() || deleted.truthy() { return deleted; }
+    var linked = gl.get_program_parameter(program, Gl.LinkStatus);
+    if linked.failed() { return linked; }
+    return js_bool(!linked.truthy());
+}
+
+// What save_state saves and restore_state puts back. Temporary values of the current entry.
+struct GlSavedState {
+    enabled: i32[3];
+    enabled_count: u32;
+    packing: i32[3];
+    packing_values: JsValue[3];
+    packing_count: u32;
+    mask: bool[4];
+    is_masked: bool;
+    // OES_draw_buffers_indexed, with which each draw buffer has a mask of its own, and colorMask would
+    // set all of them; falsy when the mask is not changed or the extension is missing.
+    buffers: JsValue;
+    // WEBGL_polygon_mode, or null. Without FILL, only the outline of the triangle would be drawn.
+    polygons: JsValue;
+    polygon_mode: JsValue;
+    is_filled: bool;
+    viewport: i32[4];
+    program: JsValue;
+    vertices: JsValue;
+    pack: JsValue;
+    draw_target: JsValue;
+    read_target: JsValue;
+    read_buffer: JsValue;
+    unit: JsValue;
+    texture: JsValue;
+    sampler: JsValue;
+}
+
+fn set_mask(gl: JsWebGl2, saved: GlSavedState*, red: bool, green: bool, blue: bool, alpha: bool): bool {
+    if !saved.buffers.truthy() { return gl.color_mask(red, green, blue, alpha); }
+    var arguments: JsValue[5] = {js_int(0), js_bool(red), js_bool(green), js_bool(blue), js_bool(alpha)};
+    return saved.buffers.call("colorMaskiOES", &arguments[0], 5).ok();
+}
+
+fn polygon_mode(saved: GlSavedState*, mode: JsValue): bool {
+    return saved.polygons.call2("polygonModeWEBGL", gl_enum(Gl.FrontAndBack), mode).ok();
+}
+
+// Saves the state, and makes the context ready to read the canvas and to draw, with texture unit 0 active. False, with
+// the exception pending, if WebGL threw; what was changed until then stays changed.
+fn save_state(gl: JsWebGl2, saved: GlSavedState*): bool {
+    var capabilities: Gl[3] = {Gl.ScissorTest, Gl.CullFace, Gl.RasterizerDiscard};
+    for (var i = 0 .. 3) {
+        var enabled = gl.is_enabled(capabilities[i]);
+        if enabled.failed() { return false; }
+        if enabled.truthy() {
+            saved.enabled[saved.enabled_count] = capabilities[i];
+            saved.enabled_count++;
+        }
+    }
+    var parameters: Gl[3] = {Gl.PackRowLength, Gl.PackSkipPixels, Gl.PackSkipRows};
+    for (var i = 0 .. 3) {
+        var value = gl.get_parameter(parameters[i]);
+        if value.failed() { return false; }
+        if value.truthy() {
+            saved.packing[saved.packing_count] = parameters[i];
+            saved.packing_values[saved.packing_count] = value;
+            saved.packing_count++;
+        }
+    }
+    var mask = gl.get_parameter(Gl.ColorWritemask);
+    var includes_false = mask.call1("includes", js_bool(false));
+    if includes_false.failed() { return false; }
+    saved.is_masked = includes_false.truthy();
+    // Its four values only matter when it is put back.
+    for (var i: u32 = 0; i < 4 && saved.is_masked; i++) {
+        var lane = mask.at(i);
+        if lane.failed() { return false; }
+        saved.mask[i] = lane.truthy();
+    }
+    saved.buffers = js_bool(false);
+    if saved.is_masked {
+        saved.buffers = gl.get_extension("OES_draw_buffers_indexed");
+        if saved.buffers.failed() { return false; }
+    }
+    saved.polygons = gl.get_extension("WEBGL_polygon_mode");
+    if saved.polygons.failed() { return false; }
+    saved.polygon_mode = js_undefined();
+    saved.is_filled = true;
+    if saved.polygons.truthy() {
+        var name = saved.polygons.get("POLYGON_MODE_WEBGL");
+        if name.failed() { return false; }
+        saved.polygon_mode = gl.get_parameter_of(name);
+        if saved.polygon_mode.failed() { return false; }
+        var fill = saved.polygons.get("FILL_WEBGL");
+        if fill.failed() { return false; }
+        saved.is_filled = saved.polygon_mode.same(fill);
+    }
+    // An Int32Array of four numbers, read at once.
+    var viewport = gl.get_parameter(Gl.Viewport);
+    if viewport.failed() { return false; }
+    if viewport.read_bytes(0, bits(u8*, &saved.viewport[0]), 16) != 16 {
+        if js_pending() { return false; }
+        return js_throw_error(JsErrorKind.TypeError, "The viewport is not four numbers").ok();
+    }
+    saved.program = gl.get_parameter(Gl.CurrentProgram);
+    saved.vertices = gl.get_parameter(Gl.VertexArrayBinding);
+    saved.pack = gl.get_parameter(Gl.PixelPackBufferBinding);
+    saved.draw_target = gl.get_parameter(Gl.DrawFramebufferBinding);
+    saved.read_target = gl.get_parameter(Gl.ReadFramebufferBinding);
+    if saved.program.failed() || saved.vertices.failed() || saved.pack.failed() || saved.draw_target.failed()
+        || saved.read_target.failed() || !gl.bind_framebuffer(Gl.ReadFramebuffer, js_null()) {
+        return false;
+    }
+    saved.read_buffer = gl.get_parameter(Gl.ReadBuffer);
+    if saved.read_buffer.failed() { return false; }
+    saved.unit = gl.get_parameter(Gl.ActiveTexture);
+    if saved.unit.failed() || !gl.active_texture(Gl.Texture0) { return false; }
+    saved.texture = gl.get_parameter(Gl.TextureBinding2D);
+    saved.sampler = gl.get_parameter(Gl.SamplerBinding);
+    if saved.texture.failed() || saved.sampler.failed() { return false; }
+
+    if !gl.read_buffer(Gl.Back) || !gl.bind_sampler(0, js_null()) { return false; }
+    if saved.is_masked && !set_mask(gl, saved, true, true, true, true) { return false; }
+    if !saved.is_filled && !polygon_mode(saved, saved.polygons.get("FILL_WEBGL")) { return false; }
+    for (var i: u32 = 0; i < saved.enabled_count; i++) {
+        if !gl.disable(saved.enabled[i]) { return false; }
+    }
+    for (var i: u32 = 0; i < saved.packing_count; i++) {
+        if !gl.pixel_store(saved.packing[i], js_int(0)) { return false; }
+    }
+    return true;
+}
+
+// Puts everything back. Stops at the first call that throws, whose exception then replaces any other, as an exception
+// thrown in `finally` does.
+fn restore_state(gl: JsWebGl2, saved: GlSavedState*): bool {
+    for (var i: u32 = 0; i < saved.packing_count; i++) {
+        if !gl.pixel_store(saved.packing[i], saved.packing_values[i]) { return false; }
+    }
+    for (var i: u32 = 0; i < saved.enabled_count; i++) {
+        if !gl.enable(saved.enabled[i]) { return false; }
+    }
+    if saved.is_masked && !set_mask(gl, saved, saved.mask[0], saved.mask[1], saved.mask[2], saved.mask[3]) { return false; }
+    if !saved.is_filled && !polygon_mode(saved, saved.polygon_mode) { return false; }
+    return gl.bind_sampler(0, saved.sampler)
+        && gl.bind_texture(Gl.Texture2D, saved.texture)
+        && gl.active_texture(saved.unit.i32())
+        && gl.bind_framebuffer(Gl.ReadFramebuffer, js_null())
+        && gl.read_buffer(saved.read_buffer.i32())
+        && gl.bind_framebuffer(Gl.ReadFramebuffer, saved.read_target)
+        && gl.bind_framebuffer(Gl.DrawFramebuffer, saved.draw_target)
+        && gl.bind_buffer(Gl.PixelPackBuffer, saved.pack)
+        && gl.bind_vertex_array(saved.vertices)
+        && gl.use_program(saved.program)
+        && gl.viewport(saved.viewport[0], saved.viewport[1], saved.viewport[2], saved.viewport[3]);
+}
+
+// ---------------------------------------------------------------------------------------
+// The contexts of canvases, per realm
+// ---------------------------------------------------------------------------------------
+
+// Remembers the WebGL2 context of a canvas in the realm's WeakMap `contexts`, or null if there is none
+// to be had. Not called while it may still get one. Failed if setting it throws.
+fn find_context(contexts: JsValue, canvas: JsValue): JsValue {
+    var context = canvas.call1("getContext", js_literal("webgl2"));
+    if context.failed() {
+        js_exception().release(); // A worker draws on it, after transferControlToOffscreen.
+        context = js_undefined();
+    }
+    // Debugging tools may replace it by something of their own.
+    var found = class_of(context).equals("[object WebGL2RenderingContext]") ? context : js_null();
+    return contexts.call2("set", canvas, found);
+}
+
+// The realm's 16x16 canvas for has_content (kept), or undefined.
+struct ContentScratch { context: JsValue; }
+
+fn new_content_scratch(): ContentScratch* {
+    var scratch = alloc(ContentScratch, 1);
+    scratch.context = js_undefined();
+    return scratch;
+}
+
+fn content_scratch(): ContentScratch* { return comptime(new_content_scratch()); }
+
+// Only a canvas with a context can have content: whether any pixel of `image` (an ImageBitmap of it) is not transparent
+// black. A JavaScript boolean, or failed. The realm service hasContent.
+fn has_content(image: JsValue): JsValue {
+    var scratch = content_scratch();
+    if scratch.context.is_nullish() {
+        var size: JsValue[2] = {js_int(16), js_int(16)};
+        var canvas = construct_global("OffscreenCanvas", &size[0], 2);
+        if canvas.failed() { return canvas; }
+        var options = js_object();
+        options.set_bool("willReadFrequently", true);
+        var context = canvas.call2("getContext", js_literal("2d"), options);
+        if context.failed() { return context; }
+        scratch.context.release();
+        scratch.context = context.keep();
+    }
+    var context = scratch.context;
+    if context.call4("clearRect", js_int(0), js_int(0), js_int(16), js_int(16)).failed() { return js_failed(); }
+    var place: JsValue[5] = {image, js_int(0), js_int(0), js_int(16), js_int(16)};
+    if context.call("drawImage", &place[0], 5).failed() { return js_failed(); }
+    var data = context.call4("getImageData", js_int(0), js_int(0), js_int(16), js_int(16)).get("data");
+    if data.failed() {
+        scratch.context.release();
+        scratch.context = js_undefined(); // Tainted by an image of another origin, forever.
+        return data;
+    }
+    var pixels: u8[1024] = default;
+    var count = data.read_bytes(0, &pixels[0], 1024);
+    for (var i: usize = 0; i < count; i++) {
+        if pixels[i] != 0 { return js_bool(true); }
+    }
+    return js_bool(false);
+}
+
+// ---------------------------------------------------------------------------------------
+// One encoder's captures
+// ---------------------------------------------------------------------------------------
+
+// The converter of one context; null if the context cannot convert.
+struct PageConverter {
+    gl: JsValue;
+    converter: GlConverter*;
+}
+
+struct PageCapture {
+    realm: JsValue;
+    // The realm's WeakMap from canvases to their WebGL2 context or null.
+    contexts: JsValue;
+    width: u32;
+    height: u32;
+    matrix: u32;
+    // Returns a buffer for an I420 frame.
+    create_output: function(JsValue, usize);
+    output_context: usize;
+    has_video_frame: bool;
+    is_firefox: bool;
+    // In the order in which they were added.
+    converters: PageConverter[4];
+    count: u32;
+    // One for the encoder until PageCapture_release, and one for each frame on its way.
+    references: u32;
+}
+
+// `create_output(context)` returns a buffer for an I420 frame. Null with the exception pending if the
+// realm object has no canvasContexts.
+fn page_capture_create(realm: JsValue, width: u32, height: u32, matrix: u32, create_output: function(JsValue, usize),
+                       output_context: usize): PageCapture* {
+    var contexts = realm.get("canvasContexts");
+    if contexts.failed() { return null; }
+    var capture = alloc(PageCapture, 1);
+    *capture = default;
+    capture.realm = realm.dup().keep();
+    capture.contexts = contexts.keep();
+    capture.width = width;
+    capture.height = height;
+    capture.matrix = matrix;
+    capture.create_output = create_output;
+    capture.output_context = output_context;
+    capture.has_video_frame = !js_global("VideoFrame").is_undefined();
+    capture.is_firefox = user_agent_has(" Gecko/");
+    capture.references = 1;
+    return capture;
+}
+
+// Whether the browser's userAgent contains `literal`.
+fn user_agent_has(literal: u8*): bool {
+    var agent = get_optional(js_global("navigator"), "userAgent");
+    if agent.is_nullish() { return false; }
+    var text: ByteBuffer = default;
+    defer bytes_dispose(&text);
+    if !agent.utf8(&text) {
+        js_exception().release();
+        return false;
+    }
+    var length = text_length(literal);
+    for (var at: usize = 0; at + length <= text.length; at++) {
+        if bytes_compare(text.data + at, length, literal, length) == 0 { return true; }
+    }
+    return false;
+}
+
+fn page_capture_unref(capture: PageCapture*): void {
+    capture.references--;
+    if capture.references > 0 { return; }
+    for (var i: u32 = 0; i < capture.count; i++) {
+        capture.converters[i].gl.release();
+        if capture.converters[i].converter != null { capture.converters[i].converter.drop(); }
+    }
+    capture.realm.release();
+    capture.contexts.release();
+    free(capture);
+}
+
+// The encoder no longer uses it; it is freed once no frame is on its way.
+fn PageCapture_release(capture: PageCapture*): void { page_capture_unref(capture); }
+
+fn page_find(capture: PageCapture*, gl: JsValue): i32 {
+    for (var i: u32 = 0; i < capture.count; i++) {
+        if capture.converters[i].gl.same(gl) { return convert(i32, i); }
+    }
+    return -1;
+}
+
+fn page_remove(capture: PageCapture*, index: u32): void {
+    capture.converters[index].gl.release();
+    for (var i = index; i + 1 < capture.count; i++) { capture.converters[i] = capture.converters[i + 1]; }
+    capture.count--;
+}
+
+// Converts the context's canvas if possible, between save_state and restore_state.
+fn page_start(capture: PageCapture*, gl: JsWebGl2, alpha: JsValue, premultiplied: JsValue, conversion: GlConversion**): JsValue {
+    *conversion = null;
+    var index = page_find(capture, gl.value);
+    if index < 0 && capture.count < MaxCanvases {
+        var picture: GlPicture = {
+            width: capture.width, height: capture.height, matrix: capture.matrix, is_upside_down: true,
+            is_transparent: alpha.truthy() && !premultiplied.truthy(), is_rgb: !alpha.truthy()
+        };
+        var converter: GlConverter* = null;
+        var created = gl_converter_create(gl, &picture, PageSlots, &converter);
+        if created.failed() { return created; }
+        capture.converters[capture.count] = {gl: gl.value.dup().keep(), converter: converter};
+        index = convert(i32, capture.count);
+        capture.count++;
+        if !gl.bind_framebuffer(Gl.ReadFramebuffer, js_null()) { return js_failed(); }
+    }
+    if index < 0 || capture.converters[index].converter == null { return js_undefined(); }
+    return capture.converters[index].converter.start(GlLoad.Framebuffer, js_undefined(), conversion);
+}
+
+// Reads the frame, as {data, format: "i420", reuse: true}. Restores the pack buffer only if reading worked.
+fn page_read(capture: PageCapture*, conversion: GlConversion*): JsValue {
+    var gl = conversion.converter.gl;
+    var data = capture.create_output(capture.output_context);
+    if data.failed() { return data; }
+    var pack = gl.get_parameter(Gl.PixelPackBufferBinding);
+    if pack.failed() { return pack; }
+    if conversion.read(data).failed() || !gl.bind_buffer(Gl.PixelPackBuffer, pack) { return js_failed(); }
+    var captured = js_object();
+    captured.set("data", data);
+    captured.set_literal("format", "i420");
+    captured.set_bool("reuse", true);
+    return captured;
+}
+
+struct PageRead {
+    capture: PageCapture*;
+    conversion: GlConversion*;
+}
+
+fn page_read_ready(context: usize, value: JsValue): JsValue {
+    var read = bits(PageRead*, context);
+    var captured = page_read(read.capture, read.conversion);
+    page_read_end(read);
+    return captured;
+}
+
+fn page_read_failed(context: usize, error: JsValue): JsValue {
+    page_read_end(bits(PageRead*, context));
+    return js_throw(error);
+}
+
+fn page_read_end(read: PageRead*): void {
+    read.conversion.finish();
+    page_capture_unref(read.capture);
+    free(read);
+}
+
+// Captures the canvas of a WebGL2 context: a frame, a promise of one, or undefined if there is no better way than the
+// usual one. Failed if anything throws.
+fn page_convert(capture: PageCapture*, gl: JsWebGl2): JsValue {
+    var attributes = gl.get_context_attributes();
+    if attributes.failed() { return attributes; }
+    var alpha = js_undefined();
+    var premultiplied = js_undefined();
+    if !attributes.is_nullish() {
+        alpha = attributes.get("alpha");
+        premultiplied = attributes.get("premultipliedAlpha");
+    }
+    var lost = gl.is_context_lost();
+    if lost.failed() || lost.truthy() { return lost.failed() ? lost : js_undefined(); }
+    // Numbers, read without handles.
+    if gl.value.get_number("drawingBufferWidth") != convert(f64, capture.width) { return js_pending() ? js_failed() : js_undefined(); }
+    if gl.value.get_number("drawingBufferHeight") != convert(f64, capture.height) { return js_pending() ? js_failed() : js_undefined(); }
+    var space = gl.value.get("drawingBufferColorSpace");
+    if space.failed() { return space; }
+    if !space.is_nullish() && !space.equals("srgb") { return js_undefined(); }
+    var busy = is_busy(gl);
+    if busy.failed() || busy.truthy() { return busy.failed() ? busy : js_undefined(); }
+    var index = page_find(capture, gl.value);
+    if index >= 0 && capture.converters[index].converter != null {
+        var alive = capture.converters[index].converter.is_alive();
+        if alive.failed() { return alive; }
+        if alive.same(js_bool(false)) {
+            capture.converters[index].converter.drop();
+            page_remove(capture, convert(u32, index));
+        }
+    }
+
+    // The page's state is saved here and put back below, whatever happens in between.
+    var saved: GlSavedState = default;
+    if !save_state(gl, &saved) { return js_failed(); }
+    var conversion: GlConversion* = null;
+    var started = page_start(capture, gl, alpha, premultiplied, &conversion);
+    if !restore_state(gl, &saved) || started.failed() {
+        if conversion != null { conversion.finish(); }
+        return js_failed();
+    }
+    if conversion == null { return js_undefined(); }
+
+    if !capture.has_video_frame {
+        var captured = page_read(capture, conversion);
+        conversion.finish();
+        return captured;
+    }
+    // WebKit takes two frames of the screen to say that it is ready, which is longer than reading it now.
+    var read = alloc(PageRead, 1);
+    read.capture = capture;
+    read.conversion = conversion;
+    capture.references++;
+    return until_ready(conversion).then(page_read_ready, page_read_failed, bits(usize, read));
+}
+
+struct PageSnapshot {
+    realm: JsValue;
+    contexts: JsValue;
+    canvas: JsValue;
+}
+
+fn page_snapshot_taken(context: usize, image: JsValue): JsValue {
+    var snapshot = bits(PageSnapshot*, context);
+    defer page_snapshot_free(snapshot);
+    var known = snapshot.contexts.call1("has", snapshot.canvas);
+    var outcome = known;
+    if known.ok() && !known.truthy() {
+        var content = snapshot.realm.call1("hasContent", image);
+        outcome = content;
+        if content.ok() && content.truthy() { outcome = find_context(snapshot.contexts, snapshot.canvas); }
+    }
+    if outcome.failed() {
+        var error = js_exception();
+        if image.call0("close").failed() { return js_failed(); }
+        return js_throw(error);
+    }
+    return image;
+}
+
+fn page_snapshot_failed(context: usize, error: JsValue): JsValue {
+    page_snapshot_free(bits(PageSnapshot*, context));
+    return js_throw(error);
+}
+
+fn page_snapshot_free(snapshot: PageSnapshot*): void {
+    snapshot.realm.release();
+    snapshot.contexts.release();
+    snapshot.canvas.release();
+    free(snapshot);
+}
+
+// Captures the canvas as it is now, or returns undefined if there is no better way than the usual one.
+// Until the promise settles, the canvas needs its context. If it rejects, the frame is lost.
+fn PageCapture_capture(capture: PageCapture*, canvas: JsValue): JsValue {
+    if capture.has_video_frame && !capture.is_firefox { return js_undefined(); }
+    var contexts = capture.contexts;
+    // The usual way without VideoFrame begins with this, too.
+    if !capture.has_video_frame {
+        var known = contexts.call1("has", canvas);
+        if known.failed() { return known; }
+        if !known.truthy() && !canvas_get_2d(canvas).truthy() {
+            var found = find_context(contexts, canvas);
+            if found.failed() { return found; }
+        }
+    }
+    var gl = contexts.call1("get", canvas);
+    if gl.failed() { return gl; }
+    var converted = js_undefined();
+    if gl.truthy() && capture.width * capture.height >= PageMinPixels {
+        converted = page_convert(capture, js_webgl2(gl));
+        if converted.failed() { return converted; }
+    }
+    if converted.truthy() || !capture.has_video_frame { return converted; }
+    // A VideoFrame of this is made in the worker.
+    var create_bitmap = global_or_reference_error("createImageBitmap");
+    if create_bitmap.failed() { return create_bitmap; }
+    var arguments: JsValue[1] = {canvas};
+    var bitmap = create_bitmap.invoke(&arguments[0], 1);
+    if bitmap.failed() { return bitmap; }
+    var snapshot = alloc(PageSnapshot, 1);
+    snapshot.realm = capture.realm.dup().keep();
+    snapshot.contexts = contexts.dup().keep();
+    snapshot.canvas = canvas.dup().keep();
+    return bitmap.then(page_snapshot_taken, page_snapshot_failed, bits(usize, snapshot));
+}
+
+// Deletes everything in the pages' contexts; conversions on their way fail. Failed if WebGL throws.
+fn PageCapture_destroy(capture: PageCapture*): JsValue {
+    while capture.count > 0 {
+        var entry = capture.converters[0];
+        if entry.converter != null {
+            capture.converters[0].converter = null;
+            var destroyed = entry.converter.destroy();
+            if destroyed.failed() { return destroyed; }
+        }
+        page_remove(capture, 0);
+    }
+    return js_undefined();
+}

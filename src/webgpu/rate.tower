@@ -1,0 +1,219 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Chooses the quantizer of every frame so that the video meets a bitrate. The GPU works on several
+// frames at once, so the sizes of the last few are not known yet, and are estimated.
+// The quantizers, and so the file, depend on the last bits of these numbers: keep the order of the operations.
+// Powers and logarithms are the JavaScript engine's own Math.pow and Math.log2, called through the bridge, as
+// ECMAScript leaves their last bits to the engine.
+import tower;
+import library.js;
+import .api.js_helpers;
+
+/** Key frames have a quantizer that is this much lower, as all frames until the next one build on them. */
+var KEY_OFFSET: i32 = 2;
+var LOWEST: f64 = 10.0;
+var HIGHEST: f64 = 51.0;
+/**
+ * The largest changes from one frame to the next. Quality returns slowly, but a sudden storm must not take the bits of
+ * many seconds.
+ */
+var MAX_FALL: f64 = 3.0;
+var MAX_RISE: f64 = 8.0;
+
+/** Usually, bits double every 6 steps of the quantizer. With noise, which vanishes at some point, 2 may do. */
+var USUAL_STEPS: f64 = 6.0;
+var FEWEST_STEPS: f64 = 1.5;
+var MOST_STEPS: f64 = 9.0;
+/** How much evidence it takes to believe in another number, in squared steps. */
+var PRIOR: f64 = 12.0;
+
+/** What a kind of frame takes, at the quantizer that it had last. */
+struct Cost {
+    bits: f64;
+    quantizer: f64;
+}
+
+struct RateFrame {
+    is_key: bool;
+    quantizer: f64;
+    /** Bits it should have had. */
+    target: f64;
+    estimate: f64;
+}
+
+struct RateControl {
+    pixels: f64;
+    group_of_pictures: u32;
+    /** How many frames may be on their way when the next one begins. */
+    delay: u32;
+    /** Frames whose size was not considered yet: a ring of `frame_room`, from `frame_first` on. */
+    frames: RateFrame*;
+    frame_first: usize;
+    frame_count: usize;
+    frame_room: usize;
+    /** The sizes among them that are known, also a ring. */
+    sizes: f64*;
+    size_first: usize;
+    size_count: usize;
+    size_room: usize;
+    learned: u32;
+    key: Cost;
+    inter: Cost;
+    /** Steps of the quantizer that halve the bits, and how sizes changed along with the quantizer. */
+    steps: f64;
+    squares: f64;
+    products: f64;
+    /** Bits beyond the target, of the known frames. */
+    debt: f64;
+    /** The last quantizer, once there is one. */
+    last: f64;
+    has_last: bool;
+}
+
+// Math.max and Math.min: WebAssembly's f64.max and f64.min have JavaScript's rules (NaN if either is NaN, +0 above -0).
+extern fn `llvm.maximum.f64`(a: f64, b: f64): f64;
+extern fn `llvm.minimum.f64`(a: f64, b: f64): f64;
+fn math_max(a: f64, b: f64): f64 { return `llvm.maximum.f64`(a, b); }
+fn math_min(a: f64, b: f64): f64 { return `llvm.minimum.f64`(a, b); }
+
+/** Math.log2(x) of JavaScript. */
+fn js_log2(x: f64): f64 {
+    var value = js_number(x);
+    var result = js_global("Math").call_number1("log2", value);
+    value.release();
+    return result;
+}
+
+/** Math.pow(base, exponent) of JavaScript. */
+fn js_power(base: f64, exponent: f64): f64 {
+    var a = js_number(base);
+    var b = js_number(exponent);
+    var result = js_global("Math").call_number2("pow", a, b);
+    a.release();
+    b.release();
+    return result;
+}
+
+fn bits_at(steps: f64, cost: Cost*, wanted: f64): f64 { return cost.bits * js_power(2.0, (cost.quantizer - wanted) / steps); }
+
+/**
+ * `delay` is how many frames may be on their way when the next one begins. Sizes that arrive
+ * earlier wait until then, so that the video does not depend on how fast the GPU is. Null without memory.
+ */
+fn rate_control_create(pixels: f64, group_of_pictures: u32, delay: u32): RateControl* {
+    var control = alloc(RateControl, 1);
+    if control == null { return null; }
+    *control = default;
+    control.pixels = pixels;
+    control.group_of_pictures = group_of_pictures;
+    control.delay = delay;
+    control.key = {bits: 0.0, quantizer: 26.0};
+    control.inter = {bits: 0.0, quantizer: 26.0};
+    control.steps = USUAL_STEPS;
+    return control;
+}
+
+fn rate_control_free(control: RateControl*): void {
+    if control == null { return; }
+    free(control.frames);
+    free(control.sizes);
+    free(control);
+}
+
+fn rate_frame_at(control: RateControl*, i: usize): RateFrame* {
+    return &control.frames[(control.frame_first + i) % control.frame_room];
+}
+
+/** Room for one more frame and one more size; false without memory. */
+fn rate_frames_grow(control: RateControl*): bool {
+    if control.frame_count < control.frame_room { return true; }
+    var room = control.frame_room == 0 ? 8 : control.frame_room * 2;
+    var frames = alloc(RateFrame, room);
+    if frames == null { return false; }
+    for (var i: usize = 0; i < control.frame_count; i++) { frames[i] = *rate_frame_at(control, i); }
+    free(control.frames);
+    control.frames = frames;
+    control.frame_first = 0;
+    control.frame_room = room;
+    return true;
+}
+
+fn rate_sizes_grow(control: RateControl*): bool {
+    if control.size_count < control.size_room { return true; }
+    var room = control.size_room == 0 ? 8 : control.size_room * 2;
+    var sizes = alloc(f64, room);
+    if sizes == null { return false; }
+    for (var i: usize = 0; i < control.size_count; i++) { sizes[i] = control.sizes[(control.size_first + i) % control.size_room]; }
+    free(control.sizes);
+    control.sizes = sizes;
+    control.size_first = 0;
+    control.size_room = room;
+    return true;
+}
+
+fn rate_learn(control: RateControl*): void {
+    while control.size_count != 0 && control.frame_count > control.delay {
+        var frame = *rate_frame_at(control, 0);
+        control.frame_first = (control.frame_first + 1) % control.frame_room;
+        control.frame_count--;
+        var size = math_max(1.0, control.sizes[control.size_first]);
+        control.size_first = (control.size_first + 1) % control.size_room;
+        control.size_count--;
+        var kind = frame.is_key ? &control.key : &control.inter;
+        // The first of each kind shows how far off the guess was.
+        var is_first = control.learned == (frame.is_key ? 0 : 1);
+        if !frame.is_key && !is_first {
+            var change = frame.quantizer - kind.quantizer;
+            control.squares = control.squares * 0.95 + change * change;
+            control.products = control.products * 0.95 + change * js_log2(kind.bits / size);
+            control.steps = math_max(FEWEST_STEPS, math_min(MOST_STEPS,
+                (control.squares + PRIOR) / math_max(0.1, control.products + PRIOR / USUAL_STEPS)));
+        }
+        var weight = is_first ? 1.0 : frame.is_key ? 0.5 : 0.4;
+        kind.bits = bits_at(control.steps, kind, frame.quantizer) * (1.0 - weight) + size * weight;
+        kind.quantizer = frame.quantizer;
+        control.debt += size - frame.target;
+        control.learned++;
+    }
+}
+
+/** The quantizer for the next frame, before the offset of key frames (0 without memory). */
+fn rate_control_next(control: RateControl*, is_key: bool, kbps: f64, frame_rate: f64): i32 {
+    if !rate_frames_grow(control) { return 0; }
+    var target = (kbps * 1000.0) / frame_rate;
+    if !control.has_last {
+        // About the same guess as for the browser's encoder, and typical proportions.
+        var average = control.pixels * 0.045 * js_power(2073600.0 / control.pixels, 0.25) * js_power(2.0, 7.0 / 6.0);
+        control.inter.bits = average * 0.75;
+        control.key.bits = average * 5.0;
+    }
+    rate_learn(control);
+    // A still picture must not save up bits for minutes, nor a storm take them from the rest.
+    control.debt = math_max(-target * frame_rate, math_min(target * frame_rate * 2.0, control.debt));
+    var pending = 0.0;
+    for (var i: usize = 0; i < control.frame_count; i++) {
+        var frame = rate_frame_at(control, i);
+        pending = pending + frame.estimate - frame.target;
+    }
+    // Get even within about a second, but not at any price: half the bits are 6 steps of the quantizer.
+    var wanted = math_max(target / 2.0, math_min(target * 2.0, target - (control.debt + pending) / frame_rate));
+    var share = control.group_of_pictures != 0 ? 1.0 / convert(f64, control.group_of_pictures) : 0.0;
+    var key_offset = convert(f64, KEY_OFFSET);
+    var cost = bits_at(control.steps, &control.inter, 26.0) * (1.0 - share) + bits_at(control.steps, &control.key, 26.0 - key_offset) * share;
+    var quantizer = 26.0 + control.steps * js_log2(math_max(1.0, cost) / wanted);
+    if control.has_last { quantizer = math_max(control.last - MAX_FALL, math_min(control.last + MAX_RISE, quantizer)); }
+    control.last = js_round(math_max(LOWEST, math_min(HIGHEST, quantizer)));
+    control.has_last = true;
+    var used = math_max(LOWEST, control.last - (is_key ? key_offset : 0.0));
+    var frame = &control.frames[(control.frame_first + control.frame_count) % control.frame_room];
+    *frame = {is_key: is_key, quantizer: used, target: target, estimate: bits_at(control.steps, is_key ? &control.key : &control.inter, used)};
+    control.frame_count++;
+    return to_i32(control.last);
+}
+
+/** Takes the size of a frame. They must come in order. */
+fn rate_control_done(control: RateControl*, bits: f64): void {
+    if !rate_sizes_grow(control) { return; }
+    control.sizes[(control.size_first + control.size_count) % control.size_room] = bits;
+    control.size_count++;
+}

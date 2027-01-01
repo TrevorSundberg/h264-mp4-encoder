@@ -1,0 +1,326 @@
+// Inter prediction: luma and chroma interpolation for the chosen vectors and, in the SIMD build, the half-pel
+// planes that the motion search fills on demand.
+//
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md). Based on minih264, see THIRD_PARTY_LICENSES.md.
+import tower;
+import types;
+import .module.hme;
+import motion;
+import kernels;
+import library.simd128;
+import library.optimization;
+import library.c_integers;
+import kernel_helpers;
+
+// Luma of a block at a quarter-pel vector
+fn interpolate_luma(ref: Pixel*, stride: i32, mv: Point, wh: Point, dst: Pixel*): void {
+    var src = ref + (convert(i32, mv.y) >> 2) * stride + (convert(i32, mv.x) >> 2);
+    var fraction: Point = {x: mv.x & 3, y: mv.y & 3};
+    qpel_interpolate_luma(src, stride, dst, wh, fraction);
+}
+
+// Chroma of both planes into enc.ptest (U in the left 8 columns, V in the right 8), with the vectors of the current
+// macroblock. The scalar version ignores mv; the SIMD version takes the vector of a skipped or 16x16 macroblock
+// from it.
+fn interpolate_chroma(enc: Encoder*, mv: Point): void {
+    comptime if HME_SIMD {
+        interpolate_chroma_simd(enc, mv);
+    } else {
+        interpolate_chroma_plain(enc, mv);
+    }
+}
+
+// Scalar version
+fn interpolate_chroma_plain(enc: Encoder*, mv_of_skip: Point): void {
+    for (var i = 1; i < 3; i++) {
+        var wh = point((enc.mb.type & 2) != 0 ? 4 : 8, (enc.mb.type & 1) != 0 ? 4 : 8);
+        if enc.mb.type == -1 { // skip
+            wh = point(8, 8);
+        }
+        var part = 0;
+        var x = 0;
+        var y = 0;
+        loop {
+            var mv = mb_abs_mv(enc, enc.mb.mv[part]);
+            var ref = enc.ref.yuv[i] + ((convert(i32, mv.y) >> 3) + y) * enc.ref.stride[i] + (convert(i32, mv.x) >> 3) + x;
+            var fraction: Point = {x: mv.x & 7, y: mv.y & 7};
+            qpel_interpolate_chroma(ref, enc.ref.stride[i], enc.ptest + (i - 1) * 8 + 16 * y + x, wh, fraction);
+            x = (x + wh.x) & 7;
+            if x == 0 {
+                y = (y + wh.y) & 7;
+                if y == 0 {
+                    break;
+                }
+            }
+            part++;
+        }
+    }
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn load_chroma(p: Pixel*, w: i32): v128 {
+    return w == 8 ? u16x8_load8x8(p) : u16x8_extend_low_u8x16(v128_load32_zero(p));
+}
+
+// a + (b - a)*t/8, times 8
+[optimize(OptimizeAlwaysInline)]
+fn blend_eighths(a: v128, b: v128, t: v128): v128 {
+    return i16x8_add(i16x8_shl(a, 3), i16x8_mul(i16x8_sub(b, a), t));
+}
+
+// Predicts a rectangle of both chroma planes at once. Blending in one direction and then in the other gives the
+// sums of the standard with half the multiplications.
+[optimize(OptimizeAlwaysInline)]
+fn predict_chroma(enc: Encoder*, mv: Point, x: i32, y: i32, w: i32, h: i32): void {
+    var stride = enc.ref.stride[1];
+    var offset = ((convert(i32, mv.y) >> 3) + y) * stride + (convert(i32, mv.x) >> 3) + x;
+    var u = enc.ref.yuv[1] + offset;
+    var v = enc.ref.yuv[2] + offset;
+    var tx = i16x8_splat(mv.x & 7);
+    var ty = i16x8_splat(mv.y & 7);
+    var half = i16x8_const_splat(32);
+    var dst = enc.ptest + 16 * y + x;
+    var u0 = blend_eighths(load_chroma(u, w), load_chroma(u + 1, w), tx);
+    var v0 = blend_eighths(load_chroma(v, w), load_chroma(v + 1, w), tx);
+    for (var row = h; row != 0; row--) {
+        u += stride;
+        v += stride;
+        var u1 = blend_eighths(load_chroma(u, w), load_chroma(u + 1, w), tx);
+        var v1 = blend_eighths(load_chroma(v, w), load_chroma(v + 1, w), tx);
+        var out = u8x16_narrow_i16x8(i16x8_shr(i16x8_add(blend_eighths(u0, u1, ty), half), 6),
+                                     i16x8_shr(i16x8_add(blend_eighths(v0, v1, ty), half), 6));
+        if w == 8 {
+            v128_store(dst, out);
+        } else {
+            v128_store32_lane(dst, out, 0);
+            v128_store32_lane(&dst[8], out, 2);
+        }
+        u0 = u1;
+        v0 = v1;
+        dst += 16;
+    }
+}
+
+// SIMD version
+fn interpolate_chroma_simd(enc: Encoder*, mv: Point): void {
+    if enc.mb.type <= 0 {
+        if ((convert(i32, mv.x) | mv.y) & 7) != 0 {
+            predict_chroma(enc, mv, 0, 0, 8, 8);
+        } else {
+            var stride = enc.ref.stride[1];
+            var offset = (convert(i32, mv.y) >> 3) * stride + (convert(i32, mv.x) >> 3);
+            var u = enc.ref.yuv[1] + offset;
+            var v = enc.ref.yuv[2] + offset;
+            for (var i = 0; i < 8; i++) {
+                v128_store(&enc.ptest[16 * i], v128_load64_lane(&v[i * stride], v128_load64_zero(&u[i * stride]), 1));
+            }
+        }
+    } else {
+        var w = (enc.mb.type & 2) != 0 ? 4 : 8;
+        var h = (enc.mb.type & 1) != 0 ? 4 : 8;
+        var parts = (w == 4 ? 2 : 1) * (h == 4 ? 2 : 1);
+        for (var i = 0; i < parts; i++) {
+            var part_mv = mb_abs_mv(enc, enc.mb.mv[i]);
+            if w == 8 {
+                predict_chroma(enc, part_mv, 0, 4 * i, 8, h);
+            } else {
+                predict_chroma(enc, part_mv, 4 * (i & 1), h == 4 ? 2 * (i & 2) : 0, 4, h);
+            }
+        }
+    }
+}
+
+// Half-pel samples of the SIMD build
+
+// a - 5b + 20c + 20d - 5e + f
+[optimize(OptimizeAlwaysInline)]
+fn tap6(a: v128, b: v128, c: v128, d: v128, e: v128, f: v128): v128 {
+    var t = i16x8_sub(i16x8_shl(i16x8_add(c, d), 2), i16x8_add(b, e));
+    return i16x8_add(i16x8_add(a, f), i16x8_mul(t, i16x8_const_splat(5)));
+}
+
+// Second pass over unrounded 6-tap sums: (a - 5b + 20c + 20d - 5e + f + 512) >> 10 in 16 bits
+[optimize(OptimizeAlwaysInline)]
+fn tap6_second(a: v128, b: v128, c: v128, d: v128, e: v128, f: v128): v128 {
+    var x0 = i16x8_add(a, f);
+    var x1 = i16x8_add(b, e);
+    var x2 = i16x8_add(c, d);
+    var t = i16x8_shr(i16x8_sub(x0, x1), 2);
+    t = i16x8_shr(i16x8_sub(t, i16x8_sub(x1, x2)), 2);
+    return i16x8_shr(i16x8_add(t, i16x8_add(x2, i16x8_const_splat(32))), 6);
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn round_tap6(v: v128): v128 {
+    return i16x8_shr(i16x8_add(v, i16x8_const_splat(16)), 5);
+}
+
+// Two shuffles that map to an instruction each; V8 builds the mask of a general shuffle anew every time
+[optimize(OptimizeAlwaysInline)]
+fn store_zipped(d: Pixel*, even: v128, odd: v128): void {
+    var v = u8x16_narrow_i16x8(even, odd);
+    v128_store(d, i8x16_shuffle(v, i64x2_shuffle(v, v, 1, 1), 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23));
+}
+
+// Half-pel samples for 16 columns: hor half a pixel to the right, ver half a pixel down, diag both. hor can start a
+// row lower, and ver a column further right.
+// Even and odd columns are filtered apart: masks and shifts of 4 loads then give all the taps of 16 pixels.
+[optimize(OptimizeAlwaysInline)]
+fn filter_half_pels(source: Pixel*, stride: i32, hor_out: Pixel*, ver_out: Pixel*, diag_out: Pixel*, half_stride: i32, h: i32,
+    hor_down: i32, ver_right: i32): void {
+    var rows: v128[5][21];  // three columns of pixels, 2 apart; even and odd horizontal sums
+    var r = &rows[0][0];
+    var hor_row = &rows[2 + hor_down][3];
+    var ver_row = &rows[0][ver_right];
+    var ref = source - (2 * stride + 2);
+    var low = i16x8_const_splat(255);
+    for (var y = h + 5; y != 0; y--) {
+        ref = hme_pointer(ref);   // see sad_neighbors
+        r = hme_pointer(r);
+        var v0 = v128_load(ref);
+        var v1 = v128_load(&ref[2]);
+        var v2 = v128_load(&ref[4]);
+        var v3 = v128_load(&ref[6]);
+        var a = v128_and(v0, low);
+        var b = u16x8_shr(v0, 8);
+        var c = v128_and(v1, low);
+        var d = u16x8_shr(v1, 8);
+        var e = v128_and(v2, low);
+        var f = u16x8_shr(v2, 8);
+        var g = v128_and(v3, low);
+        r[0] = c;
+        r[1] = d;
+        r[2] = e;
+        r[3] = tap6(a, b, c, d, e, f);
+        r[4] = tap6(b, c, d, e, f, g);
+        ref += stride;
+        r += 5;
+    }
+    r = &rows[0][0];
+    var hor = hor_out;
+    var ver = ver_out;
+    var diag = diag_out;
+    for (var y = h; y != 0; y--) {
+        r = hme_pointer(r);
+        ver_row = hme_pointer(ver_row);
+        var v = ver_row;
+        store_zipped(hor, round_tap6(hor_row[0]), round_tap6(hor_row[1]));
+        store_zipped(diag, tap6_second(r[3], r[5 + 3], r[2 * 5 + 3], r[3 * 5 + 3], r[4 * 5 + 3], r[5 * 5 + 3]),
+                               tap6_second(r[4], r[5 + 4], r[2 * 5 + 4], r[3 * 5 + 4], r[4 * 5 + 4], r[5 * 5 + 4]));
+        store_zipped(ver, round_tap6(tap6(v[0], v[5], v[2 * 5], v[3 * 5], v[4 * 5], v[5 * 5])),
+                              round_tap6(tap6(v[1], v[5 + 1], v[2 * 5 + 1], v[3 * 5 + 1], v[4 * 5 + 1], v[5 * 5 + 1])));
+        hor += half_stride;
+        ver += half_stride;
+        diag += half_stride;
+        r += 5;
+        hor_row += 5;
+        ver_row += 5;
+    }
+}
+
+// Position in the ring for a whole-pixel position of the picture
+[optimize(OptimizeAlwaysInline)]
+fn half_pel_offset(enc: Encoder*, x: i32, y: i32): i32 {
+    return ((y + 16) & (HALF_PEL_ROWS - 1)) * enc.ref.stride[0] + x + 16;
+}
+
+fn fill_tile(enc: Encoder*, column: i32, row: i32): void {
+    // No search needs more than 11 rows beyond the picture, where the filter would leave the borders
+    var stride = enc.ref.stride[0];
+    var first = row == 0;
+    var last = row == enc.frame.nmby + 1;
+    var h = first || last ? 12 : 16;
+    var x = (column - 1) * 16;
+    var y = (row - 1) * 16 + (first ? 4 : 0);
+    var offset = half_pel_offset(enc, x, y);
+    var planes: Pixel*[3];
+    planes[0] = enc.half.hor + offset;
+    planes[1] = enc.half.ver + offset;
+    planes[2] = enc.half.diag + offset;
+    filter_half_pels(enc.ref.yuv[0] + y * stride + x, stride, planes[0], planes[1], planes[2], stride, h, 0, 0);
+    if (row & (HALF_PEL_ROWS / 16 - 1)) == 0 {
+        // Again behind the end, so that a block may start in the last rows
+        for (var i = 0; i < 3; i++) {
+            for (var k = 0; k < h; k++) {
+                v128_store(&planes[i][(HALF_PEL_ROWS + k) * stride], v128_load(&planes[i][k * stride]));
+            }
+        }
+    }
+}
+
+// Makes the half-pel samples of a rectangle available. Coordinates are whole pixels.
+[optimize(OptimizeAlwaysInline)]
+fn need_half_pels(enc: Encoder*, x: i32, y: i32, w: i32, h: i32): void {
+    var left = (x + 16) >> 4;
+    var right = (x + w + 15) >> 4;
+    var bottom = (y + h + 15) >> 4;
+    for (var row = (y + 16) >> 4; row <= bottom; row++) {
+        var filled = enc.half.filled + (row & (HALF_PEL_ROWS / 16 - 1)) * (enc.frame.nmbx + 2);
+        for (var column = left; column <= right; column++) {
+            if convert(i32, filled[column]) != row + 1 {
+                filled[column] = wrap_u16(row + 1);
+                fill_tile(enc, column, row);
+            }
+        }
+    }
+}
+
+// Average of two blocks, which can be the same one
+[optimize(OptimizeAlwaysInline)]
+fn average_blocks(dst: Pixel*, a: Pixel*, a_stride: i32, b: Pixel*, b_stride: i32, w: i32, h: i32): void {
+    var out = dst;
+    var pa = a;
+    var pb = b;
+    for (var row = h; row != 0; row--) {
+        var v = u8x16_avgr(v128_load(pa), v128_load(pb));
+        if w == 16 {
+            v128_store(out, v);
+        } else {
+            v128_store64_lane(out, v, 0);
+        }
+        pa += a_stride;
+        pb += b_stride;
+        out += 16;
+    }
+}
+
+// Prediction for a rectangle of the macroblock, from the rings. Every quarter-pel sample is the average of two whole or
+// half-pel ones.
+fn predict_luma(enc: Encoder*, mv: Point, x: i32, y: i32, w: i32, h: i32, dst: Pixel*): void {
+    var stride = enc.ref.stride[0];
+    var fx = convert(i32, mv.x) & 3;
+    var fy = convert(i32, mv.y) & 3;
+    var offset = ((convert(i32, mv.y) >> 2) + y) * stride + (convert(i32, mv.x) >> 2) + x;
+    var right = fx == 3 ? 1 : 0;
+    var down = fy == 3 ? stride : 0;
+    var whole = enc.ref.yuv[0] + offset;
+    var a = whole;
+    var b = whole;
+    if (fx | fy) != 0 {
+        var half = half_pel_offset(enc, (convert(i32, mv.x) >> 2) + x, (convert(i32, mv.y) >> 2) + y);
+        var hor = enc.half.hor + half;
+        var ver = enc.half.ver + half;
+        var diag = enc.half.diag + half;
+        need_half_pels(enc, (convert(i32, mv.x) >> 2) + x, (convert(i32, mv.y) >> 2) + y, w + right, h + (fy == 3 ? 1 : 0));
+        if (fx & fy & 1) != 0 {
+            a = hor + down;
+            b = ver + right;
+        } else if fx != 0 && fy != 0 {
+            a = diag;
+            b = fx != 2 ? ver + right : fy != 2 ? hor + down : diag;
+        } else {
+            a = fx != 0 ? hor : ver;
+            b = (fx | fy) == 2 ? a : whole + right + down;
+        }
+    }
+    average_blocks(dst + 16 * y + x, a, stride, b, stride, w, h);
+}
+
+// Prediction of a whole macroblock
+fn predict_luma_16x16(enc: Encoder*, mv: Point, partitions: bool, dst: Pixel*): void {
+    if partitions {
+        predict_luma(enc, mv, 0, 0, 16, 16, dst);
+    } else {
+        interpolate_luma(enc.ref.yuv[0], enc.ref.stride[0], mv, point(16, 16), dst);
+    }
+}

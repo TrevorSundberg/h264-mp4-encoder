@@ -1,0 +1,137 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import library.js.node;
+import library.js_async;
+import library.js.test_runner;
+import library.js.values;
+import library.js.testing;
+import support.package;
+import publish;
+
+// Runs test suites against the package as npm would publish it.
+//   node build/test/run.mjs node|browser|bundlers... [part of a file name...] [--package DIR] [--skip-pattern REGEX]
+//       [--name-pattern REGEX] [--file-timeout SECONDS]
+// The published files are copied first (test/support/package.tower), so a build that runs at the same time
+// cannot disturb the tests. Each test file (test/<suite>/*_test.tower, built as build/test/<suite>/*_test.wasm)
+// runs in a Node process of its own, CONCURRENCY at a time; the files' results are printed in file order as
+// node:test's spec reporter prints them, then the totals. --package tests another checkout's package
+// with these tests; --skip-pattern leaves out tests whose name matches and --name-pattern
+// runs only those whose name (or suite's name) matches, like node's --test-skip-pattern and --test-name-pattern.
+// A file that runs longer than its time limit fails with its name, after what it printed until then: its process is
+// ended (on Windows with the processes it started), and the other files go on. So a hang, such as a heap that a
+// double free corrupted, fails the run instead of stopping it. The limit is --file-timeout seconds (or
+// HME_TEST_FILE_TIMEOUT; 0 for no limit), by default 600 for a node file and 1500 for a browser or bundler file.
+
+var RunnerConcurrency: usize = 4;
+// The default time limits in seconds. A browser suite has a limit of 20 minutes of its own (test/browser/suite.tower;
+// Chrome needed more than 10 on a busy computer), and its file also starts and closes the browser.
+var RunnerNodeFileTimeout: f64 = 600.0;
+var RunnerBrowserFileTimeout: f64 = 1500.0;
+// setTimeout's longest delay, 2^31 - 1 milliseconds, in whole seconds.
+var RunnerLongestFileTimeout: f64 = 2147483.0;
+
+export fn test_main(host_handle: u32): u32 {
+    var arguments = js_value(host_handle).get("argv");
+    if arguments.length() == 1 && arguments.at(0).equals("--check") { return js_int(check_publication()).handle; }
+    test_set_host(js_value(host_handle));
+    return js_async(runner_fiber, 0).handle;
+}
+
+fn runner_fiber(context: usize, unused: JsValue): JsValue {
+    var runner: TestRunner = default;
+    var path = js_node_builtin("node:path");
+    var fs = js_node_builtin("node:fs");
+    var arguments = test_argv();
+    var suites = js_array();
+    var filters = js_array();
+    var skip_pattern = js_process_env("HME_TEST_SKIP_PATTERN");
+    var name_pattern = js_process_env("HME_TEST_NAME_PATTERN");
+    var timeout = js_global("process").get("env").get("HME_TEST_FILE_TIMEOUT");
+    var count = arguments.length();
+    for (var i: u32 = 0; i < count; i++) {
+        var argument = arguments.at(i);
+        if argument.equals("--package") && i + 1 < count {
+            i++;
+            js_global("process").get("env").set("HME_PACKAGE", path.call1("resolve", arguments.at(i)));
+        } else if argument.equals("--file-timeout") && i + 1 < count {
+            i++;
+            timeout = arguments.at(i);
+        } else if argument.equals("--skip-pattern") && i + 1 < count {
+            i++;
+            skip_pattern = arguments.at(i);
+        } else if argument.equals("--name-pattern") && i + 1 < count {
+            i++;
+            name_pattern = arguments.at(i);
+        } else if argument.equals("node") || argument.equals("browser") || argument.equals("bundlers") {
+            suites.push(argument);
+        } else {
+            filters.push(argument);
+        }
+    }
+    var file_timeout = runner_file_timeout(timeout);
+    var tests = tests_root();
+    var build = test_build_root();
+    var suite_count = suites.length();
+    var filter_count = filters.length();
+    for (var s: u32 = 0; s < suite_count; s++) {
+        var suite = suites.at(s);
+        var names = fs.call1("readdirSync", js_path_join(tests, suite)).must().call0("sort");
+        var name_count = names.length();
+        for (var n: u32 = 0; n < name_count; n++) {
+            var name = names.at(n);
+            if !name.call1("endsWith", js_literal("_test.tower")).truthy() { continue; }
+            var wanted = filter_count == 0;
+            for (var f: u32 = 0; f < filter_count; f++) {
+                if name.call1("includes", filters.at(f)).truthy() { wanted = true; }
+            }
+            if !wanted { continue; }
+            var label = path.call2("join", suite, name);
+            var wasm_name = name.call2("replace", js_literal(".tower"), js_literal(".wasm"));
+            var wasm = js_path_join3(build, suite, wasm_name);
+            if !js_fs_exists_sync(wasm) {
+                runner.dispose();
+                js_throw(js_new1("Error", fmt("{} is not built: {} is missing. Build the tests first.").v(label).v(wasm).js()));
+                js_rethrow();
+            }
+            var seconds = suite.equals("node") ? RunnerNodeFileTimeout : RunnerBrowserFileTimeout;
+            runner.add(label, wasm, file_timeout >= 0.0 ? file_timeout : seconds * 1000.0);
+        }
+    }
+    if runner.files.length == 0 {
+        js_throw(js_new1("Error", fmt("No test files match: {}").v(arguments.call1("join", js_literal(" "))).js()));
+        js_rethrow();
+    }
+
+    var snapshot = create_snapshot(repository()).keep();
+    var environment = js_object().spread(js_global("process").get("env"));
+    environment.set("HME_SNAPSHOT", snapshot);
+    environment.set("HME_PACKAGE", repository());
+    if skip_pattern.is_string() { environment.set("TOWER_TEST_SKIP_PATTERN", skip_pattern); }
+    if name_pattern.is_string() { environment.set("TOWER_TEST_NAME_PATTERN", name_pattern); }
+    var code = runner.run(test_launcher(), environment, RunnerConcurrency);
+    var error = code.failed() ? js_exception() : js_undefined();
+    runner.dispose();
+    fs.call2("rmSync", snapshot, js_parse('{ recursive: true, force: true, maxRetries: 5 }'));
+    snapshot.release();
+    if code.failed() { return js_throw(error); }
+    if js_pending() { return js_failed(); }
+    return code;
+}
+
+// The time limit of every file in milliseconds (0: none) from --file-timeout or HME_TEST_FILE_TIMEOUT in seconds, or
+// -1 when neither sets one.
+fn runner_file_timeout(text: JsValue): f64 {
+    if text.is_undefined() { return -1.0; }
+    var trimmed = js_global("String").invoke1(text).call0("trim");
+    if trimmed.equals("") { return -1.0; }
+    var seconds = js_global("Number").invoke1(trimmed).number();
+    if !(seconds >= 0.0 && seconds <= RunnerLongestFileTimeout) {
+        var message = fmt("--file-timeout (or HME_TEST_FILE_TIMEOUT) must be a number of seconds from 0 to {}, not {}")
+            .n(RunnerLongestFileTimeout).v(text).js();
+        js_throw(js_new1("RangeError", message));
+        js_rethrow();
+    }
+    return seconds * 1000.0;
+}

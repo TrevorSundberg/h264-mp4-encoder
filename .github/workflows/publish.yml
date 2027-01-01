@@ -31,7 +31,9 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: package
-      - run: test "v$(node --print 'require("./package.json").version')" = "$GITHUB_REF_NAME"
+      - run: node build/test/run.mjs --check
+        env:
+          H264_PUBLISH_TAG: ${{ github.ref_name }}
       - run: npm publish
 
   demo:

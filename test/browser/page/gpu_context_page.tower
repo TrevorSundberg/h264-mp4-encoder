@@ -1,0 +1,1014 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import library.js_async;
+import library.bytes;
+import library.bytes_types;
+import library.js.values;
+import {sleep, wait} from library.js.testing;
+import helpers;
+import gpu_helpers;
+import library.graphics.shader_module_info;
+import ...src.generated.gpu_context_shader as context_shaders;
+
+// Runs in the page: the bodies of the tests of the conversion inside the canvas's own context, as in
+// Firefox (src/browser/page_canvas.tower), of test/browser/gpu.tower.
+
+fn webgl2_prototype(): JsValue { return js_global("WebGL2RenderingContext").get("prototype"); }
+fn size_settings(): JsValue { return js_object().with("width", js_int(GpuWidth)).with("height", js_int(GpuHeight)); }
+
+// A canvas with a WebGL2 context, painted with noise.
+struct ContextCanvas { canvas: JsValue; gl: JsValue; pending: JsValue; seeds: JsValue; }
+
+fn context_sync(context: usize, encoder: JsValue, i: i32): JsValue {
+    var drawn = bits(ContextCanvas*, context);
+    paint_noise(drawn.gl, i);
+    encoder.call1("addFrameCanvas", drawn.canvas).must();
+    return js_undefined();
+}
+fn context_add(context: usize, encoder: JsValue, i: i32): JsValue {
+    var drawn = bits(ContextCanvas*, context);
+    paint_noise(drawn.gl, i);
+    return encoder.call1("addFrame", drawn.canvas).must();
+}
+fn context_add_hasty(context: usize, encoder: JsValue, i: i32): JsValue {
+    var drawn = bits(ContextCanvas*, context);
+    paint_noise(drawn.gl, i);
+    drawn.pending.push(encoder.call1("addFrame", drawn.canvas).must());
+    paint_noise(drawn.gl, i + 100);
+    return js_undefined();
+}
+
+// [kind, attributes, pictures]: also redrawn right after addFrame.
+fn gpu_context_canvas(context: usize, argument: JsValue): JsValue {
+    var kind = argument.at(0);
+    if kind.equals("offscreen") && js_global("OffscreenCanvas").is_undefined() { return js_parse('{ skip: "no OffscreenCanvas" }'); }
+    var all = argument.at(1);
+    var pictures = argument.at(2);
+    var result = js_object();
+    for (var a: u32 = 0; a < all.length(); a++) {
+        var attributes = all.at(a);
+        for (var p: u32 = 0; p < pictures.length(); p++) {
+            // What one round makes is garbage afterwards (a browser counts the WebGL contexts that
+            // are still alive).
+            var round = js_scope_open();
+            var settings = pictures.at(p);
+            var canvas = create_canvas_of(kind, settings.get_i32("width"), settings.get_i32("height"));
+            var drawn: ContextCanvas = {canvas: canvas, gl: canvas.call2("getContext", js_literal("webgl2"), attributes).must(), pending: js_array(), seeds: js_undefined()};
+            var ctx = bits(usize, &drawn);
+            var wanted = encode_sync(context_sync, ctx, settings);
+            var title = js_json(js_object().assign(attributes).assign(settings));
+            var reads = count(webgl2_prototype(), "getBufferSubData");
+            result.set_key(title, js_bool(same(encode_worker(context_add, ctx, settings), wanted)));
+            result.set_key(fmt("{}, without waiting").v(title).js(), js_bool(same(encode_worker(context_add_hasty, ctx, settings), wanted)));
+            wait(js_global("Promise").call1("all", drawn.pending));
+            // All frames but the first, which shows that the canvas has a context. Without waiting, only a few at once.
+            var calls = reads.end();
+            result.set_key(fmt("{}: converted").v(title).js(), calls >= 7 + 3 ? js_bool(true) : js_int(calls));
+            result.set_key(fmt("{}: no error").v(title).js(), js_bool(drawn.gl.call0("getError").same(js_int(0))));
+            round.close();
+        }
+    }
+    return result;
+}
+
+// sizes whose rows are not a multiple of 4, 8, 16 or 256 bytes: [[width, height], ...]
+fn gpu_context_sizes(context: usize, sizes: JsValue): JsValue {
+    var result = js_object();
+    for (var k: u32 = 0; k < sizes.length(); k++) {
+        var round = js_scope_open();
+        var width = sizes.at(k).at(0).i32();
+        var height = sizes.at(k).at(1).i32();
+        var canvas = create_canvas("dom", width, height);
+        var drawn: ContextCanvas = {canvas: canvas, gl: canvas.call1("getContext", js_literal("webgl2")).must(), pending: js_array(), seeds: js_undefined()};
+        var settings = js_object().with("width", js_int(width)).with("height", js_int(height)).with("frames", js_int(3));
+        var wanted = encode_sync(context_sync, bits(usize, &drawn), settings);
+        var reads = count(webgl2_prototype(), "getBufferSubData");
+        var is_same = same(encode_worker(context_add, bits(usize, &drawn), settings), wanted);
+        result.set_key(fmt("{}x{}").i(width).i(height).js(), js_bool(is_same && reads.end() >= 2));
+        round.close();
+    }
+    return result;
+}
+
+// every color with every alpha gives the same bytes as without the GPU
+struct AlphaRun { canvas: JsValue; gl: JsValue; width: i32; height: i32; }
+fn alpha_draw(run: AlphaRun*): void {
+    var gl = run.gl;
+    var blit: JsValue[10] = {
+        js_int(0), js_int(0), js_int(run.width), js_int(run.height), js_int(0), js_int(0), js_int(run.width), js_int(run.height),
+        gl.get("COLOR_BUFFER_BIT"), gl.get("NEAREST"),
+    };
+    gl.call("blitFramebuffer", &blit[0], 10).must();
+}
+fn alpha_add(context: usize, encoder: JsValue, i: i32): JsValue {
+    var run = bits(AlphaRun*, context);
+    alpha_draw(run);
+    return encoder.call1("addFrame", run.canvas).must();
+}
+
+fn gpu_context_alpha(context: usize, argument: JsValue): JsValue {
+    var width = 768;
+    var height = 512;
+    var result = js_object();
+    var choices: bool[2] = {true, false};
+    for (var c = 0; c < 2; c++) {
+        var round = js_scope_open();
+        var premultiplied = choices[c];
+        var canvas = create_canvas("dom", width, height);
+        var attributes = js_object().with("premultipliedAlpha", js_bool(premultiplied)).with("antialias", js_bool(false));
+        var gl = canvas.call2("getContext", js_literal("webgl2"), attributes).must();
+        // Alpha differs by column and the color by row. The three thirds have different channels.
+        var count_bytes = convert(usize, width * height * 4);
+        var pixels = alloc(u8, count_bytes);
+        defer free(pixels);
+        for (var y = 0; y < height; y++) {
+            for (var x = 0; x < width; x++) {
+                var alpha = x % 256;
+                var row = y >> 1;
+                var color = premultiplied ? (alpha < row ? alpha : row) : row;
+                var at = convert(usize, (y * width + x) * 4);
+                for (var channel = 0; channel < 3; channel++) { pixels[at + convert(usize, channel)] = convert(u8, (channel == x >> 8 ? color : color >> 1) & 255); }
+                pixels[at + 3] = convert(u8, alpha);
+            }
+        }
+        var texture = gl.call0("createTexture").must();
+        var framebuffer = gl.call0("createFramebuffer").must();
+        gl.call2("bindTexture", gl.get("TEXTURE_2D"), texture).must();
+        var image: JsValue[9] = {
+            gl.get("TEXTURE_2D"), js_int(0), gl.get("RGBA8"), js_int(width), js_int(height), js_int(0), gl.get("RGBA"), gl.get("UNSIGNED_BYTE"),
+            js_typed_copy(JsArray.Uint8, pixels, count_bytes),
+        };
+        gl.call("texImage2D", &image[0], 9).must();
+        gl.call2("bindFramebuffer", gl.get("READ_FRAMEBUFFER"), framebuffer).must();
+        var attach: JsValue[5] = {gl.get("READ_FRAMEBUFFER"), gl.get("COLOR_ATTACHMENT0"), gl.get("TEXTURE_2D"), texture, js_int(0)};
+        gl.call("framebufferTexture2D", &attach[0], 5).must();
+        var run: AlphaRun = {canvas: canvas, gl: gl, width: width, height: height};
+        var settings = js_object().with("width", js_int(width)).with("height", js_int(height)).with("frames", js_int(3)).with("quantizationParameter", js_int(10));
+        var wanted = encode_worker(alpha_add, bits(usize, &run), settings.spread(js_parse('{ gpu: false }')));
+        var reads = count(webgl2_prototype(), "getBufferSubData");
+        result.set_key(fmt("premultiplied: {}").s(premultiplied ? "true" : "false").js(), js_bool(same(encode_worker(alpha_add, bits(usize, &run), settings), wanted)));
+        result.set_key(fmt("premultiplied: {}, converted").s(premultiplied ? "true" : "false").js(), js_bool(reads.end() >= 2));
+        alpha_draw(&run);
+        var yuv: ByteBuffer = default;
+        defer bytes_dispose(&yuv);
+        to_yuv(on_black(canvas), width, height, "bt709").bytes_into(&yuv);
+        var bright = false;
+        for (var i: usize = 0; i < yuv.length; i++) { if yuv.data[i] > 200 { bright = true; } }
+        result.set_key(fmt("premultiplied: {}, not blank").s(premultiplied ? "true" : "false").js(), js_bool(bright));
+        round.close();
+    }
+    return result;
+}
+
+// The state of the context is the same afterwards, whatever it was.
+struct StateRun {
+    canvas: JsValue;
+    gl: JsValue;
+    indexed: JsValue;
+    polygons: JsValue;
+    clip: JsValue;
+    distances: JsValue;
+    parameters: JsValue;
+    framebuffers: JsValue;
+    pages: JsValue;
+    painter: JsValue;
+    paper: JsValue;
+    picture: JsValue;
+    copy: JsValue;
+    titles: JsValue;
+    result: JsValue;
+}
+var StateCount: i32 = 29;
+fn state_title(index: i32): u8* {
+    var titles: u8*[29] = {
+        "nothing set", "program", "a vertex array", "attributes without a vertex array", "framebuffers", "one framebuffer",
+        "no read buffer", "no draw buffer", "textures", "samplers", "a pack buffer", "an unpack buffer", "uniform and copy buffers",
+        "packing", "unpacking", "viewport", "scissor", "an empty scissor", "culling", "blending", "depth and stencil",
+        "masked colors", "a mask that keeps alpha", "a mask for each draw buffer", "nothing is rasterized", "coverage",
+        "polygon offset and hints", "settings of extensions", "a transform feedback object",
+    };
+    return titles[index];
+}
+
+fn gl_errors(gl: JsValue): JsValue {
+    var errors = js_array();
+    loop {
+        var error = gl.call0("getError");
+        if !error.truthy() { break; }
+        errors.push(error);
+    }
+    return errors;
+}
+// [...value].join() of typed arrays and arrays; anything else as it is.
+fn simplify(value: JsValue): JsValue {
+    if js_global("ArrayBuffer").call1("isView", value).truthy() || js_global("Array").call1("isArray", value).truthy() {
+        return js_global("Array").call1("from", value).call0("join");
+    }
+    return value;
+}
+fn constant(gl: JsValue, name: JsValue): JsValue { return gl.get_key(name); }
+
+// Everything there is to ask for, with the objects themselves.
+fn read_state(run: StateRun*): JsValue {
+    var gl = run.gl;
+    var state = js_new0("Map").must();
+    var parameters = run.parameters;
+    for (var p: u32 = 0; p < parameters.length(); p++) {
+        var pair = parameters.at(p);
+        state.call2("set", pair.at(0), simplify(gl.call1("getParameter", pair.at(1)))).must();
+    }
+    var active = gl.call1("getParameter", gl.get("ACTIVE_TEXTURE"));
+    var bindings = js_parse('["TEXTURE_BINDING_2D", "TEXTURE_BINDING_3D", "TEXTURE_BINDING_2D_ARRAY", "TEXTURE_BINDING_CUBE_MAP", "SAMPLER_BINDING"]');
+    for (var unit = 0; unit < 8; unit++) {
+        gl.call1("activeTexture", js_number(gl.get_number("TEXTURE0") + convert(f64, unit))).must();
+        for (var b: u32 = 0; b < bindings.length(); b++) {
+            var name = bindings.at(b);
+            state.call2("set", fmt("{} of unit {}").v(name).i(unit).js(), gl.call1("getParameter", constant(gl, name))).must();
+        }
+    }
+    gl.call1("activeTexture", active).must();
+    var draw_target = gl.call1("getParameter", gl.get("DRAW_FRAMEBUFFER_BINDING"));
+    var read_target = gl.call1("getParameter", gl.get("READ_FRAMEBUFFER_BINDING"));
+    var buffers = js_parse('["READ_BUFFER", "DRAW_BUFFER0", "DRAW_BUFFER1"]');
+    var all_framebuffers = js_array();
+    all_framebuffers.push(js_null());
+    for (var f: u32 = 0; f < run.framebuffers.length(); f++) { all_framebuffers.push(run.framebuffers.at(f)); }
+    for (var f: u32 = 0; f < all_framebuffers.length(); f++) {
+        var framebuffer = all_framebuffers.at(f);
+        gl.call2("bindFramebuffer", gl.get("FRAMEBUFFER"), framebuffer).must();
+        var index = run.framebuffers.call1("indexOf", framebuffer);
+        for (var b: u32 = 0; b < buffers.length(); b++) {
+            var name = buffers.at(b);
+            state.call2("set", fmt("{} of framebuffer {}").v(name).v(index).js(), gl.call1("getParameter", constant(gl, name))).must();
+        }
+    }
+    gl.call2("bindFramebuffer", gl.get("DRAW_FRAMEBUFFER"), draw_target).must();
+    gl.call2("bindFramebuffer", gl.get("READ_FRAMEBUFFER"), read_target).must();
+    var attributes = js_parse('["VERTEX_ATTRIB_ARRAY_ENABLED", "VERTEX_ATTRIB_ARRAY_SIZE", "VERTEX_ATTRIB_ARRAY_BUFFER_BINDING", "CURRENT_VERTEX_ATTRIB"]');
+    var indexed_buffers = js_parse('["UNIFORM_BUFFER_BINDING", "TRANSFORM_FEEDBACK_BUFFER_BINDING"]');
+    var masks = js_parse('["COLOR_WRITEMASK", "BLEND_SRC_RGB", "BLEND_EQUATION_RGB"]');
+    for (var i = 0; i < 4; i++) {
+        for (var n: u32 = 0; n < attributes.length(); n++) {
+            var name = attributes.at(n);
+            state.call2("set", fmt("{} {}").v(name).i(i).js(), simplify(gl.call2("getVertexAttrib", js_int(i), constant(gl, name)))).must();
+        }
+        for (var n: u32 = 0; n < indexed_buffers.length(); n++) {
+            var name = indexed_buffers.at(n);
+            state.call2("set", fmt("{} {}").v(name).i(i).js(), gl.call2("getIndexedParameter", constant(gl, name), js_int(i))).must();
+        }
+        if run.indexed.truthy() {
+            for (var n: u32 = 0; n < masks.length(); n++) {
+                var name = masks.at(n);
+                state.call2("set", fmt("{} of draw buffer {}").v(name).i(i).js(), simplify(gl.call2("getIndexedParameter", constant(gl, name), js_int(i)))).must();
+            }
+        }
+    }
+    if run.polygons.truthy() { state.call2("set", js_literal("POLYGON_MODE"), gl.call1("getParameter", run.polygons.get("POLYGON_MODE_WEBGL"))).must(); }
+    if run.clip.truthy() { state.call2("set", js_literal("CLIP_ORIGIN"), gl.call1("getParameter", run.clip.get("CLIP_ORIGIN_EXT"))).must(); }
+    if run.distances.truthy() { state.call2("set", js_literal("CLIP_DISTANCE0"), gl.call1("isEnabled", run.distances.get("CLIP_DISTANCE0_WEBGL"))).must(); }
+    return state;
+}
+
+fn context_program(gl: JsValue, vertex: ShaderModuleInfo, fragment: ShaderModuleInfo, varying: u8*): JsValue {
+    var program = gl.call0("createProgram").must();
+    var types: JsValue[2] = {gl.get("VERTEX_SHADER"), gl.get("FRAGMENT_SHADER")};
+    var sources: JsValue[2] = {js_string(vertex.code, vertex.code_length), js_string(fragment.code, fragment.code_length)};
+    for (var k: usize = 0; k < countof(types); k++) {
+        var shader = gl.call1("createShader", types[k]).must();
+        gl.call2("shaderSource", shader, sources[k]).must();
+        gl.call1("compileShader", shader).must();
+        if !gl.call2("getShaderParameter", shader, gl.get("COMPILE_STATUS")).must().truthy() {
+            js_throw(js_new1("Error", gl.call1("getShaderInfoLog", shader))).must();
+        }
+        gl.call2("attachShader", program, shader).must();
+    }
+    if varying != null {
+        var varyings = js_array();
+        varyings.push(js_literal(varying));
+        gl.call3("transformFeedbackVaryings", program, varyings, gl.get("INTERLEAVED_ATTRIBS")).must();
+    }
+    gl.call1("linkProgram", program).must();
+    if !gl.call2("getProgramParameter", program, gl.get("LINK_STATUS")).must().truthy() {
+        js_throw(js_new1("Error", gl.call1("getProgramInfoLog", program))).must();
+    }
+    return program;
+}
+fn state_texture(gl: JsValue, target: JsValue): JsValue {
+    var texture = gl.call0("createTexture").must();
+    gl.call2("bindTexture", target, texture).must();
+    if target.same(gl.get("TEXTURE_2D")) {
+        var storage: JsValue[5] = {target, js_int(1), gl.get("RGBA8"), js_int(16), js_int(16)};
+        gl.call("texStorage2D", &storage[0], 5).must();
+    }
+    return texture;
+}
+fn state_buffer(gl: JsValue, target: JsValue, bytes: i32): JsValue {
+    var buffer = gl.call0("createBuffer").must();
+    gl.call2("bindBuffer", target, buffer).must();
+    gl.call3("bufferData", target, js_int(bytes), gl.get("STATIC_DRAW")).must();
+    return buffer;
+}
+fn gl4(gl: JsValue, name: u8*, a: JsValue, b: JsValue, c: JsValue, d: JsValue): void {
+    var parts: JsValue[4] = {a, b, c, d};
+    gl.call(name, &parts[0], 4).must();
+}
+
+// Settings that would each spoil a conversion, or be lost by one.
+fn apply_state(run: StateRun*, index: i32): void {
+    var gl = run.gl;
+    if index == 0 { return; }
+    if index == 1 { gl.call1("useProgram", run.pages).must(); return; }
+    if index == 2 {
+        gl.call1("bindVertexArray", gl.call0("createVertexArray")).must();
+        state_buffer(gl, gl.get("ARRAY_BUFFER"), 1024);
+        gl.call1("enableVertexAttribArray", js_int(0)).must();
+        var pointer: JsValue[6] = {js_int(0), js_int(4), gl.get("FLOAT"), js_bool(false), js_int(0), js_int(0)};
+        gl.call("vertexAttribPointer", &pointer[0], 6).must();
+        gl.call2("vertexAttribDivisor", js_int(0), js_int(1)).must();
+        return;
+    }
+    if index == 3 {
+        gl.call1("bindVertexArray", js_null()).must();
+        state_buffer(gl, gl.get("ARRAY_BUFFER"), 4);
+        gl.call1("enableVertexAttribArray", js_int(0)).must();
+        var pointer: JsValue[6] = {js_int(0), js_int(4), gl.get("FLOAT"), js_bool(false), js_int(0), js_int(0)};
+        gl.call("vertexAttribPointer", &pointer[0], 6).must();
+        var values: JsValue[5] = {js_int(1), js_int(1), js_int(2), js_int(3), js_int(4)};
+        gl.call("vertexAttrib4f", &values[0], 5).must();
+        return;
+    }
+    if index == 4 {
+        gl.call2("bindFramebuffer", gl.get("DRAW_FRAMEBUFFER"), run.framebuffers.at(0)).must();
+        gl.call2("bindFramebuffer", gl.get("READ_FRAMEBUFFER"), run.framebuffers.at(1)).must();
+        return;
+    }
+    if index == 5 { gl.call2("bindFramebuffer", gl.get("READ_FRAMEBUFFER"), run.framebuffers.at(0)).must(); return; }
+    if index == 6 {
+        gl.call2("bindFramebuffer", gl.get("FRAMEBUFFER"), js_null()).must();
+        gl.call1("readBuffer", gl.get("NONE")).must();
+        return;
+    }
+    if index == 7 {
+        gl.call2("bindFramebuffer", gl.get("FRAMEBUFFER"), js_null()).must();
+        var none = js_array();
+        none.push(gl.get("NONE"));
+        gl.call1("drawBuffers", none).must();
+        return;
+    }
+    if index == 8 {
+        gl.call1("activeTexture", gl.get("TEXTURE0")).must();
+        state_texture(gl, gl.get("TEXTURE_2D"));
+        state_texture(gl, gl.get("TEXTURE_3D"));
+        gl.call1("activeTexture", gl.get("TEXTURE5")).must();
+        state_texture(gl, gl.get("TEXTURE_2D"));
+        state_texture(gl, gl.get("TEXTURE_CUBE_MAP"));
+        return;
+    }
+    if index == 9 {
+        var units: i32[2] = {0, 5};
+        for (var u = 0; u < 2; u++) {
+            var sampler = gl.call0("createSampler").must();
+            gl.call3("samplerParameteri", sampler, gl.get("TEXTURE_COMPARE_MODE"), gl.get("COMPARE_REF_TO_TEXTURE")).must();
+            gl.call3("samplerParameteri", sampler, gl.get("TEXTURE_MIN_FILTER"), gl.get("LINEAR_MIPMAP_LINEAR")).must();
+            gl.call2("bindSampler", js_int(units[u]), sampler).must();
+        }
+        return;
+    }
+    if index == 10 { state_buffer(gl, gl.get("PIXEL_PACK_BUFFER"), 8); return; }
+    if index == 11 { state_buffer(gl, gl.get("PIXEL_UNPACK_BUFFER"), 8); return; }
+    if index == 12 {
+        gl.call3("bindBufferBase", gl.get("UNIFORM_BUFFER"), js_int(1), state_buffer(gl, gl.get("UNIFORM_BUFFER"), 1024)).must();
+        state_buffer(gl, gl.get("COPY_READ_BUFFER"), 1024);
+        state_buffer(gl, gl.get("COPY_WRITE_BUFFER"), 1024);
+        return;
+    }
+    if index == 13 {
+        gl.call2("pixelStorei", gl.get("PACK_ALIGNMENT"), js_int(8)).must();
+        gl.call2("pixelStorei", gl.get("PACK_ROW_LENGTH"), js_int(7)).must();
+        gl.call2("pixelStorei", gl.get("PACK_SKIP_PIXELS"), js_int(3)).must();
+        gl.call2("pixelStorei", gl.get("PACK_SKIP_ROWS"), js_int(5)).must();
+        return;
+    }
+    if index == 14 {
+        gl.call2("pixelStorei", gl.get("UNPACK_ALIGNMENT"), js_int(2)).must();
+        gl.call2("pixelStorei", gl.get("UNPACK_ROW_LENGTH"), js_int(9)).must();
+        gl.call2("pixelStorei", gl.get("UNPACK_SKIP_ROWS"), js_int(1)).must();
+        gl.call2("pixelStorei", gl.get("UNPACK_FLIP_Y_WEBGL"), js_bool(true)).must();
+        gl.call2("pixelStorei", gl.get("UNPACK_PREMULTIPLY_ALPHA_WEBGL"), js_bool(true)).must();
+        return;
+    }
+    if index == 15 { gl4(gl, "viewport", js_int(3), js_int(-5), js_int(77), js_int(11)); return; }
+    if index == 16 {
+        gl.call1("enable", gl.get("SCISSOR_TEST")).must();
+        gl4(gl, "scissor", js_int(1), js_int(2), js_int(3), js_int(4));
+        return;
+    }
+    if index == 17 {
+        gl.call1("enable", gl.get("SCISSOR_TEST")).must();
+        gl4(gl, "scissor", js_int(0), js_int(0), js_int(0), js_int(0));
+        return;
+    }
+    if index == 18 {
+        gl.call1("enable", gl.get("CULL_FACE")).must();
+        gl.call1("cullFace", gl.get("FRONT_AND_BACK")).must();
+        gl.call1("frontFace", gl.get("CW")).must();
+        return;
+    }
+    if index == 19 {
+        gl.call1("enable", gl.get("BLEND")).must();
+        gl4(gl, "blendFuncSeparate", gl.get("ZERO"), gl.get("ONE"), gl.get("DST_COLOR"), gl.get("ZERO"));
+        gl.call1("blendEquation", gl.get("FUNC_REVERSE_SUBTRACT")).must();
+        gl4(gl, "blendColor", js_number(0.1), js_number(0.2), js_number(0.3), js_number(0.4));
+        return;
+    }
+    if index == 20 {
+        gl.call1("enable", gl.get("DEPTH_TEST")).must();
+        gl.call1("depthFunc", gl.get("NEVER")).must();
+        gl.call1("depthMask", js_bool(false)).must();
+        gl.call2("depthRange", js_number(0.5), js_number(0.6)).must();
+        gl.call1("enable", gl.get("STENCIL_TEST")).must();
+        gl.call3("stencilFunc", gl.get("NEVER"), js_int(1), js_int(2)).must();
+        gl.call3("stencilOp", gl.get("INVERT"), gl.get("INCR"), gl.get("ZERO")).must();
+        gl.call1("stencilMask", js_int(3)).must();
+        return;
+    }
+    if index == 21 { gl4(gl, "colorMask", js_bool(false), js_bool(false), js_bool(false), js_bool(false)); return; }
+    if index == 22 { gl4(gl, "colorMask", js_bool(true), js_bool(true), js_bool(true), js_bool(false)); return; }
+    if index == 23 {
+        if !run.indexed.truthy() { return; }
+        var masks = js_parse('[[0, false, true, false, true], [1, true, false, false, false], [2, false, false, true, false], [3, true, true, true, true]]');
+        for (var m: u32 = 0; m < masks.length(); m++) {
+            var mask = masks.at(m);
+            var parts: JsValue[5] = {mask.at(0), mask.at(1), mask.at(2), mask.at(3), mask.at(4)};
+            run.indexed.call("colorMaskiOES", &parts[0], 5).must();
+        }
+        run.indexed.call2("enableiOES", gl.get("BLEND"), js_int(1)).must();
+        return;
+    }
+    if index == 24 { gl.call1("enable", gl.get("RASTERIZER_DISCARD")).must(); return; }
+    if index == 25 {
+        gl.call1("enable", gl.get("SAMPLE_ALPHA_TO_COVERAGE")).must();
+        gl.call1("enable", gl.get("SAMPLE_COVERAGE")).must();
+        gl.call2("sampleCoverage", js_int(0), js_bool(false)).must();
+        return;
+    }
+    if index == 26 {
+        gl.call1("enable", gl.get("POLYGON_OFFSET_FILL")).must();
+        gl.call2("polygonOffset", js_int(3), js_int(4)).must();
+        gl.call1("disable", gl.get("DITHER")).must();
+        gl.call2("hint", gl.get("GENERATE_MIPMAP_HINT"), gl.get("NICEST")).must();
+        return;
+    }
+    if index == 27 {
+        if run.polygons.truthy() { run.polygons.call2("polygonModeWEBGL", gl.get("FRONT_AND_BACK"), run.polygons.get("LINE_WEBGL")).must(); }
+        if run.clip.truthy() { run.clip.call2("clipControlEXT", run.clip.get("UPPER_LEFT_EXT"), run.clip.get("ZERO_TO_ONE_EXT")).must(); }
+        if run.distances.truthy() { gl.call1("enable", run.distances.get("CLIP_DISTANCE0_WEBGL")).must(); }
+        return;
+    }
+    gl.call2("bindTransformFeedback", gl.get("TRANSFORM_FEEDBACK"), gl.call0("createTransformFeedback")).must();
+    gl.call3("bindBufferBase", gl.get("TRANSFORM_FEEDBACK_BUFFER"), js_int(0), state_buffer(gl, gl.get("TRANSFORM_FEEDBACK_BUFFER"), 1024)).must();
+}
+
+fn state_reset(run: StateRun*): void {
+    var gl = run.gl;
+    if run.polygons.truthy() { run.polygons.call2("polygonModeWEBGL", gl.get("FRONT_AND_BACK"), run.polygons.get("FILL_WEBGL")).must(); }
+    if run.clip.truthy() { run.clip.call2("clipControlEXT", run.clip.get("LOWER_LEFT_EXT"), run.clip.get("NEGATIVE_ONE_TO_ONE_EXT")).must(); }
+    if run.distances.truthy() { gl.call1("disable", run.distances.get("CLIP_DISTANCE0_WEBGL")).must(); }
+    var capabilities = js_parse('["SCISSOR_TEST", "CULL_FACE", "BLEND", "DEPTH_TEST", "STENCIL_TEST", "RASTERIZER_DISCARD", "SAMPLE_ALPHA_TO_COVERAGE", "SAMPLE_COVERAGE", "POLYGON_OFFSET_FILL"]');
+    for (var c: u32 = 0; c < capabilities.length(); c++) { gl.call1("disable", constant(gl, capabilities.at(c))).must(); }
+    gl4(gl, "colorMask", js_bool(true), js_bool(true), js_bool(true), js_bool(true));
+    var stores = js_parse('[["PACK_ALIGNMENT", 4], ["PACK_ROW_LENGTH", 0], ["PACK_SKIP_PIXELS", 0], ["PACK_SKIP_ROWS", 0], ["UNPACK_ALIGNMENT", 4], ["UNPACK_ROW_LENGTH", 0], ["UNPACK_SKIP_ROWS", 0], ["UNPACK_PREMULTIPLY_ALPHA_WEBGL", false], ["UNPACK_FLIP_Y_WEBGL", true]]');
+    for (var s: u32 = 0; s < stores.length(); s++) { gl.call2("pixelStorei", constant(gl, stores.at(s).at(0)), stores.at(s).at(1)).must(); }
+    gl.call2("bindBuffer", gl.get("PIXEL_UNPACK_BUFFER"), js_null()).must();
+    gl.call2("bindBuffer", gl.get("PIXEL_PACK_BUFFER"), js_null()).must();
+    gl.call2("bindFramebuffer", gl.get("FRAMEBUFFER"), js_null()).must();
+    gl.call1("readBuffer", gl.get("BACK")).must();
+    var back = js_array();
+    back.push(gl.get("BACK"));
+    gl.call1("drawBuffers", back).must();
+    gl.call1("bindVertexArray", js_null()).must();
+    gl.call1("useProgram", js_null()).must();
+    gl.call2("bindTransformFeedback", gl.get("TRANSFORM_FEEDBACK"), js_null()).must();
+    gl4(gl, "viewport", js_int(0), js_int(0), js_int(GpuWidth), js_int(GpuHeight));
+}
+
+// The canvas shows what is painted on another one.
+fn state_draw(run: StateRun*, i: i32): void {
+    var gl = run.gl;
+    paint_noise(run.paper, i);
+    gl.call1("activeTexture", gl.get("TEXTURE7")).must();
+    gl.call2("bindTexture", gl.get("TEXTURE_2D"), run.picture).must();
+    var image: JsValue[6] = {gl.get("TEXTURE_2D"), js_int(0), gl.get("RGBA8"), gl.get("RGBA"), gl.get("UNSIGNED_BYTE"), run.painter};
+    gl.call("texImage2D", &image[0], 6).must();
+    gl.call2("bindFramebuffer", gl.get("FRAMEBUFFER"), run.copy).must();
+    var attach: JsValue[5] = {gl.get("FRAMEBUFFER"), gl.get("COLOR_ATTACHMENT0"), gl.get("TEXTURE_2D"), run.picture, js_int(0)};
+    gl.call("framebufferTexture2D", &attach[0], 5).must();
+    gl.call1("readBuffer", gl.get("COLOR_ATTACHMENT0")).must();
+    gl.call2("bindFramebuffer", gl.get("DRAW_FRAMEBUFFER"), js_null()).must();
+    var blit: JsValue[10] = {
+        js_int(0), js_int(0), js_int(GpuWidth), js_int(GpuHeight), js_int(0), js_int(0), js_int(GpuWidth), js_int(GpuHeight),
+        gl.get("COLOR_BUFFER_BIT"), gl.get("NEAREST"),
+    };
+    gl.call("blitFramebuffer", &blit[0], 10).must();
+    gl.call2("bindFramebuffer", gl.get("FRAMEBUFFER"), js_null()).must();
+}
+
+fn state_compare(run: StateRun*, title: JsValue, before: JsValue, after: JsValue): void {
+    var changed = js_array();
+    var entries = js_global("Array").call1("from", before);
+    for (var e: u32 = 0; e < entries.length(); e++) {
+        var name = entries.at(e).at(0);
+        var value = entries.at(e).at(1);
+        var now = after.call1("get", name);
+        if !js_global("Object").call2("is", now, value).truthy() { changed.push(fmt("{}: {} became {}").v(name).v(value).v(now).js()); }
+    }
+    run.result.set_key(title, changed.length() == 0 ? js_bool(true) : changed);
+}
+
+fn state_paint_sync(context: usize, encoder: JsValue, i: i32): JsValue {
+    var run = bits(StateRun*, context);
+    paint_noise(run.paper, i);
+    encoder.call1("addFrameCanvas", run.painter).must();
+    return js_undefined();
+}
+
+fn state_frame(context: usize, encoder: JsValue, i: i32): JsValue {
+    var run = bits(StateRun*, context);
+    var gl = run.gl;
+    state_reset(run);
+    state_draw(run, i);
+    // The first frame may only show that there is a context.
+    if i == 0 { return encoder.call1("addFrame", run.canvas).must(); }
+    var title = js_text(state_title(i - 1));
+    apply_state(run, i - 1);
+    var errors = gl_errors(gl);
+    if errors.length() != 0 { run.result.set_key(fmt("{}: errors of the test itself").v(title).js(), errors); }
+    var before = read_state(run);
+    var added = encoder.call1("addFrame", run.canvas).must();
+    state_compare(run, title, before, read_state(run));
+    run.result.set_key(fmt("{}: no error").v(title).js(), js_bool(gl_errors(gl).length() == 0));
+    // An error that belongs to the page.
+    gl.call1("enable", gl.get("ZERO"));
+    wait(added);
+    var own = gl_errors(gl).call0("join").same(js_global("String").invoke1(gl.get("INVALID_ENUM")));
+    run.result.set_key(fmt("{}: the page's own error is still there").v(title).js(), js_bool(own));
+    state_compare(run, fmt("{}, once the frame was read").v(title).js(), before, read_state(run));
+    return js_undefined();
+}
+
+fn gpu_context_state(context: usize, argument: JsValue): JsValue {
+    var run: StateRun = default;
+    run.canvas = create_canvas("dom", GpuWidth, GpuHeight);
+    var gl = run.canvas.call2("getContext", js_literal("webgl2"), js_parse('{ stencil: true, antialias: false }')).must();
+    run.gl = gl;
+    run.indexed = gl.call1("getExtension", js_literal("OES_draw_buffers_indexed"));
+    run.polygons = gl.call1("getExtension", js_literal("WEBGL_polygon_mode"));
+    run.clip = gl.call1("getExtension", js_literal("EXT_clip_control"));
+    run.distances = gl.call1("getExtension", js_literal("WEBGL_clip_cull_distance"));
+    // The parameters that getParameter knows, which are most of the state. Some that are none,
+    // IMPLEMENTATION_COLOR_READ_*, can cause errors.
+    var descriptors = js_global("Object").call1("entries", js_global("Object").call1("getOwnPropertyDescriptors", js_global("WebGL2RenderingContext")));
+    var excluded = js_new1("RegExp", js_literal("^NONE$|^IMPLEMENTATION_"));
+    run.parameters = js_array();
+    for (var d: u32 = 0; d < descriptors.length(); d++) {
+        var scope = js_scope_open();
+        var name = descriptors.at(d).at(0);
+        var value = descriptors.at(d).at(1).get("value");
+        if value.is_number() && !excluded.call1("test", name).truthy() {
+            var known = gl.call1("getParameter", value);
+            if gl_errors(gl).length() == 0 && !known.is_undefined() { run.parameters.push(js_array2(name, value)); }
+        }
+        scope.close();
+    }
+    run.framebuffers = js_array();
+    for (var f = 0; f < 2; f++) {
+        var framebuffer = gl.call0("createFramebuffer").must();
+        gl.call2("bindFramebuffer", gl.get("FRAMEBUFFER"), framebuffer).must();
+        var attachments: JsValue[2] = {gl.get("COLOR_ATTACHMENT0"), gl.get("COLOR_ATTACHMENT1")};
+        for (var a = 0; a < 2; a++) {
+            var attach: JsValue[5] = {gl.get("FRAMEBUFFER"), attachments[a], gl.get("TEXTURE_2D"), state_texture(gl, gl.get("TEXTURE_2D")), js_int(0)};
+            gl.call("framebufferTexture2D", &attach[0], 5).must();
+        }
+        gl.call1("drawBuffers", js_array2(gl.get("NONE"), gl.get("COLOR_ATTACHMENT1"))).must();
+        gl.call1("readBuffer", gl.get("COLOR_ATTACHMENT1")).must();
+        run.framebuffers.push(framebuffer);
+    }
+    gl.call2("bindFramebuffer", gl.get("FRAMEBUFFER"), js_null()).must();
+    run.pages = context_program(gl, context_shaders.shader_state_vertex(), context_shaders.shader_state_color(), null);
+    gl4(gl, "clearColor", js_number(0.1), js_number(0.2), js_number(0.3), js_number(0.4));
+    run.painter = create_canvas("dom", GpuWidth, GpuHeight);
+    run.paper = run.painter.call1("getContext", js_literal("2d")).must();
+    run.picture = gl.call0("createTexture").must();
+    run.copy = gl.call0("createFramebuffer").must();
+    run.result = js_object();
+    var ctx = bits(usize, &run);
+    var settings = size_settings().with("frames", js_int(StateCount + 1));
+    var wanted = encode_sync(state_paint_sync, ctx, settings);
+    var reads = count(webgl2_prototype(), "getBufferSubData");
+    var file = encode_worker(state_frame, ctx, settings);
+    run.result.set_key(js_literal("the file is right"), js_bool(same(file, wanted)));
+    run.result.set_key(js_literal("every other frame was converted"), js_bool(reads.end() >= StateCount));
+    run.result.set_key(js_literal("no error at the end"), js_bool(gl_errors(gl).length() == 0));
+    var known = run.parameters.length();
+    run.result.set_key(js_literal("enough parameters"), known > 100 ? js_bool(true) : js_int(convert(i32, known)));
+    return run.result;
+}
+
+// Where drawing would disturb the page, the canvas is captured in the usual way.
+struct DisturbRun {
+    canvas: JsValue;
+    gl: JsValue;
+    control: JsValue;
+    query: JsValue;
+    recorded: JsValue;
+    result: JsValue;
+    kind: i32;
+    title: JsValue;
+}
+
+fn disturb_compile(gl: JsValue, varying: bool): JsValue {
+    var output = context_shaders.shader_feedback_vertex_binding(0);
+    if output.kind != ShaderBindingKind.VertexOutput || output.id == null {
+        js_throw(js_new1("Error", js_literal("Missing transform feedback output"))).must();
+    }
+    return context_program(gl, context_shaders.shader_feedback_vertex(), context_shaders.shader_feedback_color(),
+        varying ? output.id : null);
+}
+
+fn disturb_begin(run: DisturbRun*): void {
+    var gl = run.gl;
+    if run.kind < 2 {
+        run.query = gl.call0("createQuery").must();
+        gl.call2("beginQuery", gl.get(run.kind == 0 ? "ANY_SAMPLES_PASSED" : "ANY_SAMPLES_PASSED_CONSERVATIVE"), run.query).must();
+    } else if run.kind == 2 {
+        gl.call1("useProgram", disturb_compile(gl, true)).must();
+        gl.call3("bindBufferBase", gl.get("TRANSFORM_FEEDBACK_BUFFER"), js_int(0), run.recorded).must();
+        gl.call3("bufferData", gl.get("TRANSFORM_FEEDBACK_BUFFER"), js_int(64), gl.get("STREAM_READ")).must();
+        gl.call1("beginTransformFeedback", gl.get("POINTS")).must();
+    } else if run.kind == 3 {
+        var program = disturb_compile(gl, false);
+        gl.call1("useProgram", program).must();
+        gl.call1("deleteProgram", program).must();
+    } else {
+        var program = disturb_compile(gl, false);
+        gl.call1("useProgram", program).must();
+        gl.call2("detachShader", program, gl.call1("getAttachedShaders", program).at(0)).must();
+        gl.call1("linkProgram", program).must();
+    }
+}
+
+fn disturb_pixels(gl: JsValue): JsValue {
+    var pixels = js_new1("Uint8Array", js_int(GpuWidth * GpuHeight * 4)).must();
+    var args: JsValue[7] = {js_int(0), js_int(0), js_int(GpuWidth), js_int(GpuHeight),
+        gl.get("RGBA"), gl.get("UNSIGNED_BYTE"), pixels};
+    gl.call("readPixels", &args[0], 7).must();
+    return pixels;
+}
+
+fn disturb_end(run: DisturbRun*, pixels: JsValue): bool {
+    var gl = run.gl;
+    if run.kind < 2 {
+        var target = gl.get(run.kind == 0 ? "ANY_SAMPLES_PASSED" : "ANY_SAMPLES_PASSED_CONSERVATIVE");
+        var current = gl.get("CURRENT_QUERY");
+        var ours = gl.call2("getQuery", target, current).must().same(run.query);
+        gl.call1("endQuery", target).must();
+        if !ours || !gl.call2("getQuery", target, current).must().is_null() { return false; }
+        if run.kind == 1 { return true; }
+
+        // readPixels waits for the GPU. Compare the whole framebuffer before yielding,
+        // while it still holds the opaque noise pattern. Some drivers never expose
+        // even the result of a visible control draw made before the encoder existed.
+        var unchanged = same(pixels, disturb_pixels(gl)) && pixels.at(3).same(js_int(255));
+        var clock = js_global("performance");
+        var deadline = clock.call0("now").number() + 1000.0;
+        var ready = gl.get("QUERY_RESULT_AVAILABLE");
+        while !gl.call2("getQueryParameter", run.query, ready).must().truthy() {
+            if clock.call0("now").number() >= deadline {
+                if gl.call2("getQueryParameter", run.control, ready).must().truthy() { return false; }
+                run.result.set("checkedPixels", js_bool(unchanged));
+                return gl.call1("isQuery", run.query).must().truthy();
+            }
+            wait(sleep(5.0));
+        }
+        var result = gl.get("QUERY_RESULT");
+        if !gl.call2("getQueryParameter", run.control, ready).must().truthy() { return false; }
+        var visible = gl.call2("getQueryParameter", run.control, result).must();
+        var captured = gl.call2("getQueryParameter", run.query, result).must();
+        // Accept a Boolean or a sample count. A missing value is never a zero.
+        return unchanged && (visible.same(js_bool(true)) || (visible.is_number() && visible.number() > 0.0))
+            && (captured.same(js_bool(false)) || captured.same(js_int(0)));
+    }
+    if run.kind == 2 {
+        gl.call3("drawArrays", gl.get("POINTS"), js_int(2), js_int(1)).must();
+        gl.call0("endTransformFeedback").must();
+        var values = js_new1("Float32Array", js_int(4)).must();
+        gl.call3("getBufferSubData", gl.get("TRANSFORM_FEEDBACK_BUFFER"), js_int(0), values).must();
+        gl.call3("bindBufferBase", gl.get("TRANSFORM_FEEDBACK_BUFFER"), js_int(0), js_null()).must();
+        return values.call0("join").equals("2,2,2,2");
+    }
+    if run.kind == 3 {
+        gl.call3("drawArrays", gl.get("POINTS"), js_int(0), js_int(1)).must();
+        return !gl.call1("getParameter", gl.get("CURRENT_PROGRAM")).is_null();
+    }
+    return true;
+}
+
+fn disturb_sync(context: usize, encoder: JsValue, i: i32): JsValue {
+    var run = bits(DisturbRun*, context);
+    paint_noise(run.gl, i);
+    encoder.call1("addFrameCanvas", run.canvas).must();
+    return js_undefined();
+}
+fn disturb_frame(context: usize, encoder: JsValue, i: i32): JsValue {
+    var run = bits(DisturbRun*, context);
+    var gl = run.gl;
+    gl.call1("useProgram", js_null()).must();
+    paint_noise(gl, i);
+    if i != 1 { return encoder.call1("addFrame", run.canvas).must(); }
+    var pixels = run.kind == 0 ? disturb_pixels(gl) : js_undefined();
+    disturb_begin(run);
+    var prototype = webgl2_prototype();
+    var draws: Counter*[5] = {
+        count(prototype, "drawArrays"), count(prototype, "drawElements"), count(prototype, "drawRangeElements"),
+        count(prototype, "drawArraysInstanced"), count(prototype, "drawElementsInstanced"),
+    };
+    var added = encoder.call1("addFrame", run.canvas).must();
+    var calls = 0;
+    for (var k = 0; k < 5; k++) { calls += draws[k].end(); }
+    run.result.set_key(fmt("{}: nothing is drawn").v(run.title).js(), js_bool(calls == 0));
+    run.result.set_key(fmt("{}: still works").v(run.title).js(), js_bool(disturb_end(run, pixels)));
+    wait(added);
+    return js_undefined();
+}
+
+fn gpu_context_disturb(context: usize, argument: JsValue): JsValue {
+    var run: DisturbRun = default;
+    run.canvas = create_canvas("dom", GpuWidth, GpuHeight);
+    run.gl = run.canvas.call1("getContext", js_literal("webgl2")).must();
+    run.query = js_undefined();
+    run.recorded = run.gl.call0("createBuffer").must();
+    run.result = js_object();
+    // A visible point before any encoder or canvas capture, covered by paint_noise below.
+    var gl = run.gl;
+    run.control = gl.call0("createQuery").must();
+    gl.call1("useProgram", disturb_compile(gl, false)).must();
+    gl.call2("beginQuery", gl.get("ANY_SAMPLES_PASSED"), run.control).must();
+    gl.call3("drawArrays", gl.get("POINTS"), js_int(0), js_int(1)).must();
+    gl.call1("endQuery", gl.get("ANY_SAMPLES_PASSED")).must();
+    gl.call1("useProgram", js_null()).must();
+    gl.call0("flush").must();
+    var ctx = bits(usize, &run);
+    var settings = size_settings().with("frames", js_int(3));
+    var wanted = encode_sync(disturb_sync, ctx, settings);
+    var titles: u8*[5] = {"a query", "a conservative query", "transform feedback", "a program that was deleted", "a program that no longer links"};
+    for (var k = 0; k < 5; k++) {
+        run.kind = k;
+        run.title = js_text(titles[k]);
+        var file = encode_worker(disturb_frame, ctx, settings);
+        run.result.set_key(run.title, js_bool(same(file, wanted)));
+        var error = run.gl.call0("getError");
+        run.result.set_key(fmt("{}: no error").v(run.title).js(), error.truthy() ? error : js_bool(true));
+    }
+    return run.result;
+}
+
+// A context that is lost costs only the frame on its way, and works again when it is back.
+fn prevent_default(context: usize, event: JsValue): JsValue {
+    event.call0("preventDefault");
+    return js_undefined();
+}
+struct LostRun { canvas: JsValue; gl: JsValue; other: JsValue; last: JsValue; extension: JsValue; seeds: JsValue; messages: JsValue; }
+fn added_text_of(context: usize, value: JsValue): JsValue { return js_literal("added"); }
+fn message_of_error(context: usize, error: JsValue): JsValue { return error.get("message"); }
+
+fn lost_sync(context: usize, encoder: JsValue, i: i32): JsValue {
+    var run = bits(LostRun*, context);
+    paint_noise(run.gl, run.seeds.at(convert(u32, i)).i32());
+    encoder.call1("addFrameCanvas", run.canvas).must();
+    return js_undefined();
+}
+fn lost_frame(context: usize, encoder: JsValue, i: i32): JsValue {
+    var run = bits(LostRun*, context);
+    if i == 4 {
+        paint_noise(run.gl, 100);
+        var added = encoder.call1("addFrame", run.canvas).must();
+        run.extension.call0("loseContext").must();
+        run.messages.push(wait(added.then(added_text_of, message_of_error, 0)));
+        var resolve = js_undefined();
+        var reject = js_undefined();
+        var restored = js_promise(&resolve, &reject);
+        run.canvas.call3("addEventListener", js_literal("webglcontextrestored"), resolve, js_parse('{ once: true }')).must();
+        var pause_resolve = js_undefined();
+        var pause_reject = js_undefined();
+        var pause = js_promise(&pause_resolve, &pause_reject);
+        js_global_this().call2("setTimeout", pause_resolve, js_int(50)).must();
+        wait(pause);
+        run.extension.call0("restoreContext").must();
+        wait(restored);
+    }
+    paint_noise(run.gl, i);
+    wait(encoder.call1("addFrame", run.canvas));
+    return js_undefined();
+}
+// Pages often do this between the last frame and finalize().
+fn lost_closing(context: usize, encoder: JsValue, i: i32): JsValue {
+    var run = bits(LostRun*, context);
+    paint_noise(run.last, run.seeds.at(convert(u32, i)).i32());
+    wait(encoder.call1("addFrame", run.other));
+    if convert(u32, i) == run.seeds.length() - 1 { run.last.call1("getExtension", js_literal("WEBGL_lose_context")).call0("loseContext").must(); }
+    return js_undefined();
+}
+
+fn gpu_context_lost(context: usize, argument: JsValue): JsValue {
+    var run: LostRun = default;
+    run.canvas = create_canvas("dom", GpuWidth, GpuHeight);
+    run.gl = run.canvas.call1("getContext", js_literal("webgl2")).must();
+    run.canvas.call2("addEventListener", js_literal("webglcontextlost"), js_function(prevent_default, 0)).must();
+    // Without VideoFrame, addFrame reads the frame at once, so that one is not lost.
+    var is_at_once = js_global("VideoFrame").is_undefined();
+    run.seeds = js_parse(is_at_once ? "[0, 1, 2, 3, 100, 4, 5, 6, 7]" : "[0, 1, 2, 3, 4, 5, 6, 7]");
+    var ctx = bits(usize, &run);
+    var count_frames = convert(i32, run.seeds.length());
+    var wanted = encode_sync(lost_sync, ctx, size_settings().with("frames", js_int(count_frames)));
+    run.extension = run.gl.call1("getExtension", js_literal("WEBGL_lose_context")).must();
+    var reads = count(webgl2_prototype(), "getBufferSubData");
+    run.messages = js_array();
+    var file = encode_worker(lost_frame, ctx, size_settings());
+    var message = js_literal(is_at_once ? "added" : "The WebGL context of the canvas was lost before the frame could be read");
+    run.other = create_canvas("dom", GpuWidth, GpuHeight);
+    run.last = run.other.call1("getContext", js_literal("webgl2")).must();
+    var closing = encode_worker(lost_closing, ctx, size_settings().with("frames", js_int(count_frames)));
+    var messages_right = run.messages.call0("join").same(message);
+    return js_object()
+        .with("file", js_bool(same(file, wanted)))
+        .with("message", messages_right ? js_bool(true) : run.messages)
+        .with("closing", js_bool(same(closing, wanted)))
+        .with("reads", js_bool(reads.end() >= 12))
+        .with("error", run.gl.call0("getError"));
+}
+
+// A converter that cannot be created changes nothing.
+var TrapHandler: type = function(JsValue, usize, JsValue);
+fn framebuffer_incomplete(context: usize, trap: JsValue): JsValue { return js_int(0); }
+fn no_buffer_memory(context: usize, trap: JsValue): JsValue { return js_int(0); }
+// function (name) {
+//   return name === this.IMPLEMENTATION_COLOR_READ_TYPE ? this.UNSIGNED_INT : original.call(this, name);
+// }
+fn thirty_two_bits(context: usize, trap: JsValue): JsValue {
+    var self = trap.at(1);
+    if trap.at(2).at(0).same(self.get("IMPLEMENTATION_COLOR_READ_TYPE")) { return self.get("UNSIGNED_INT"); }
+    return apply_original(trap);
+}
+// function (name) { return name === this.MAX_TEXTURE_SIZE ? 256 : original.call(this, name); }
+fn small_textures(context: usize, trap: JsValue): JsValue {
+    if trap.at(2).at(0).same(trap.at(1).get("MAX_TEXTURE_SIZE")) { return js_int(256); }
+    return apply_original(trap);
+}
+// function (shader) { original.call(this, shader, "no"); }
+fn shader_no(context: usize, trap: JsValue): JsValue {
+    var call = js_array2(trap.at(2).at(0), js_literal("no"));
+    var parts: JsValue[3] = {trap.at(0), trap.at(1), call};
+    js_global("Reflect").call("apply", &parts[0], 3).must();
+    return js_undefined();
+}
+
+fn gpu_context_uncreated(context: usize, argument: JsValue): JsValue {
+    var result = js_object();
+    var prototype = webgl2_prototype();
+    var titles: u8*[5] = {"the shader does not compile", "the framebuffer is not complete", "no memory for a buffer", "32-bit numbers", "the texture would be too large"};
+    var names: u8*[5] = {"shaderSource", "checkFramebufferStatus", "getBufferParameter", "getParameter", "getParameter"};
+    var handlers: TrapHandler[5] = {shader_no, framebuffer_incomplete, no_buffer_memory, thirty_two_bits, small_textures};
+    for (var k = 0; k < 5; k++) {
+        var round = js_scope_open();
+        var canvas = create_canvas("dom", GpuWidth, GpuHeight);
+        var drawn: ContextCanvas = {canvas: canvas, gl: canvas.call1("getContext", js_literal("webgl2")).must(), pending: js_array(), seeds: js_undefined()};
+        var ctx = bits(usize, &drawn);
+        var wanted = encode_sync(context_sync, ctx, size_settings());
+        var reads = count(prototype, "getBufferSubData");
+        var replaced = replace_method(prototype, js_text(names[k]), handlers[k], 0);
+        var file = encode_worker(context_add, ctx, size_settings());
+        replaced.restore();
+        result.set_key(js_text(titles[k]), js_bool(same(file, wanted) && reads.end() == 0));
+        result.set_key(fmt("{}: no error").s(titles[k]).js(), js_bool(drawn.gl.call0("getError").same(js_int(0))));
+        round.close();
+    }
+    return result;
+}
+
+// A canvas without a context does not get one, and gpu: false keeps out of all contexts.
+fn blank_add(context: usize, encoder: JsValue, i: i32): JsValue {
+    return encoder.call1("addFrame", js_value(convert(u32, context))).must();
+}
+fn gpu_context_without(context: usize, argument: JsValue): JsValue {
+    var result = js_object();
+    if !js_global("VideoFrame").is_undefined() {
+        // Without VideoFrame, such a canvas has always got a 2D context.
+        var blank = create_canvas("dom", GpuWidth, GpuHeight);
+        encode_worker(blank_add, convert(usize, blank.handle), size_settings());
+        result.set_key(js_literal("the page can still choose its type"), js_bool(blank.call1("getContext", js_literal("webgl2")).truthy()));
+    }
+    var canvas = create_canvas("dom", GpuWidth, GpuHeight);
+    var drawn: ContextCanvas = {canvas: canvas, gl: canvas.call1("getContext", js_literal("webgl2")).must(), pending: js_array(), seeds: js_undefined()};
+    var ctx = bits(usize, &drawn);
+    var calls: Counter*[4] = {
+        count(webgl2_prototype(), "getParameter"), count(webgl2_prototype(), "copyTexSubImage2D"),
+        count(webgl2_prototype(), "drawArrays"), count(webgl2_prototype(), "createTexture"),
+    };
+    var file = encode_worker(context_add, ctx, size_settings().with("gpu", js_bool(false)));
+    var counted = js_array();
+    for (var k = 0; k < 4; k++) { counted.push(js_int(calls[k].end())); }
+    result.set_key(js_literal("gpu: false"), js_bool(counted.call0("join").equals("0,0,0,0")));
+    result.set_key(js_literal("the same file"), js_bool(same(file, encode_worker(context_add, ctx, size_settings()))));
+    return result;
+}
+
+// Everything in the page's context is deleted with the encoder, also with frames on their way.
+fn gpu_context_deleted(context: usize, argument: JsValue): JsValue {
+    var canvas = create_canvas("dom", GpuWidth, GpuHeight);
+    var drawn: ContextCanvas = {canvas: canvas, gl: canvas.call1("getContext", js_literal("webgl2")).must(), pending: js_array(), seeds: js_undefined()};
+    var gl = drawn.gl;
+    paint_noise(gl, 0);
+    var kinds: u8*[5] = {"Texture", "Framebuffer", "Program", "VertexArray", "Buffer"};
+    var created: Counter*[5] = default;
+    var deleted: Counter*[5] = default;
+    for (var k = 0; k < 5; k++) {
+        created[k] = count(webgl2_prototype(), fmt("create{}").s(kinds[k]).text());
+        deleted[k] = count(webgl2_prototype(), fmt("delete{}").s(kinds[k]).text());
+    }
+    var fences: Counter*[2] = {count(webgl2_prototype(), "fenceSync"), count(webgl2_prototype(), "deleteSync")};
+    encode_worker(context_add, bits(usize, &drawn), size_settings());
+    var encoder = wait(js_global("HME").call1("createH264MP4WorkerEncoder", size_settings().with("workers", js_int(1))));
+    wait(encoder.call1("addFrame", canvas));
+    paint_noise(gl, 1);
+    wait(encoder.call1("addFrame", canvas));
+    paint_noise(gl, 2);
+    var late = encoder.call1("addFrame", canvas).must().then(added_text_of, message_of_error, 0);
+    encoder.call0("delete").must();
+    var result = js_object();
+    var late_text = wait(late);
+    result.set("late", js_bool(!late_text.equals("added") || js_global("VideoFrame").is_undefined()));
+    result.set_key(js_literal("no error"), js_bool(gl.call0("getError").same(js_int(0))));
+    for (var k = 0; k < 5; k++) {
+        var made = created[k].end();
+        var gone = deleted[k].end();
+        result.set_key(js_text(kinds[k]), made > 0 && made == gone ? js_bool(true) : fmt("{},{}").i(made).i(gone).js());
+    }
+    var made_fences = fences[0].end();
+    var gone_fences = fences[1].end();
+    result.set("fences", made_fences == gone_fences ? js_bool(true) : fmt("{},{}").i(made_fences).i(gone_fences).js());
+    return result;
+}
+
+// A canvas that was already shown is empty, as in the usual way.
+fn animation_frame(): void {
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var promise = js_promise(&resolve, &reject);
+    js_global_this().call1("requestAnimationFrame", resolve).must();
+    wait(promise);
+}
+fn shown_frame(context: usize, encoder: JsValue, i: i32): JsValue {
+    var drawn = bits(ContextCanvas*, context);
+    paint_noise(drawn.gl, i);
+    if i > 2 { for (var frame = 0; frame < 3; frame++) { animation_frame(); } }
+    wait(encoder.call1("addFrame", drawn.canvas));
+    return js_undefined();
+}
+fn gpu_context_shown(context: usize, argument: JsValue): JsValue {
+    var result = js_object();
+    var preserves: bool[2] = {false, true};
+    var gpus: bool[2] = {false, true};
+    for (var p = 0; p < 2; p++) {
+        var round = js_scope_open();
+        var files: JsValue[2] = default;
+        for (var g = 0; g < 2; g++) {
+            var canvas = js_global("document").get("body").call1("appendChild", create_canvas("dom", GpuWidth, GpuHeight)).must();
+            var gl = canvas.call2("getContext", js_literal("webgl2"), js_object().with("preserveDrawingBuffer", js_bool(preserves[p]))).must();
+            var drawn: ContextCanvas = {canvas: canvas, gl: gl, pending: js_array(), seeds: js_undefined()};
+            files[g] = encode_worker(shown_frame, bits(usize, &drawn), size_settings().with("frames", js_int(5)).with("gpu", js_bool(gpus[g])));
+            canvas.call0("remove");
+        }
+        result.set_key(fmt("preserveDrawingBuffer: {}").s(preserves[p] ? "true" : "false").js(), js_bool(same(files[0], files[1])));
+        round.close();
+    }
+    return result;
+}
+
+fn gpu_context_add(functions: JsValue, name: u8*, body: function(JsValue, usize, JsValue)): void {
+    functions.set_key(js_text(name), js_async_function(body, 0));
+}
+
+fn gpu_context_functions(functions: JsValue): void {
+    gpu_context_add(functions, "gpu_context_canvas", gpu_context_canvas);
+    gpu_context_add(functions, "gpu_context_sizes", gpu_context_sizes);
+    gpu_context_add(functions, "gpu_context_alpha", gpu_context_alpha);
+    gpu_context_add(functions, "gpu_context_state", gpu_context_state);
+    gpu_context_add(functions, "gpu_context_disturb", gpu_context_disturb);
+    gpu_context_add(functions, "gpu_context_lost", gpu_context_lost);
+    gpu_context_add(functions, "gpu_context_uncreated", gpu_context_uncreated);
+    gpu_context_add(functions, "gpu_context_without", gpu_context_without);
+    gpu_context_add(functions, "gpu_context_deleted", gpu_context_deleted);
+    gpu_context_add(functions, "gpu_context_shown", gpu_context_shown);
+}

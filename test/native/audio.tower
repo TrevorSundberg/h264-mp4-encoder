@@ -1,0 +1,174 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Drives the audio encoder through the public API with hostile samples, rates, bitrates and pieces.
+// Whether decoders like the packets is up to the Node tests (test/node/sound_test.tower).
+//
+// Link it with the guard's --wrap options (see guard.tower), so that every allocation of the encoders goes
+// through the heap for tests: each sound is encoded with both fills of the heap, and every allocation is made
+// to fail in turn. It prints "audio passed", or the first failure of each check and "N audio failures".
+import tower;
+import guard;
+import ..src.module.hme;
+import ..src.audio.audio;
+
+extern fn guest_exit(status: i32): void;
+
+var state: u32 = 0;
+fn next(): u32 {
+    state = state * 1664525 + 1013904223;
+    return state >> 8;
+}
+fn below(limit: u32): u32 { return next() % limit; }
+
+var bytes_by_format: u8[9] = {1, 1, 2, 3, 4, 4, 8, 1, 1};
+
+// Any bytes are samples of any format, so noise covers numbers that are huge, tiny or not numbers.
+fn paint(out: u8*, size: u32, format: u32, kind: u32): void {
+    for (var i: u32 = 0; i < size; i++) {
+        out[i] = kind == 0 ? convert(u8, next() & 255) : kind == 1 ? 0 : convert(u8, i / 64 % 2 * 0x7F);
+    }
+    if kind == 3 && format == SampleFormat.F32 {
+        var floats = bits(f32*, out);
+        for (var i: u32 = 0; i < size / 4; i++) {
+            floats[i] = i / 9000 % 2 != 0 ? 0.0 : convert(f32, below(1000)) / 1000.0 - 0.5;
+        }
+    }
+}
+
+fn absolute(x: f64): f64 { return x < 0.0 ? -x : x; }
+
+var data: u8[65552];
+
+// Encodes a random sound. The same seed gives the same one. Returns a hash of all packets.
+fn encode(seed: u32): u32 {
+    state = seed * 7919 + 1;
+    var codec = below(2);
+    var channels = 1 + below(8);
+    var rate: u32 = below(2) != 0 ? 48000 : 1000 + below(below(2) != 0 ? 50000 : 400000);
+    var bitrate: u32 = below(4) != 0 ? 8000 * channels + below(200000 * channels) : next() * 256;
+    var audio = hme_audio_create(codec, rate, channels, bitrate);
+    check("create", audio != null, convert(i64, seed));
+    if audio == null { return 0; }
+    var hash: u32 = 2166136261;
+    var seconds: f64 = 0.0;
+    var encoded: f64 = 0.0;
+    var source_rate: u32 = 0;
+    var source_channels: u32 = 0;
+    var pieces = 1 + below(12);
+    for (var piece: u32 = 0; piece <= pieces; piece++) {
+        if piece == pieces {
+            check("finish", hme_audio_finish(audio) == Status.Ok, convert(i64, seed));
+        } else {
+            if piece == 0 || below(4) == 0 {
+                source_rate = below(3) != 0 ? rate : 1000 + below(200000);
+                source_channels = 1 + below(8);
+                var speakers = below(2) != 0 ? next() : 0;
+                check("source", hme_audio_source(audio, source_rate, source_channels, speakers) == Status.Ok,
+                    convert(i64, seed));
+            }
+            var format = below(SampleFormat.Count);
+            // Up to a fifth of a second.
+            var room = 65536 / (convert(u32, bytes_by_format[format]) * source_channels);
+            var most = source_rate / 5;
+            var frames = below(below(3) != 0 ? (room < most ? room : most) : 5);
+            var size = frames * bytes_by_format[format] * source_channels;
+            // Reading past the end hits the guard zone, which changes nothing, or the fill.
+            var input = alloc(u8, size);
+            paint(&data[0], size, format, below(4));
+            copy(input, &data[0], size);
+            var planar = below(2);
+            var big_endian = below(2);
+            check("add", hme_audio_add(audio, input, frames, format, planar, big_endian) == Status.Ok,
+                convert(i64, seed));
+            free(input);
+            seconds += convert(f64, frames) / convert(f64, source_rate);
+        }
+        while true {
+            var size = hme_audio_encode(audio);
+            if size == 0 { break; }
+            check("encode", size > 0, convert(i64, seed));
+            if size < 0 { break; }
+            var packet = hme_audio_output(audio);
+            for (var i: i32 = 0; i < size; i++) {
+                hash = (hash ^ packet[i]) * 16777619;
+            }
+            encoded += convert(f64, hme_audio_duration(audio)) / convert(f64, hme_audio_rate(audio));
+        }
+    }
+    if encoded > 0.0 {
+        encoded -= convert(f64, hme_audio_delay(audio)) / convert(f64, hme_audio_rate(audio));
+        check("duration", absolute(encoded - seconds) < 1.01 / convert(f64, hme_audio_rate(audio)),
+            convert(i64, seed)); // Rounded up
+    } else {
+        check("nothing", seconds == 0.0, convert(i64, seed));
+    }
+    hme_audio_destroy(audio);
+    check("leak", live == 0, convert(i64, seed));
+    return hash;
+}
+
+// Lets each allocation fail in turn. Every call must report it, and nothing may leak.
+var samples: f32[9000];
+
+fn check_exhaustion(codec: u32): void {
+    fill(&samples[0], 0, 9000 * 4);
+    for (var k: usize = 1; k <= 60; k++) {
+        allocations = 0;
+        fail_at = k;
+        var audio = hme_audio_create(codec, 44100, 2, 128000);
+        if audio != null {
+            var result = hme_audio_source(audio, 22050, 2, 0);
+            if result == Status.Ok {
+                result = hme_audio_add(audio, bits(u8*, &samples[0]), 4500, SampleFormat.F32, 0, 0);
+            }
+            if result == Status.Ok { result = hme_audio_finish(audio); }
+            check("either works or says why", result == Status.Ok || result == Status.ErrorMemory, convert(i64, k));
+            check("a failure is not hidden", result != Status.Ok || allocations < k, convert(i64, k));
+            hme_audio_destroy(audio);
+        }
+        check("leak without memory", live == 0, convert(i64, k));
+    }
+    fail_at = 0;
+    // Unless the heap for tests sees the encoders' allocations, the checks above prove nothing.
+    allocations = 0;
+    var audio = hme_audio_create(codec, 44100, 2, 128000);
+    check("allocations go through the heap for tests", allocations > 0 && live > 0, convert(i64, allocations));
+    hme_audio_destroy(audio);
+}
+
+fn check_arguments(): void {
+    check("no such codec", hme_audio_create(2, 48000, 2, 128000) == null, 0);
+    check("rate of 0", hme_audio_create(AudioCodec.Aac, 0, 2, 128000) == null, 0);
+    check("no channels", hme_audio_create(AudioCodec.Opus, 48000, 0, 128000) == null, 0);
+    check("9 channels", hme_audio_create(AudioCodec.Opus, 48000, 9, 128000) == null, 0);
+    var audio = hme_audio_create(AudioCodec.Aac, 48000, 2, 128000);
+    check("create for arguments", audio != null, 0);
+    if audio == null { return; }
+    var sample: u8[16] = default;
+    check("add without a source", hme_audio_add(audio, &sample[0], 1, SampleFormat.S16, 0, 0) == Status.ErrorArgument, 0);
+    check("source with 9 channels", hme_audio_source(audio, 48000, 9, 0) == Status.ErrorArgument, 0);
+    check("source rate of 0", hme_audio_source(audio, 0, 2, 0) == Status.ErrorArgument, 0);
+    check("source", hme_audio_source(audio, 48000, 2, 0) == Status.Ok, 0);
+    check("no such format", hme_audio_add(audio, &sample[0], 1, SampleFormat.Count, 0, 0) == Status.ErrorArgument, 0);
+    check("nothing to encode", hme_audio_encode(audio) == 0, 0);
+    check("finish without sound", hme_audio_finish(audio) == Status.Ok && hme_audio_encode(audio) == 0, 0);
+    check("add after the end", hme_audio_add(audio, &sample[0], 1, SampleFormat.S16, 0, 0) == Status.ErrorArgument, 0);
+    hme_audio_destroy(audio);
+    hme_audio_destroy(null);
+}
+
+check_arguments();
+for (var seed: u32 = 0; seed < 300; seed++) {
+    heap_fill = 0;
+    var hash = encode(seed);
+    heap_fill = 0xFF;
+    check("depends on uninitialized memory", encode(seed) == hash, convert(i64, seed));
+}
+check_exhaustion(AudioCodec.Aac);
+check_exhaustion(AudioCodec.Opus);
+if failures != 0 {
+    write_signed(failures);
+    write_text(" audio failures\n");
+    guest_exit(1);
+}
+write_text("audio passed\n");

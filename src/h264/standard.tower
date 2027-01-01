@@ -1,0 +1,194 @@
+// Tables and rules of the H.264 standard that both encoders use, this one and the WebGPU one (src/webgpu):
+// the chroma quantizer of a luma quantizer (Table 8-15), the deblocking thresholds (Tables 8-16 and 8-17), the
+// quantizer scales, the limits of the levels (Table A-1), and the escapes that keep start codes out of a NAL unit
+// (emulation prevention, 7.4.1). Nothing here depends on the state of an encoder.
+//
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md). Based on minih264, see THIRD_PARTY_LICENSES.md.
+//
+// Tower declares array dimensions innermost first: u8[5][42] is 42 rows of 5 values.
+import tower;
+import .module.hme;
+import library.simd128;
+import library.optimization;
+
+// Chroma quantizer of each luma quantizer (Table 8-15)
+var qpy2qpc: u8[52] = {  // QP 0 to 9 are not used
+    0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12,
+   13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+   26, 27, 28, 29, 29, 30, 31, 32, 32, 33, 34, 34, 35,
+   35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39,
+};
+
+// Deblocking thresholds for each QP from 10 on: alpha, tC0 for strengths 1 to 3, beta
+var g_a_tc0_b: u8[5][42] = {
+    {  0,  0,  0,  0,  0},  // 10
+    {  0,  0,  0,  0,  0},  // 11
+    {  0,  0,  0,  0,  0},  // 12
+    {  0,  0,  0,  0,  0},  // 13
+    {  0,  0,  0,  0,  0},  // 14
+    {  0,  0,  0,  0,  0},  // 15
+    {  4,  0,  0,  0,  2},
+    {  4,  0,  0,  1,  2},
+    {  5,  0,  0,  1,  2},
+    {  6,  0,  0,  1,  3},
+    {  7,  0,  0,  1,  3},
+    {  8,  0,  1,  1,  3},
+    {  9,  0,  1,  1,  3},
+    { 10,  1,  1,  1,  4},
+    { 12,  1,  1,  1,  4},
+    { 13,  1,  1,  1,  4},
+    { 15,  1,  1,  1,  6},
+    { 17,  1,  1,  2,  6},
+    { 20,  1,  1,  2,  7},
+    { 22,  1,  1,  2,  7},
+    { 25,  1,  1,  2,  8},
+    { 28,  1,  2,  3,  8},
+    { 32,  1,  2,  3,  9},
+    { 36,  2,  2,  3,  9},
+    { 40,  2,  2,  4, 10},
+    { 45,  2,  3,  4, 10},
+    { 50,  2,  3,  4, 11},
+    { 56,  3,  3,  5, 11},
+    { 63,  3,  4,  6, 12},
+    { 71,  3,  4,  6, 12},
+    { 80,  4,  5,  7, 13},
+    { 90,  4,  5,  8, 13},
+    {101,  4,  6,  9, 14},
+    {113,  5,  7, 10, 14},
+    {127,  6,  8, 11, 15},
+    {144,  6,  8, 13, 15},
+    {162,  7, 10, 14, 16},
+    {182,  8, 11, 16, 16},
+    {203,  9, 12, 18, 17},
+    {226, 10, 13, 20, 17},
+    {255, 11, 15, 23, 18},
+    {255, 13, 17, 25, 18},
+};
+
+// Quantizer and dequantizer scales for each qp % 6, for the three classes of coefficients (see g_idx2quant)
+var g_quant_coeff: i16[6*6] = {
+    //    0         2         1
+    13107, 10, 8066, 13, 5243, 16,
+    11916, 11, 7490, 14, 4660, 18,
+    10082, 13, 6554, 16, 4194, 20,
+     9362, 14, 5825, 18, 3647, 23,
+     8192, 16, 5243, 20, 3355, 25,
+     7282, 18, 4559, 23, 2893, 29
+    // 0 2 0 2
+    // 2 1 2 1
+    // 0 2 0 2
+    // 2 1 2 1
+};
+
+// One row of Table A-1
+struct LevelLimit {
+    level: u8;
+    max_mbps: u32;
+    max_fs: u32;
+    max_dpb: u32;
+    max_br_kbits: u32;
+}
+
+// Table A-1. The level of a stream is the first row whose limits it meets (encode_sps).
+var h264_levels: LevelLimit[19] = {
+    {10, 1485,     99,     396,    64},
+    {11, 3000,     396,    900,    192},
+    {12, 6000,     396,    2376,   384},
+    {13, 11880,    396,    2376,   768},
+    {20, 11880,    396,    2376,   2000},
+    {21, 19800,    792,    4752,   4000},
+    {22, 20250,    1620,   8100,   4000},
+    {30, 40500,    1620,   8100,   10000},
+    {31, 108000,   3600,   18000,  14000},
+    {32, 216000,   5120,   20480,  20000},
+    {40, 245760,   8192,   32768,  20000},
+    {41, 245760,   8192,   32768,  50000},
+    {42, 522240,   8704,   34816,  50000},
+    {50, 589824,   22080,  110400, 135000},
+    {51, 983040,   36864,  184320, 240000},
+    {52, 2073600,  36864,  184320, 240000},
+    {60, 4177920,  139264, 696320, 240000},
+    {61, 8355840,  139264, 696320, 480000},
+    {62, 16711680, 139264, 696320, 800000}
+};
+
+// Escapes of NAL units
+
+// Whether none of the 16 byte pairs s[k], s[k + 1] for k from 0 to 15 is two zeros: the 17 bytes from s on hold
+// no two consecutive zeros
+[optimize(OptimizeAlwaysInline)]
+fn no_zero_pair_16(s: u8*): bool {
+    return i8x16_all_true(v128_or(v128_load(s), v128_load(s + 1)));
+}
+
+// The same for 8 pairs, without SIMD: a byte of the OR of the 8 bytes at s and the 8 at s + 1 is zero
+// exactly where two zeros follow each other, and (x - 0x0101...) & ~x & 0x8080... is nonzero exactly when x has a
+// zero byte
+[optimize(OptimizeAlwaysInline)]
+fn no_zero_pair_8(s: u8*): bool {
+    var x = *bits(u64*, s) | *bits(u64*, s + 1);
+    return ((x - 72340172838076673) & ~x & 9259542123273814144) == 0;
+}
+
+// Position of the next byte that needs an escape before it, or n. Skips 16 bytes at a time (8 without SIMD), as long as
+// no two zeros follow each other. Continue from the returned position: the zeros before it no longer count.
+fn next_escape(s: u8*, i: i32, n: i32): i32 {
+    for (; i + 2 < n; i++) {
+        comptime if HME_SIMD {
+            while i + 17 <= n && no_zero_pair_16(s + i) {
+                i += 16;
+            }
+        } else {
+            while i + 9 <= n && no_zero_pair_8(s + i) {
+                i += 8;
+            }
+        }
+        if i + 2 < n && (s[i] | s[i + 1]) == 0 {
+            if s[i + 2] <= 3 {
+                return i + 2;
+            }
+            i += 2;
+        }
+    }
+    return n;
+}
+
+// Copies n bytes from s to d with the escapes inserted, and returns the new size.
+// d may overlap s from below: d + result <= s + n.
+fn nal_put_esc(d: u8*, s: u8*, n: i32): i32 {
+    comptime if HME_SIMD {
+        var from = 0;
+        var j = 0;
+        for (;;) {
+            var to = next_escape(s, from, n);
+            copy(d + j, s + from, convert(usize, to - from));
+            j += to - from;
+            if to == n {
+                return j;
+            }
+            d[j] = 3;
+            j++;
+            from = to;
+        }
+    } else {
+        var j = 0;
+        var cntz = 0;
+        for (var i = 0; i < n; i++) {
+            var byte = s[i];
+            if cntz == 2 && byte <= 3 {
+                d[j] = 3;
+                j++;
+                cntz = 0;
+            }
+
+            if byte != 0 {
+                cntz = 0;
+            } else {
+                cntz++;
+            }
+            d[j] = byte;
+            j++;
+        }
+        return j;
+    }
+}

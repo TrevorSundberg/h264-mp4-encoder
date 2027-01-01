@@ -1,0 +1,56 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The sizes, workgroups and pipeline constants of the passes, for a small picture and a large one.
+import tower;
+import library.testing;
+import library.js.testing;
+import library.float_vectors;
+import library.graphics.shader_module_info;
+import passes;
+import sizes;
+
+fn constant_of(i: usize, name: u8*, width: u32, height: u32, color_space: u32): f64 {
+    var values: f64[64] = default;
+    var count = pass_constants(i, width, height, color_space, &values[0]);
+    assert(count == pass_module(i).override_count);
+    for (var k: usize = 0; k < count; k++) {
+        if same_text(pass_constant_name(i, k), name) { return values[k]; }
+    }
+    return -1.0;
+}
+
+fn passes_test(t: Test*): void {
+    // 64x48: 4x3 macroblocks.
+    var s = sizes_of(64, 48);
+    assert(s.columns == 4 && s.rows == 3 && s.header_bits == 256);
+    assert(s.buffers.picture == 12 * 384 && s.buffers.reference == (64 + 64) * (48 + 64) * 3 / 2);
+    assert(s.buffers.todo == 80 + 1 * 3 * 20 && s.buffers.moving == 32 + 48 + 2 * 2 * 4);
+    assert(s.buffers.prints == (4 + 10) * (12 + 40) * 8 && s.buffers.bits == 12 * 640 + 64);
+    var g = pass_groups(convert(usize, Pass.Shrink), 64, 48);
+    assert(g.x == 2 && g.y == 7);
+    g = pass_groups(convert(usize, Pass.Settle), 64, 48);
+    assert(g.x == 1 && g.y == 1);
+    g = pass_groups(convert(usize, Pass.Pad), 64, 48);
+    // luma (48 + 64) * 16 + 64 * 16 = 2816, chroma (24 + 32) * 8 + 32 * 8 = 704
+    assert(g.x == (2816 + 704 * 2 + 63) / 64);
+    assert(constant_of(convert(usize, Pass.Intra), "PER_CHAIN", 64, 48, 1) == 3.0);
+    assert(constant_of(convert(usize, Pass.Deblock), "REF_V", 64, 48, 1) == convert(f64, 32 * 112 + 16 * 112 / 2));
+    assert(constant_of(convert(usize, Pass.Swapped), "SWAPPED", 64, 48, 1) == 1.0);
+    assert(constant_of(convert(usize, Pass.Convert), "SWAPPED", 64, 48, 1) == 0.0);
+    assert(constant_of(convert(usize, Pass.Convert), "LAST_X", 17, 33, 0) == 16.0);
+    assert(constant_of(convert(usize, Pass.Convert), "EVEN_HEIGHT", 17, 33, 0) == 34.0);
+    assert(constant_of(convert(usize, Pass.Convert), "MATRIX", 17, 33, 0) == 0.0);
+    assert(constant_of(convert(usize, Pass.Convert), "MATRIX", 17, 33, 1) == 1.0);
+    assert(constant_of(convert(usize, Pass.Write), "BITS_LIMIT", 64, 48, 1) == convert(f64, (12 * 640 + 64) * 8));
+    // Every pass has a module whose constants are all known, and still exists only when listed.
+    for (var i: usize = 0; i < pass_count(); i++) {
+        var values: f64[64] = default;
+        assert(pass_constants(i, 1920, 1080, 1, &values[0]) == pass_module(i).override_count);
+        assert(pass_module(i).code_length > 0);
+    }
+    assert(pass_used(convert(usize, Pass.Still), 1920, 1080) && !pass_used(convert(usize, Pass.Still), 8176, 8176));
+}
+
+fn register(context: usize): void {
+    test("sizes, workgroups and constants of the passes", passes_test, 0);
+}

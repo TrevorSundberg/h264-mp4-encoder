@@ -1,0 +1,193 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Entropy coding, clause 9.2. The same code first measures (`measure`, W = Measuring) and then
+// writes (`write`, W = Writing).
+import tower;
+import library.float_vectors;
+import library.vector_lanes;
+import library.vector_bits;
+import library.graphics.shader_modules;
+import shader_common;
+import layout;
+
+struct Measuring { unused: u32; }
+struct Writing { unused: u32; }
+
+/// Measuring: the bits so far. Writing: where the next bit goes, and the bits of its word that are not stored yet.
+[private] var length: u32;
+[private] var position: u32;
+[private] var word: u32;
+
+fn flush(value: u32): void {
+    var swapped = (value >> 24) | ((value >> 8) & 0xff00) | ((value << 8) & 0xff0000) | (value << 24);
+    if value != 0 { atomic_or(&coded[position / 32], swapped); }
+}
+
+fn put(W: type, size: u32, value: u32): void {
+    comptime if type_value(W) == type_value(Measuring) {
+        length += size;
+    } else {
+        var used = position % 32;
+        word |= (value << (32 - size)) >> used;
+        if used + size >= 32 {
+            flush(word);
+            word = 0;
+            if used + size > 32 { word = value << (64 - used - size); }
+        }
+        position += size;
+    }
+}
+
+fn put_ue(W: type, value: u32): void {
+    var size = first_leading_bit(value + 1);
+    if size > 15 { put(W, size, 0); put(W, size + 1, value + 1); } // Longer than a word
+    else { put(W, size * 2 + 1, value + 1); }
+}
+fn put_se(W: type, value: i32): void { put_ue(W, value > 0 ? bits(u32, value) * 2 - 1 : bits(u32, -value) * 2); }
+fn put_code(W: type, entry: u32): void { put(W, entry & 31, entry >> 5); }
+
+/// Places of the coefficients in zigzag order, in blocks that are stored column by column, a nibble each.
+struct Zigzag { low: u32; high: u32; }
+fn zigzag_nibbles(): Zigzag {
+    var places: u32[16] = {0, 4, 1, 2, 5, 8, 12, 9, 6, 3, 7, 10, 13, 14, 11, 15};
+    var result: Zigzag = default;
+    for (var i: u32 = 0; i < 8; i++) {
+        result.low |= places[i] << (i * 4);
+        result.high |= places[i + 8] << (i * 4);
+    }
+    return result;
+}
+var ZIGZAG: Zigzag = comptime(zigzag_nibbles());
+
+/// The coefficients from first on of the block at base. nc is nC, or -1 for the DC of chroma.
+/// Only blocks that are not empty were stored. (There are no arrays here, as they would be slow.)
+[private] var block_base: u32;
+[private] var is_plain: bool;
+fn level_at(i: u32): i32 {
+    var zigzag = ((i < 8 ? ZIGZAG.low : ZIGZAG.high) >> (i % 8 * 4)) & 15;
+    var j = is_plain ? i : zigzag;
+    return bits(i32, levels[block_base + j / 2] << (16 - j % 2 * 16)) >> 16;
+}
+fn put_block(W: type, base: u32, first: u32, size: u32, nc: i32, is_empty: bool): void {
+    block_base = base;
+    is_plain = nc < 0;
+    // Which coefficients there are, and which of them are 1 or -1
+    var some: u32 = 0;
+    var small: u32 = 0;
+    for (var i = first; i < first + size && !is_empty; i++) {
+        var level = level_at(i);
+        some |= (level != 0 ? 1 : 0) << (i - first);
+        small |= (abs(level) == 1 ? 1 : 0) << (i - first);
+    }
+    var total = count_one_bits(some);
+    var ones: u32 = 0;
+    for (var rest = some; ones < 3 && rest != 0; ones++) {
+        var place = first_leading_bit(rest);
+        if ((small >> place) & 1) == 0 { break; }
+        rest ^= 1 << place;
+    }
+    var table: u32 = nc < 0 ? TABLE_CHROMA_TOKEN : nc < 2 ? 0 : nc < 4 ? 68 : nc < 8 ? 136 : 204;
+    put_code(W, tables[table + total * 4 + ones]);
+    if total == 0 { return; }
+
+    var suffix: u32 = total > 10 && ones < 3 ? 1 : 0;
+    var i: u32 = 0;
+    for (var rest = some; rest != 0; i++) {
+        var place = first_leading_bit(rest);
+        rest ^= 1 << place;
+        var level = level_at(first + place);
+        if i < ones { put(W, 1, level < 0 ? 1 : 0); continue; }
+        var code = level > 0 ? 2 * level - 2 : -2 * level - 1;
+        if i == ones && ones < 3 { code -= 2; }
+        var c = bits(u32, code);
+        if suffix == 0 && c < 14 { put(W, c + 1, 1); }
+        else if suffix == 0 && c < 30 { put(W, 19, 16 | (c - 14)); }
+        else if suffix > 0 && c < (15 << suffix) { put(W, (c >> suffix) + 1 + suffix, (1 << suffix) | (c & ((1 << suffix) - 1))); }
+        else { put(W, 28, 4096 | (c - (15 << max(suffix, 1)))); }
+        suffix = max(suffix, 1);
+        if abs(level) > (3 << (suffix - 1)) && suffix < 6 { suffix++; }
+    }
+
+    var place = first_leading_bit(some);
+    var zeros = place + 1 - total;
+    if total < size {
+        if nc < 0 { put_code(W, tables[TABLE_CHROMA_ZEROS + total * 4 + zeros]); }
+        else { put_code(W, tables[TABLE_ZEROS + total * 16 + zeros]); }
+    }
+    var rest = some ^ (1 << place);
+    while rest != 0 && zeros > 0 {
+        var next = first_leading_bit(rest);
+        rest ^= 1 << next;
+        var run = place - next - 1;
+        put_code(W, tables[TABLE_RUNS + min(zeros, 7) * 16 + run]);
+        zeros -= run;
+        place = next;
+    }
+}
+
+fn count_at(mb: u32, plane: u32, p: u32_2): i32 {
+    var at = plane > 0 ? COUNTS + 3 + plane : COUNTS + p.y;
+    return bits(i32, (blocks[mb * BLOCK + at] >> ((p.x + (plane > 0 ? p.y * 2 : 0)) * 8)) & 255);
+}
+/// Clause 9.2.1: the number of coefficients to expect, from the blocks to the left and above.
+fn expected_count(mb: u32, plane: u32, p: u32_2): i32 {
+    var last: u32 = plane > 0 ? 1 : 3;
+    var sum: i32 = 0;
+    var both: i32 = 0;
+    if p.x > 0 { sum += count_at(mb, plane, {p.x - 1, p.y}); both++; }
+    else if mb % COLUMNS > 0 { sum += count_at(mb - 1, plane, {last, p.y}); both++; }
+    if p.y > 0 { sum += count_at(mb, plane, {p.x, p.y - 1}); both++; }
+    else if mb >= COLUMNS { sum += count_at(mb - COLUMNS, plane, {p.x, last}); both++; }
+    return both == 2 ? (sum + 1) >> 1 : sum;
+}
+
+fn put_header(W: type, mb: u32, flags: u32): void {
+    var at = mb * BLOCK;
+    var pattern = tables[TABLE_PATTERNS + (flags & 63)];
+    if frame.is_key == 0 { put_ue(W, blocks[at + RUN]); }
+    if (flags & INTRA) != 0 {
+        var first: u32 = frame.is_key == 1 ? 0 : 5;
+        if (flags & INTRA_16) != 0 {
+            put_ue(W, first + 1 + ((flags >> 8) & 3) + ((flags >> 4) & 3) * 4 + ((flags & 15) != 0 ? 12 : 0));
+            put_ue(W, (flags >> 10) & 3);
+            put(W, 1, 1); // The quantizer does not change.
+            return;
+        }
+        put_ue(W, first);
+        for (var i: u32 = 0; i < 16; i++) {
+            var code = (blocks[at + CODES + i / 8] >> (i % 8 * 4)) & 15;
+            if code == 15 { put(W, 1, 1); } else { put(W, 4, code); }
+        }
+        put_ue(W, (flags >> 10) & 3);
+        put_ue(W, pattern & 255);
+    } else {
+        put_ue(W, 0); // One vector for the whole macroblock
+        var difference = unpack_vector(blocks[at + CODES]);
+        put_se(W, difference.x);
+        put_se(W, difference.y);
+        put_ue(W, pattern >> 8);
+    }
+    if (flags & 63) != 0 { put(W, 1, 1); }
+}
+
+/// The header (0), the luma DC (1), 16 luma blocks, two chroma DCs and 8 chroma blocks.
+fn put_unit(W: type, mb: u32, unit: u32): void {
+    var flags = blocks[mb * BLOCK];
+    if (flags & SKIP) != 0 { return; }
+    var base = mb * LEVELS;
+    var is_16 = (flags & INTRA_16) != 0;
+    if unit == 0 { put_header(W, mb, flags); }
+    else if unit == 1 { if is_16 { put_block(W, base + LUMA_DC, 0, 16, expected_count(mb, 0, splat2u(0)), false); } }
+    else if unit < 18 {
+        var i = unit - 2;
+        if ((flags >> (i / 4)) & 1) != 0 {
+            put_block(W, base + i * 8, is_16 ? 1 : 0, is_16 ? 15 : 16, expected_count(mb, 0, block_at(i)), count_at(mb, 0, block_at(i)) == 0);
+        }
+    } else if unit < 20 {
+        if (flags & 48) != 0 { put_block(W, base + CHROMA_DC + (unit - 18) * 2, 0, 4, -1, false); }
+    } else if (flags & 32) != 0 {
+        var i = unit - 20;
+        var p: u32_2 = {i % 2, i / 2 % 2};
+        put_block(W, base + (16 + i) * 8, 1, 15, expected_count(mb, 1 + i / 4, p), count_at(mb, 1 + i / 4, p) == 0);
+    }
+}

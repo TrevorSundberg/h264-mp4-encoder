@@ -1,0 +1,298 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The worker encoder must produce the same bytes as the synchronous one, however the work is split.
+import tower;
+import library.js;
+import library.js_async;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.frames;
+import .support.mp4;
+import .support.package;
+
+var width = 128;
+var height = 96;
+
+struct IdentityTests {
+    frames: JsValue;
+    // { data, format: "rgba" } of each frame.
+    sources: JsValue;
+    // noise(320 * 240 * 4, i + 1) for each i, made once.
+    noises: JsValue;
+}
+var identity_tests: IdentityTests = default;
+
+// What changes before frame i.
+enum Change: u8 { Nothing, DenoiseSpeeds, Everything, Bitrate }
+
+fn change(kind: Change, encoder: JsValue, i: i32): void {
+    if kind == Change.DenoiseSpeeds {
+        // The filter is off above speed 1. Turning it on in the middle of a group must not bring back old frames.
+        encoder.set_number("speed", i % 7 < 3 && i > 6 ? 2.0 : 0.0);
+    } else if kind == Change.Everything {
+        var speeds: i32[4] = {0, 2, 8, 10};
+        encoder.set_number("speed", convert(f64, speeds[i % 4]));
+        encoder.set_number("quantizationParameter", convert(f64, 20 + i % 20));
+        encoder.set_number("frameRate", i > 35 ? 15.0 : 30.0);
+    } else if kind == Change.Bitrate {
+        encoder.set_number("kbps", i > 30 ? 300.0 : (i > 10 ? 600.0 : 0.0));
+    }
+}
+
+fn sync(settings: JsValue, kind: Change, sources: JsValue): JsValue {
+    var encoder = wait(hme().call0("createH264MP4Encoder"));
+    js_global("Object").call3("assign", encoder, js_object().with("width", js_int(width)).with("height", js_int(height)), settings).must();
+    encoder.call0("initialize").must();
+    var count = sources.length();
+    for (var i: u32 = 0; i < count; i++) {
+        var source = sources.at(i);
+        change(kind, encoder, convert(i32, i));
+        encoder.call2("addFrame", source.get("data"), source.get("format")).must();
+    }
+    var file = encoder.call0("finalize").must();
+    encoder.call0("delete").must();
+    return file;
+}
+
+fn parallel(settings: JsValue, kind: Change, sources: JsValue): JsValue {
+    var options = js_object().with("width", js_int(width)).with("height", js_int(height)).assign(settings);
+    var encoder = wait(hme().call1("createH264MP4WorkerEncoder", options));
+    var count = sources.length();
+    for (var i: u32 = 0; i < count; i++) {
+        change(kind, encoder, convert(i32, i));
+        wait(encoder.call1("addFrame", sources.at(i)));
+    }
+    var file = wait(encoder.call0("finalize"));
+    encoder.call0("delete").must();
+    return file;
+}
+
+// Faster than deepEqual, and does not print megabytes when it fails.
+fn assert_same(actual: JsValue, wanted: JsValue): void {
+    assert_equal(js_global("Buffer").call2("compare", actual, wanted), js_int(0),
+        fmt("{} and {} bytes, which differ").v(actual.get("length")).v(wanted.get("length")).js());
+}
+
+var Groups: i32[4] = {1, 7, 20, 0};
+var WorkerCounts: i32[4] = {1, 2, 3, 8};
+
+// context: group index * 10 + worker index
+fn split(t: Test*): void {
+    var group = Groups[t.context / 10];
+    var workers = WorkerCounts[t.context % 10];
+    var settings = js_object().with("groupOfPictures", js_int(group));
+    assert_same(parallel(js_object().spread(settings).with("workers", js_int(workers)), Change.Nothing, identity_tests.sources),
+        sync(settings, Change.Nothing, identity_tests.sources));
+}
+
+fn group_suite(context: usize): void {
+    for (var w: usize = 0; w < 4; w++) {
+        test(fmt("{} workers").i(WorkerCounts[w]).text(), split, context * 10 + w);
+    }
+}
+
+var CaseCount: usize = 6;
+var CaseNames: u8*[6] = {"denoising", "denoising, with speeds that change", "slices", "BT.601", "speed 10", "settings that change between frames"};
+
+fn case_settings(index: usize): JsValue {
+    if index == 0 || index == 1 { return js_parse('{ temporalDenoise: true }'); }
+    if index == 2 { return js_parse('{ desiredNaluBytes: 300, quantizationParameter: 15 }'); }
+    if index == 3 { return js_parse('{ colorSpace: "bt601" }'); }
+    if index == 4 { return js_parse('{ speed: 10 }'); }
+    return js_object();
+}
+
+fn case_change(index: usize): Change {
+    if index == 1 { return Change.DenoiseSpeeds; }
+    if index == 5 { return Change.Everything; }
+    return Change.Nothing;
+}
+
+fn three_workers_case(t: Test*): void {
+    var base = js_parse('{ groupOfPictures: 7 }');
+    var settings = case_settings(t.context);
+    var kind = case_change(t.context);
+    var with_workers = js_object().spread(base).assign(settings).with("workers", js_int(3));
+    assert_same(parallel(with_workers, kind, identity_tests.sources), sync(js_object().spread(base).assign(settings), kind, identity_tests.sources));
+}
+
+fn changing_formats(t: Test*): void {
+    var base = js_parse('{ groupOfPictures: 7 }');
+    var planar = width * height * 3 / 2;
+    var sources = js_array();
+    var count = identity_tests.frames.length();
+    for (var i: u32 = 0; i < count; i++) {
+        var data = identity_tests.frames.at(i);
+        if i % 3 != 0 {
+            sources.push(js_object().with("data", data.call2("subarray", js_int(0), js_int(planar)))
+                .with("format", js_literal(i % 3 == 1 ? "i420" : "nv12")));
+        } else {
+            sources.push(js_object().with("data", data).with("format", js_literal("bgra")));
+        }
+    }
+    assert_same(parallel(js_object().spread(base).with("workers", js_int(3)), Change.Nothing, sources), sync(base, Change.Nothing, sources));
+}
+
+// The workers convert large RGB frames in batches of rows. Both the last row and the last column must be
+// repeated for chroma, and changing the pixel stride changes the batch size.
+fn odd_rgb_frames(t: Test*): void {
+    var settings = js_parse('{ width: 321, height: 241, groupOfPictures: 2, colorSpace: "bt601" }');
+    var formats: u8*[4] = {"rgba", "rgb", "bgra", "bgr"};
+    var sources = js_array();
+    for (var i: u32 = 0; i < 8; i++) {
+        var channels: usize = i % 2 == 0 ? 4 : 3;
+        var data = noise(321 * 241 * channels, i + 1);
+        sources.push(js_object().with("data", data).with("format", js_literal(formats[i % 4])));
+    }
+    var workers = js_object().spread(settings).with("workers", js_int(3));
+    assert_same(parallel(workers, Change.Nothing, sources), sync(settings, Change.Nothing, sources));
+}
+
+fn three_workers_suite(context: usize): void {
+    for (var c: usize = 0; c < CaseCount; c++) { test(CaseNames[c], three_workers_case, c); }
+    test("pixel formats that change between frames", changing_formats, 0);
+    test("odd-sized RGB frames that span several batches of rows", odd_rgb_frames, 0);
+}
+
+// Rate control learns from every frame before, which separate workers cannot see. One worker can.
+fn bitrate_one_worker(t: Test*): void {
+    assert_same(parallel(js_parse('{ groupOfPictures: 7, workers: 1 }'), Change.Bitrate, identity_tests.sources),
+        sync(js_parse('{ groupOfPictures: 7 }'), Change.Bitrate, identity_tests.sources));
+}
+
+fn bitrate_any_workers(t: Test*): void {
+    var seconds = 5;
+    var kbps = 800.0;
+    var frames = patterns(width * 2, height * 2, seconds * 30);
+    var sources = js_array();
+    var count = frames.length();
+    for (var i: u32 = 0; i < count; i++) { sources.push(js_object().with("data", frames.at(i)).with("format", js_literal("rgba"))); }
+    var worker_counts: i32[3] = {1, 2, 8};
+    for (var w = 0; w < 3; w++) {
+        var settings = js_object().with("width", js_int(width * 2)).with("height", js_int(height * 2)).with_number("kbps", kbps)
+            .with("workers", js_int(worker_counts[w]));
+        var file = parallel(settings, Change.Nothing, sources);
+        var actual = (file.get_number("length") * 8.0) / 1000.0 / convert(f64, seconds);
+        assert_ok_with(actual > kbps * 0.75 && actual < kbps * 1.25,
+            fmt("{} workers: {} instead of {} kbps").i(worker_counts[w]).fixed(actual, 0).n(kbps).js());
+    }
+}
+
+var GrainWidth = 320;
+var GrainHeight = 240;
+
+fn noise_at(i: u32): JsValue {
+    var noise_frame = identity_tests.noises.at(i);
+    if noise_frame.is_undefined() {
+        noise_frame = noise(convert(usize, GrainWidth * GrainHeight * 4), i + 1);
+        identity_tests.noises.set_at(i, noise_frame);
+    }
+    return noise_frame;
+}
+
+// frame.map((value, at) => Math.min(255, Math.max(0, value + (noiseAt(i)[at] % 5) - 2)))
+fn grain(frame: JsValue, i: u32): JsValue {
+    var size = convert(usize, frame.byte_length());
+    var pixels = alloc(u8, size);
+    defer free(pixels);
+    var grains = alloc(u8, size);
+    defer free(grains);
+    frame.read_bytes(0, pixels, size);
+    noise_at(i).read_bytes(0, grains, size);
+    for (var at: usize = 0; at < size; at++) {
+        var value = convert(i32, pixels[at]) + convert(i32, grains[at] % 5) - 2;
+        pixels[at] = convert(u8, value < 0 ? 0 : (value > 255 ? 255 : value));
+    }
+    return js_bytes(pixels, size);
+}
+
+// A short clip leaves rate control no time to learn slowly, and every worker starts from nothing.
+// context: 0 for a little grain, 1 for nothing but noise
+fn within_a_second(t: Test*): void {
+    var kbps = 2000.0;
+    var count: u32 = t.context == 0 ? 20 : 60;
+    var tolerance = t.context == 0 ? 0.05 : 0.25;
+    var frames = js_array();
+    if t.context == 0 {
+        var plain = patterns(GrainWidth, GrainHeight, convert(i32, count));
+        for (var i: u32 = 0; i < count; i++) { frames.push(grain(plain.at(i), i)); }
+    } else {
+        for (var i: u32 = 0; i < count; i++) { frames.push(noise_at(i)); }
+    }
+    var sources = js_array();
+    for (var i: u32 = 0; i < count; i++) { sources.push(js_object().with("data", frames.at(i)).with("format", js_literal("rgba"))); }
+    var speeds: i32[3] = {0, 5, 10};
+    var worker_counts: i32[2] = {0, 3};
+    for (var s = 0; s < 3; s++) {
+        for (var w = 0; w < 2; w++) {
+            var settings = js_object().with("width", js_int(GrainWidth)).with("height", js_int(GrainHeight)).with_number("kbps", kbps)
+                .with("speed", js_int(speeds[s]));
+            var workers = worker_counts[w];
+            var file = workers != 0 ? parallel(js_object().spread(settings).with("workers", js_int(workers)), Change.Nothing, sources)
+                : sync(settings, Change.Nothing, sources);
+            var actual = (file.get_number("length") * 8.0) / 1000.0 / (convert(f64, count) / 30.0);
+            var off = actual / kbps - 1.0;
+            var who = workers != 0 ? js_int(workers) : js_literal("no");
+            assert_ok_with(off < tolerance && -off < tolerance,
+                fmt("speed {}, {} workers: {} instead of {} kbps").i(speeds[s]).v(who).fixed(actual, 0).n(kbps).js());
+        }
+    }
+}
+
+fn within_a_second_suite(context: usize): void {
+    test("a little grain", within_a_second, 0);
+    test("nothing but noise", within_a_second, 1);
+}
+
+fn without_await(t: Test*): void {
+    var queues = js_parse('[undefined, 1]');
+    for (var q: u32 = 0; q < 2; q++) {
+        var options = js_object().with("width", js_int(width)).with("height", js_int(height)).with("workers", js_int(3))
+            .with("groupOfPictures", js_int(4)).with("maxQueuedFrames", queues.at(q));
+        var encoder = wait(hme().call1("createH264MP4WorkerEncoder", options));
+        var added = js_array();
+        var count = identity_tests.sources.length();
+        for (var i: u32 = 0; i < count; i++) { added.push(encoder.call1("addFrame", identity_tests.sources.at(i))); }
+        var file = wait(encoder.call0("finalize"));
+        wait(js_global("Promise").call1("all", added));
+        encoder.call0("delete").must();
+        assert_equal(video_track(file).get("samples").get("length"), js_int(50), js_undefined());
+        assert_same(file, sync(js_parse('{ groupOfPictures: 4 }'), Change.Nothing, identity_tests.sources));
+    }
+}
+
+fn buffer_overwritten(t: Test*): void {
+    var options = js_object().with("width", js_int(width)).with("height", js_int(height)).with("workers", js_int(2));
+    var encoder = wait(hme().call1("createH264MP4WorkerEncoder", options));
+    var buffer = js_new1("Uint8Array", js_int(width * height * 4));
+    var added = js_array();
+    var count = identity_tests.frames.length();
+    for (var i: u32 = 0; i < count; i++) {
+        buffer.call1("set", identity_tests.frames.at(i)).must();
+        var promise = encoder.call1("addFrame", js_object().with("data", buffer).with("format", js_literal("rgba")));
+        buffer.call1("fill", js_int(0)).must();
+        added.push(promise);
+    }
+    wait(js_global("Promise").call1("all", added));
+    assert_same(wait(encoder.call0("finalize")), sync(js_object(), Change.Nothing, identity_tests.sources));
+    encoder.call0("delete").must();
+}
+
+fn register(): void {
+    package_open();
+    identity_tests.frames = patterns(width, height, 50).keep();
+    var sources = js_array();
+    for (var i: u32 = 0; i < 50; i++) { sources.push(js_object().with("data", identity_tests.frames.at(i)).with("format", js_literal("rgba"))); }
+    identity_tests.sources = sources.keep();
+    identity_tests.noises = js_array().keep();
+    for (var g: usize = 0; g < 4; g++) { describe(fmt("groups of {}").i(Groups[g]).text(), group_suite, g); }
+    describe("3 workers, groups of 7", three_workers_suite, 0);
+    test("a target bitrate is identical with 1 worker", bitrate_one_worker, 0);
+    test("a target bitrate is met with any number of workers", bitrate_any_workers, 0);
+    describe("a target bitrate is met within a second", within_a_second_suite, 0);
+    test("addFrame without await keeps the order", without_await, 0);
+    test("the caller may overwrite its buffer as soon as addFrame returns", buffer_overwritten, 0);
+}
+
+export fn test_main(host: u32): u32 { return run_test_file(host, register); }

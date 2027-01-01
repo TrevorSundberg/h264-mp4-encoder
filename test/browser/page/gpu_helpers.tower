@@ -1,0 +1,171 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import library.js_async;
+import library.bytes;
+import library.bytes_types;
+import library.js.values;
+import helpers;
+
+// Runs in the page: the helpers of page/gpu_page.tower that other tests use too.
+
+// The smallest size that is converted on the GPU.
+var GpuWidth: i32 = 640;
+var GpuHeight: i32 = 360;
+
+struct Matrix { y: i32[3]; u: i32[3]; v: i32[3]; }
+fn matrix_of(color_space: u8*): Matrix {
+    if color_space == "bt601" { return {y: {8414, 16520, 3208}, u: {-4857, -9535, 14392}, v: {14392, -12052, -2340}}; }
+    return {y: {5983, 20127, 2032}, u: {-3298, -11094, 14392}, v: {14392, -13072, -1320}};
+}
+
+// The I420 that the library must make of these RGBA pixels, by the same integer arithmetic. The last column or
+// row of an odd size counts twice. `out` holds width * height + 2 * ceil(width / 2) * ceil(height / 2) bytes.
+fn to_yuv_into(pixels: u8*, width: i32, height: i32, color_space: u8*, out: u8*): void {
+    var m = matrix_of(color_space);
+    var count = width * height;
+    for (var i = 0; i < count; i++) {
+        var at = convert(usize, i * 4);
+        var luma = convert(i32, pixels[at]) * m.y[0] + convert(i32, pixels[at + 1]) * m.y[1] + convert(i32, pixels[at + 2]) * m.y[2];
+        out[i] = convert(u8, ((luma + (16 << 15) + (1 << 14)) >> 15) & 255);
+    }
+    var next = convert(usize, count);
+    for (var plane = 0; plane < 2; plane++) {
+        var row = plane == 0 ? &m.u[0] : &m.v[0];
+        for (var line = 0; line < height; line += 2) {
+            for (var x = 0; x < width; x += 2) {
+                var sum = (128 << 17) + (1 << 16);
+                var right = x + 1 < width ? 1 : 0;
+                var below = line + 1 < height ? width : 0;
+                var offsets: i32[4] = {0, right, below, below + right};
+                for (var k = 0; k < 4; k++) {
+                    var at = convert(usize, (line * width + x + offsets[k]) * 4);
+                    sum += convert(i32, pixels[at]) * row[0] + convert(i32, pixels[at + 1]) * row[1] + convert(i32, pixels[at + 2]) * row[2];
+                }
+                out[next] = convert(u8, (sum >> 17) & 255);
+                next++;
+            }
+        }
+    }
+}
+
+fn yuv_length(width: i32, height: i32): usize {
+    return convert(usize, width * height + 2 * ((width + 1) / 2) * ((height + 1) / 2));
+}
+
+// The same as a Uint8Array.
+fn to_yuv(pixels: JsValue, width: i32, height: i32, color_space: u8*): JsValue {
+    var source: ByteBuffer = default;
+    defer bytes_dispose(&source);
+    pixels.bytes_into(&source);
+    var length = yuv_length(width, height);
+    var out = alloc(u8, length);
+    defer free(out);
+    to_yuv_into(source.data, width, height, color_space, out);
+    return js_typed_copy(JsArray.Uint8, out, length);
+}
+
+// Numbers from 0 to 1 that are the same every time.
+struct Random { state: i32; }
+fn create_random(seed: i32): Random { return {state: seed + 1}; }
+fn Random_next(random: Random*): f64 {
+    random.state = (random.state * 1103515245 + 12345) & 2147483647;   // Math.imul, & 0x7fffffff
+    return convert(f64, random.state >> 8) / 8388607.0;                  // / 0x7fffff
+}
+// Math.floor(random() * scale) for a scale of zero or more.
+fn Random_below(random: Random*, scale: i32): i32 { return convert(i32, random.next() * convert(f64, scale)); }
+
+// Covers a canvas of any type with rectangles of random colors, whose edges fall on odd pixels too.
+fn paint_noise(context: JsValue, i: i32): void {
+    var canvas = context.get("canvas");
+    var width = canvas.get_i32("width");
+    var height = canvas.get_i32("height");
+    var random = create_random(i);
+    var is_2d = context.has("fillRect");
+    var scope = js_scope_open();
+    for (var k = 0; k < 600; k++) {
+        var box: i32[4] = {random.below(width), random.below(height), 1 + random.below(40), 1 + random.below(30)};
+        var color: i32[3] = {random.below(256), random.below(256), random.below(256)};
+        if k == 0 { box = {0, 0, width, height}; }
+        var corner: JsValue[4] = {js_int(box[0]), js_int(box[1]), js_int(box[2]), js_int(box[3])};
+        if is_2d {
+            context.set("fillStyle", rgb_text(color[0], color[1], color[2]));
+            context.call("fillRect", &corner[0], 4).must();
+        } else {
+            context.call1("enable", context.get("SCISSOR_TEST")).must();
+            context.call("scissor", &corner[0], 4).must();
+            var clear: JsValue[4] = {
+                js_number(convert(f64, color[0]) / 255.0), js_number(convert(f64, color[1]) / 255.0),
+                js_number(convert(f64, color[2]) / 255.0), js_int(1),
+            };
+            context.call("clearColor", &clear[0], 4).must();
+            context.call1("clear", context.get("COLOR_BUFFER_BIT")).must();
+        }
+    }
+    scope.close();
+}
+
+// The pixels of a canvas on a black background, without any help from the GPU.
+fn on_black(canvas: JsValue): JsValue {
+    var width = canvas.get_i32("width");
+    var height = canvas.get_i32("height");
+    var canvas2d = create_canvas("dom", width, height);
+    var context = canvas2d.call2("getContext", js_literal("2d"), js_parse('{"willReadFrequently": true, "alpha": false}')).must();
+    context.call3("drawImage", canvas, js_int(0), js_int(0)).must();
+    var corner: JsValue[4] = {js_int(0), js_int(0), js_int(width), js_int(height)};
+    return context.call("getImageData", &corner[0], 4).must().get("data");
+}
+
+// Replaces a method of a class until restored: the replacement is a Proxy of the original method whose
+// apply trap calls `handler(context, [original, this, arguments])`, so the handler sees `this`, which
+// a function made from a Tower callback does not.
+struct Replaced { prototype: JsValue; name: JsValue; original: JsValue; restored: bool; }
+
+fn replace_method(prototype: JsValue, name: JsValue, handler: function(JsValue, usize, JsValue), context: usize): Replaced* {
+    var replaced = alloc(Replaced, 1);
+    *replaced = default;
+    replaced.prototype = prototype.dup().keep();
+    replaced.name = name.dup().keep();
+    replaced.original = prototype.get_key(name).dup().keep();
+    var traps = js_object();
+    traps.set("apply", js_function_arguments(handler, context));
+    prototype.set_key(name, js_new2("Proxy", replaced.original, traps).must());
+    return replaced;
+}
+
+fn Replaced_restore(replaced: Replaced*): void {
+    if replaced.restored { return; }
+    replaced.restored = true;
+    replaced.prototype.set_key(replaced.name, replaced.original);
+    replaced.prototype.release();
+    replaced.name.release();
+    replaced.original.release();
+}
+
+// Reflect.apply(original, this, arguments) for the [original, this, arguments] of an apply trap.
+fn apply_original(trap: JsValue): JsValue {
+    var parts: JsValue[3] = {trap.at(0), trap.at(1), trap.at(2)};
+    return js_global("Reflect").call("apply", &parts[0], 3);
+}
+
+// Counts the calls of a method until counter_end(), which restores it and returns the count.
+struct Counter { replaced: Replaced*; calls: i32; }
+
+fn count_graphics_call(context: usize, trap: JsValue): JsValue {
+    var counter = bits(Counter*, context);
+    counter.calls++;
+    return apply_original(trap);
+}
+
+fn count(prototype: JsValue, name: u8*): Counter* {
+    var counter = alloc(Counter, 1);
+    *counter = default;
+    counter.replaced = replace_method(prototype, js_text(name), count_graphics_call, bits(usize, counter));
+    return counter;
+}
+
+fn Counter_end(counter: Counter*): i32 {
+    counter.replaced.restore();
+    return counter.calls;
+}

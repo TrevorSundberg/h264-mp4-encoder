@@ -1,0 +1,339 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Makes the H.264 of a browser's encoder fit our files. Browsers disagree about what they put in a stream: some leave
+// the colors unlabeled, and some repeat headers in every frame.
+//
+// Fields are JavaScript numbers (f64), also where the input is damaged or hostile: values beyond 2^53 are rounded to
+// the nearest double, as parseInt of their binary digits rounds them.
+import tower;
+import library.js;
+import library.bytes;
+import library.bytes_types;
+import js_helpers;
+import native;
+import .module.hme;
+
+// Profiles whose SPS has the fields for chroma format, bit depth and scaling matrices.
+fn is_high_profile(profile: f64): bool {
+    return profile == 100.0 || profile == 110.0 || profile == 122.0 || profile == 244.0 || profile == 44.0
+        || profile == 83.0 || profile == 86.0 || profile == 118.0 || profile == 128.0 || profile == 138.0
+        || profile == 139.0 || profile == 134.0 || profile == 135.0;
+}
+
+// 2^exponent as a JavaScript number: exact, or Infinity beyond the largest double.
+fn power_of_two(exponent: usize): f64 {
+    if exponent > 1023 { return js_infinity(); }
+    return bits(f64, convert(u64, exponent + 1023) << 52);
+}
+
+// The bits of an SPS without its emulation prevention bytes. Any read beyond the end marks the SPS as damaged; later
+// reads return 0, and the caller reports the damage before anything else.
+struct SpsReader {
+    bytes: u8*;
+    count: usize;
+    at: usize;
+    damaged: bool;
+}
+
+fn SpsReader_bit(reader: SpsReader*, index: usize): u32 {
+    return (convert(u32, reader.bytes[index >> 3]) >> convert(u32, 7 - (index & 7))) & 1;
+}
+
+// parseInt(bits.slice(start, start + size), 2): the value of the bits, rounded to the nearest double.
+fn SpsReader_value(reader: SpsReader*, start: usize, size: usize): f64 {
+    var first = start;
+    var end = start + size;
+    while first < end && reader.bit(first) == 0 { first++; }
+    var length = end - first;
+    if length == 0 { return 0.0; }
+    var top: u64 = 0;
+    var taken = length < 64 ? length : 64;
+    for (var i: usize = 0; i < taken; i++) { top = (top << 1) | convert(u64, reader.bit(first + i)); }
+    if length <= 64 { return convert(f64, top); }
+    // Below the 64 leading bits, any 1 only decides ties: it acts as a sticky bit.
+    for (var i: usize = first + 64; i < end; i++) {
+        if reader.bit(i) != 0 {
+            top |= 1;
+            break;
+        }
+    }
+    return convert(f64, top) * power_of_two(length - 64);
+}
+
+fn SpsReader_read(reader: SpsReader*, size: usize): f64 {
+    if reader.damaged { return 0.0; }
+    if reader.at + size > reader.count {
+        reader.damaged = true;
+        return 0.0;
+    }
+    if size == 0 { return 0.0; }
+    var value = reader.value(reader.at, size);
+    reader.at += size;
+    return value;
+}
+
+// An unsigned Exp-Golomb code.
+fn SpsReader_golomb(reader: SpsReader*): f64 {
+    var zeros: usize = 0;
+    while !reader.damaged && reader.read(1) == 0.0 { zeros++; }
+    if reader.damaged { return 0.0; }
+    return power_of_two(zeros) - 1.0 + reader.read(zeros);
+}
+
+fn SpsReader_skip_golombs(reader: SpsReader*, count: usize): void {
+    for (var i: usize = 0; i < count; i++) { reader.golomb(); }
+}
+
+// A signed Exp-Golomb code: `code % 2 ? (code + 1) / 2 : -code / 2`.
+fn SpsReader_signed(reader: SpsReader*): f64 {
+    var code = reader.golomb();
+    var odd = js_remainder_integer(code, 2);
+    if odd != 0.0 && odd == odd { return (code + 1.0) / 2.0; }
+    return -code / 2.0;
+}
+
+// The bits of the new SPS, as bytes of 0 and 1.
+struct BitText {
+    bits: ByteBuffer;
+    failed: bool;
+}
+
+fn BitText_add(text: BitText*, literal: u8*): void {
+    var length: usize = 0;
+    while literal[length] != 0 { length++; }
+    if !bytes_append(&text.bits, literal, length) { text.failed = true; }
+}
+
+// value.toString(2).padStart(size, "0") for a small value.
+fn BitText_add_fixed(text: BitText*, value: u32, size: u32): void {
+    for (var i: u32 = 0; i < size; i++) {
+        if !bytes_push(&text.bits, ((value >> (size - 1 - i)) & 1) != 0 ? b'1' : b'0') { text.failed = true; }
+    }
+}
+
+// An unsigned Exp-Golomb code: "0".repeat(Math.floor(Math.log2(value + 1))) + (value + 1).toString(2). JavaScript
+// itself computes it, so that huge values are exact and Infinity gets the RangeError of repeat.
+fn BitText_add_golomb(text: BitText*, value: f64): JsValue {
+    var plus_one = js_number(value + 1.0);
+    var logarithm = js_global("Math").call1("log2", plus_one).number();
+    var zeros = js_literal("0").call1("repeat", js_number(js_floor(logarithm)));
+    if zeros.failed() { return zeros; }
+    if !zeros.utf8(&text.bits) || !plus_one.call1("toString", js_int(2)).utf8(&text.bits) {
+        return js_pending() ? js_failed() : out_of_memory();
+    }
+    return js_undefined();
+}
+
+fn damaged_sps(): JsValue {
+    return js_throw_error(JsErrorKind.Error, "The browser's encoder returned a damaged SPS");
+}
+
+// Replaces the optional part of an SPS (the VUI) with one that says how the frames were converted and
+// that they are stored in the order in which they are shown. Fails if the size is not right, or if the
+// encoder says that the order may be another. x264 does that long before it reorders. `matrix` is a
+// Matrix of hme.tower. The labeled SPS is appended to `out`.
+fn avc_label_sps(sps: u8*, length: usize, width: u32, height: u32, matrix: u32, out: ByteBuffer*): JsValue {
+    // Drop the 3 that separates two zeros from a small byte, which is not part of the data.
+    var clean = alloc(u8, length + 1);
+    if clean == null { return out_of_memory(); }
+    defer free(clean);
+    var clean_length: usize = 0;
+    for (var i: usize = 0; i < length; i++) {
+        if !(sps[i] == 3 && i > 1 && sps[i - 1] == 0 && sps[i - 2] == 0) {
+            clean[clean_length] = sps[i];
+            clean_length++;
+        }
+    }
+    var reader: SpsReader = {bytes: clean, count: clean_length * 8, at: 8, damaged: false};
+    var profile = reader.read(8);
+    reader.read(16); // Constraints and level.
+    reader.golomb(); // The number of this SPS.
+    var chroma = 1.0;
+    if is_high_profile(profile) {
+        chroma = reader.golomb();
+        if chroma == 3.0 { reader.read(1); }
+        reader.skip_golombs(2); // Bit depths.
+        reader.read(1);
+        if reader.read(1) != 0.0 {
+            var lists = chroma == 3.0 ? 12 : 8;
+            for (var list = 0; list < lists && !reader.damaged; list++) {
+                if reader.read(1) == 0.0 { continue; }
+                var last = 8.0;
+                var next = 8.0;
+                var entries = list < 6 ? 16 : 64;
+                for (var i = 0; i < entries && !reader.damaged; i++) {
+                    if next != 0.0 && next == next { next = js_remainder_integer(last + reader.signed() + 256.0, 256); }
+                    if next != 0.0 && next == next { last = next; }
+                }
+            }
+        }
+    }
+    reader.golomb(); // Size of frame numbers.
+    var order = reader.golomb();
+    if order == 0.0 { reader.golomb(); }
+    if order == 1.0 {
+        reader.read(1);
+        reader.signed();
+        reader.signed();
+        for (var count = reader.golomb(); count > 0.0 && !reader.damaged; count -= 1.0) { reader.signed(); }
+    }
+    var references = reader.golomb();
+    reader.read(1);
+    var columns = reader.golomb() + 1.0;
+    var rows = reader.golomb() + 1.0;
+    var progressive = reader.read(1);
+    if progressive == 0.0 { reader.read(1); }
+    reader.read(1);
+    var left = 0.0;
+    var right = 0.0;
+    var top = 0.0;
+    var bottom = 0.0;
+    if reader.read(1) != 0.0 {
+        left = reader.golomb();
+        right = reader.golomb();
+        top = reader.golomb();
+        bottom = reader.golomb();
+    }
+    var coded_width = columns * 16.0 - (left + right) * 2.0;
+    var coded_height = (rows * 16.0 - (top + bottom) * 2.0) * (2.0 - progressive);
+    if reader.damaged { return damaged_sps(); }
+    if chroma != 1.0 { return js_throw_error(JsErrorKind.Error, "The browser's encoder did not return 4:2:0 video"); }
+    if coded_width != convert(f64, width) || coded_height != convert(f64, height) {
+        var message: Text = default;
+        defer message.dispose();
+        message.add("The browser's encoder returned ");
+        message.add_number(coded_width);
+        message.add("x");
+        message.add_number(coded_height);
+        message.add(" instead of ");
+        message.add_integer(convert(i64, width));
+        message.add("x");
+        message.add_integer(convert(i64, height));
+        return js_throw(message.error(JsErrorKind.Error));
+    }
+    var end = reader.at;
+    if reader.read(1) != 0.0 {
+        // The VUI. Only its last part matters: how many frames may be reordered.
+        if reader.read(1) != 0.0 && reader.read(8) == 255.0 { reader.read(32); } // Aspect ratio.
+        if reader.read(1) != 0.0 { reader.read(1); } // Overscan.
+        if reader.read(1) != 0.0 && (js_to_int32(reader.read(5)) & 1) != 0 { reader.read(24); } // Video signal type.
+        if reader.read(1) != 0.0 { reader.skip_golombs(2); } // Chroma location.
+        if reader.read(1) != 0.0 { reader.read(65); } // Timing.
+        var has_buffers = false;
+        for (var model = 0; model < 2 && !reader.damaged; model++) {
+            if reader.read(1) == 0.0 { continue; }
+            has_buffers = true;
+            var count = reader.golomb() + 1.0;
+            reader.read(8);
+            for (var i = 0.0; i < count && !reader.damaged; i += 1.0) {
+                reader.skip_golombs(2);
+                reader.read(1);
+            }
+            reader.read(20);
+        }
+        reader.read(has_buffers ? 2 : 1); // Low delay, and picture structure.
+        if reader.read(1) != 0.0 {
+            reader.read(1);
+            reader.skip_golombs(4); // Limits on sizes and vectors.
+            var reordered = reader.golomb();
+            if reader.damaged { return damaged_sps(); }
+            if reordered != 0.0 { return js_throw_error(JsErrorKind.Error, "The browser's encoder may reorder frames"); }
+        }
+    }
+    if reader.damaged { return damaged_sps(); }
+
+    var text: BitText = default;
+    defer bytes_dispose(&text.bits);
+    for (var i: usize = 0; i < end; i++) {
+        if !bytes_push(&text.bits, reader.bit(i) != 0 ? b'1' : b'0') { text.failed = true; }
+    }
+    text.add("1"); // There is a VUI. It has no aspect ratio (0) and no overscan (0), but
+    text.add("001"); // a video signal type:
+    text.add("10101"); // unspecified format, limited range, and a description of the colors, which are
+    text.add_fixed(1, 8); // the same as in the colr box.
+    text.add_fixed(13, 8);
+    text.add_fixed(matrix == Matrix.Bt601 ? 6 : 1, 8);
+    text.add("00000"); // No chroma location, timing, two kinds of buffer models, or picture structure.
+    text.add("11"); // Restrictions: motion vectors may point outside of the picture, there are
+    text.add("1"); // no limits on sizes and vectors (golomb(0) + golomb(0) + golomb(15) + golomb(15)),
+    text.add("1");
+    text.add("000010000");
+    text.add("000010000");
+    text.add("1"); // and no frame is reordered (golomb(0) + golomb(references)).
+    var added = text.add_golomb(references);
+    if added.failed() { return added; }
+    text.add("1"); // The end, which is padded with zeros.
+    if text.failed { return out_of_memory(); }
+
+    var start = out.length;
+    if !bytes_push(out, sps[0]) { return out_of_memory(); }
+    for (var i: usize = 8; i < text.bits.length; i += 8) {
+        var byte: u32 = 0;
+        for (var bit: usize = 0; bit < 8; bit++) {
+            var digit = i + bit < text.bits.length && text.bits.data[i + bit] == b'1' ? 1 : 0;
+            byte = (byte << 1) | convert(u32, digit);
+        }
+        var written = out.length - start;
+        if byte < 4 && written > 1 && out.data[out.length - 1] == 0 && out.data[out.length - 2] == 0 {
+            if !bytes_push(out, 3) { return out_of_memory(); }
+        }
+        if !bytes_push(out, convert(u8, byte)) { return out_of_memory(); }
+    }
+    return js_undefined();
+}
+
+// The parameter sets in the `description` (an avcC record) of a WebCodecs decoderConfig, appended to
+// `sps` and `pps`.
+fn avc_read_description(description: u8*, length: usize, sps: ByteBuffer*, pps: ByteBuffer*): JsValue {
+    // Out of range, JavaScript reads undefined, which is 0 in the bit operations used here.
+    var found: usize = 0;
+    var is_valid = length > 0 && description[0] == 1 && length > 4 && (description[4] & 3) == 3;
+    var at: usize = 5;
+    for (var list = 0; is_valid && list < 2; list++) {
+        var count: u32 = at < length ? convert(u32, description[at]) & (list != 0 ? 255 : 31) : 0;
+        at++;
+        if count != 1 { break; }
+        var high: u32 = at < length ? convert(u32, description[at]) : 0;
+        var low: u32 = at + 1 < length ? convert(u32, description[at + 1]) : 0;
+        var size = convert(usize, (high << 8) | low);
+        var first = at + 2;
+        at += 2 + size;
+        var available = first < length ? (at < length ? at : length) - first : 0;
+        if size != 0 && available == size {
+            if !bytes_append(found == 0 ? sps : pps, description + first, size) { return out_of_memory(); }
+            found++;
+        }
+    }
+    if found != 2 { return js_throw_error(JsErrorKind.Error, "The browser's encoder returned an unusable description"); }
+    return js_undefined();
+}
+
+// Keeps only the slices of a length-prefixed access unit. Parameter sets belong into the header of the
+// file; the rest is optional and partly refers to what avc_label_sps removes. The slices are appended to
+// `out`.
+fn avc_keep_slices(unit: u8*, length: usize, out: ByteBuffer*, is_key: bool*): JsValue {
+    var start = out.length;
+    *is_key = false;
+    var at: u64 = 0;
+    var total = convert(u64, length);
+    while at < total {
+        var size: u64 = 0;
+        if at + 4 < total {
+            var p = unit + convert(usize, at);
+            size = (convert(u64, p[0]) << 24) | (convert(u64, p[1]) << 16) | (convert(u64, p[2]) << 8) | convert(u64, p[3]);
+        }
+        var end = at + 4 + size;
+        if end > total || end == at + 4 {
+            out.length = start;
+            return js_throw_error(JsErrorKind.Error, "The browser's encoder returned a damaged frame");
+        }
+        var type = unit[convert(usize, at + 4)] & 31;
+        if type >= 1 && type <= 5 {
+            if !bytes_append(out, unit + convert(usize, at), convert(usize, end - at)) { return out_of_memory(); }
+        }
+        if type == 5 { *is_key = true; }
+        at = end;
+    }
+    if out.length == start { return js_throw_error(JsErrorKind.Error, "The browser's encoder returned an empty frame"); }
+    return js_undefined();
+}

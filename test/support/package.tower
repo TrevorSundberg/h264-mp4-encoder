@@ -1,0 +1,120 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import library.js.node;
+import library.js_async;
+import library.js.values;
+import library.js.testing;
+
+// The launcher is generated in this repository's build/test directory.
+fn test_checkout(): JsValue { return test_build_path("../.."); }
+fn tests_root(): JsValue { return js_path_join(test_checkout(), js_literal("test")); }
+
+// The package under test: a copy of exactly the files that npm would publish,
+// installed in the node_modules of an empty project, which a consumer module
+// inside that project imports and requires through the package's own
+// "exports" (the consumer is JavaScript because Node resolves a package name
+// only from a module that lies in the project).
+
+var PackageName: u8* = "h264-mp4-encoder";
+var PackageConsumer: u8* = "import { createRequire } from \"node:module\";\nexport const load = name => import(name);\nexport const require = createRequire(import.meta.url);\nexport const resolve = name => import.meta.resolve(name);\n";
+
+struct PackageState {
+    opened: bool;
+    has_repository: bool;
+    repository: JsValue;
+    project: JsValue;
+    root: JsValue;
+    consumer: JsValue;
+    hme: JsValue;
+}
+
+var package_state: PackageState = default;
+
+// The repository of the package (with dist/, src/ and build/): HME_PACKAGE, or
+// the checkout that holds these tests.
+fn repository(): JsValue {
+    if !package_state.has_repository {
+        var path = js_node_builtin("node:path");
+        var chosen = js_process_env("HME_PACKAGE");
+        if chosen.is_string() {
+            package_state.repository = path.call1("resolve", chosen).keep();
+        } else {
+            package_state.repository = test_checkout().keep();
+        }
+        package_state.has_repository = true;
+    }
+    return package_state.repository;
+}
+
+// Copies the published files of `repository_directory` into a new project; its directory.
+fn create_snapshot(repository_directory: JsValue): JsValue {
+    var fs = js_node_builtin("node:fs");
+    var path = js_node_builtin("node:path");
+    var index = path.call3("join", repository_directory, js_literal("dist"), js_literal("index.mjs"));
+    if !fs.call1("existsSync", index).truthy() {
+        js_throw_error(JsErrorKind.Error, "There is no dist directory. Run `npm run build` first.");
+        js_rethrow();
+    }
+    var options = js_parse('{ encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }').with("cwd", repository_directory);
+    var listing = js_node_builtin("node:child_process").call2("execSync", js_literal("npm pack --dry-run --json --ignore-scripts"), options).must();
+    var files = js_global("JSON").call1("parse", listing).must().at(0).get("files");
+    var project = fs.call1("mkdtempSync", js_path_join(js_node_builtin("node:os").call0("tmpdir"), js_literal("hme-test-"))).must();
+    var count = files.length();
+    var recursive = js_parse('{ recursive: true }');
+    for (var i: u32 = 0; i < count; i++) {
+        var scope = js_scope_open();
+        var file = files.at(i).get("path");
+        var target = path.call4("join", project, js_literal("node_modules"), js_literal(PackageName), file);
+        fs.call2("mkdirSync", path.call1("dirname", target), recursive).must();
+        fs.call2("copyFileSync", js_path_join(repository_directory, file), target).must();
+        scope.close();
+    }
+    fs.call2("writeFileSync", js_path_join(project, js_literal("package.json")), js_literal("{ \"private\": true }\n")).must();
+    fs.call2("writeFileSync", js_path_join(project, js_literal("consumer.mjs")), js_literal(PackageConsumer)).must();
+    return project;
+}
+
+// The snapshot of the runner (HME_SNAPSHOT), or one of this file's own,
+// removed when the process exits; then the consumer and the ES module. In a
+// test file's register(), which may wait.
+fn package_open(): void {
+    if package_state.opened { return; }
+    var path = js_node_builtin("node:path");
+    var snapshot = js_process_env("HME_SNAPSHOT");
+    var project = js_undefined();
+    if snapshot.is_string() {
+        project = snapshot;
+    } else {
+        project = create_snapshot(repository());
+        js_global("process").call2("on", js_literal("exit"), js_function(package_remove, 0));
+    }
+    package_state.project = project.dup().keep();
+    package_state.root = path.call3("join", project, js_literal("node_modules"), js_literal(PackageName)).keep();
+    var consumer = js_node_builtin("node:url").call1("pathToFileURL", js_path_join(project, js_literal("consumer.mjs"))).get("href");
+    package_state.consumer = wait(test_import(consumer)).keep();
+    package_state.hme = wait(package_state.consumer.call1("load", js_literal(PackageName))).keep();
+    package_state.opened = true;
+}
+
+fn package_remove(context: usize, unused: JsValue): JsValue {
+    js_node_builtin("node:fs").call2("rmSync", package_state.project, js_parse('{ recursive: true, force: true }'));
+    return js_undefined();
+}
+
+// The ES module of the package, which most tests use (HME).
+fn hme(): JsValue { return package_state.hme; }
+// import(name) from inside the project: a promise for the module.
+fn package_load(name: JsValue): JsValue { return package_state.consumer.call1("load", name); }
+// require(name) from inside the project.
+fn package_require(name: JsValue): JsValue { return package_state.consumer.get("require").invoke1(name); }
+// The URL that import.meta.resolve(name) gives inside the project.
+fn package_resolve(name: JsValue): JsValue { return package_state.consumer.call1("resolve", name); }
+// node_modules/h264-mp4-encoder in the project, and the project itself.
+fn package_root(): JsValue { return package_state.root; }
+fn package_project(): JsValue { return package_state.project; }
+// require.resolve(name) from inside the project: a path.
+fn package_require_resolve(name: u8*): JsValue {
+    return package_state.consumer.get("require").call1("resolve", js_text(name));
+}

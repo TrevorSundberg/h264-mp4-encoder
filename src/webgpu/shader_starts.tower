@@ -1,0 +1,9 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// starts: where the bits of each macroblock start.
+import tower;
+import library.graphics.shader_modules;
+import shader_scan;
+
+[compute(256, 1, 1)]
+fn starts(invocation: ComputeInvocation): void { scan(StartsScan, invocation.local_index); }

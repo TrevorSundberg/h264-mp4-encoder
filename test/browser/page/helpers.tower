@@ -1,0 +1,340 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import {sleep, settle} from library.js.testing;
+import library.js_async;
+import library.base64;
+import library.bytes;
+import library.bytes_types;
+import library.js.values;
+
+// Runs in the page. A scene of flat rectangles can be drawn exactly by every kind of canvas and
+// also computed, so files made from any source can be compared byte for byte.
+
+struct Scene { width: i32; height: i32; frames: i32; }
+// Tests may change the size before they use anything else in here.
+var scene: Scene = {width: 320, height: 180, frames: 8};
+
+// What JavaScript code in the page cannot do without help: import().
+struct PageServices { load: JsValue; }
+var services: PageServices = default;
+
+fn page_import(specifier: JsValue): JsValue {
+    return js_await(services.load.invoke1(specifier)).must();
+}
+
+// Classic workers created from a Blob need an absolute URL for the loader.
+// A drawing worker runs only the page function. The GPU test installs its
+// overrides there and then imports the encoder's worker script.
+fn page_worker_source(entry: u8*, argument: JsValue, script: JsValue): JsValue {
+    var origin = js_global("location").get("origin");
+    var loader = fmt("{}/page/tower-worker.js").v(origin).js();
+    var input = argument.is_undefined() ? js_literal("undefined") : js_json(argument);
+    var start = script.is_undefined() ? js_literal("() => {}") : fmt("() => importScripts({})").j(script).js();
+    return fmt("importScripts({}); towerWorker({}, {}, {}, {});").j(loader).j(origin).j(js_text(entry)).v(input).v(start).js();
+}
+
+// [x, y, width, height, [r, g, b]] with the origin at the top left.
+struct Rectangle { x: i32; y: i32; width: i32; height: i32; red: i32; green: i32; blue: i32; }
+var RectangleCount: usize = 8;
+
+fn rectangles(i: i32, out: Rectangle*): void {
+    out[0] = {x: 0, y: 0, width: scene.width, height: scene.height, red: 20, green: 40, blue: 60};
+    out[1] = {x: 0, y: 0, width: 80, height: 60, red: 228, green: 62, blue: 62};   // 0xe4, 0x3e, 0x3e
+    out[2] = {x: 80, y: 0, width: 80, height: 60, red: 0, green: 255, blue: 0};
+    out[3] = {x: 160, y: 0, width: 80, height: 60, red: 0, green: 0, blue: 255};
+    out[4] = {x: 240, y: 0, width: 80, height: 60, red: 255, green: 255, blue: 0};
+    out[5] = {x: 10 + i * 20, y: 70 + i * 6, width: 64, height: 48, red: 255, green: 255 - i * 20, blue: i * 30};
+    // Unlike what is next to them, as these are repeated if the size is odd.
+    out[6] = {x: scene.width - 1, y: 0, width: 1, height: scene.height, red: i * 30, green: 220, blue: 90};
+    out[7] = {x: 0, y: scene.height - 1, width: scene.width, height: 1, red: 240, green: 90, blue: 255 - i * 30};
+}
+
+// The byte JavaScript stores for a number in a Uint8Array (modulo 256).
+fn wrap_byte(value: i32): u8 { return convert(u8, value & 255); }
+
+// The scene as raw RGBA in linear memory: width * height * 4 bytes, owned by the caller.
+fn expected_pixels(i: i32): u8* {
+    var width = scene.width;
+    var count = convert(usize, width * scene.height);
+    var pixels = alloc(u32, count);
+    var boxes: Rectangle[8] = default;
+    rectangles(i, &boxes[0]);
+    for (var k: usize = 0; k < RectangleCount; k++) {
+        var box = boxes[k];
+        var bytes: u8[4] = {wrap_byte(box.red), wrap_byte(box.green), wrap_byte(box.blue), 255};
+        var pixel = *bits(u32*, &bytes[0]);
+        // Uint32Array.prototype.fill clamps its range to the array, not to the row.
+        for (var y = box.y; y < box.y + box.height; y++) {
+            var start = convert(i64, y) * width + box.x;
+            var end = start + box.width;
+            if start < 0 { start = 0; }
+            if end > convert(i64, count) { end = convert(i64, count); }
+            for (var at = start; at < end; at++) { pixels[convert(usize, at)] = pixel; }
+        }
+    }
+    return bits(u8*, pixels);
+}
+
+// The scene as raw RGBA: a Uint8ClampedArray.
+fn expected_rgba(i: i32): JsValue {
+    var pixels = expected_pixels(i);
+    defer free(pixels);
+    return js_typed_copy(JsArray.Uint8Clamped, pixels, convert(usize, scene.width * scene.height * 4));
+}
+
+// `rgb(r,g,b)`, as JavaScript writes `rgb(${color})`.
+fn rgb_text(red: i32, green: i32, blue: i32): JsValue {
+    return fmt("rgb({},{},{})").i(red).i(green).i(blue).js();
+}
+
+fn paint_2d(context: JsValue, i: i32): void {
+    var boxes: Rectangle[8] = default;
+    rectangles(i, &boxes[0]);
+    for (var k: usize = 0; k < RectangleCount; k++) {
+        var box = boxes[k];
+        context.set("fillStyle", rgb_text(box.red, box.green, box.blue));
+        var corner: JsValue[4] = {js_int(box.x), js_int(box.y), js_int(box.width), js_int(box.height)};
+        context.call("fillRect", &corner[0], 4).must();
+    }
+}
+
+fn paint_webgl(gl: JsValue, i: i32): void {
+    gl.call1("enable", gl.get("SCISSOR_TEST")).must();
+    var boxes: Rectangle[8] = default;
+    rectangles(i, &boxes[0]);
+    for (var k: usize = 0; k < RectangleCount; k++) {
+        var box = boxes[k];
+        var corner: JsValue[4] = {js_int(box.x), js_int(scene.height - box.y - box.height), js_int(box.width), js_int(box.height)};
+        gl.call("scissor", &corner[0], 4).must();
+        var color: JsValue[4] = {
+            js_number(convert(f64, box.red) / 255.0), js_number(convert(f64, box.green) / 255.0),
+            js_number(convert(f64, box.blue) / 255.0), js_int(1),
+        };
+        gl.call("clearColor", &color[0], 4).must();
+        gl.call1("clear", gl.get("COLOR_BUFFER_BIT")).must();
+    }
+}
+
+// paint[type](context, i) for "2d", "webgl" and "webgl2".
+fn paint(type: JsValue, context: JsValue, i: i32): void {
+    if type.equals("2d") { paint_2d(context, i); } else { paint_webgl(context, i); }
+}
+
+fn create_canvas(kind: u8*, width: i32, height: i32): JsValue {
+    if kind == "offscreen" { return js_new2("OffscreenCanvas", js_int(width), js_int(height)).must(); }
+    var canvas = js_global("document").call1("createElement", js_literal("canvas")).must();
+    canvas.set_number("width", convert(f64, width));
+    canvas.set_number("height", convert(f64, height));
+    return canvas;
+}
+fn create_scene_canvas(kind: u8*): JsValue { return create_canvas(kind, scene.width, scene.height); }
+fn create_canvas_of(kind: JsValue, width: i32, height: i32): JsValue {
+    return create_canvas(kind.equals("offscreen") ? "offscreen" : "dom", width, height);
+}
+
+// Adds frame `i` to `encoder`; JavaScript's addFrame callbacks. The result is awaited.
+var AddFrame: type = function(JsValue, usize, JsValue, i32);
+
+// Low quantization, so that small differences between sources are not hidden.
+fn default_settings(): JsValue {
+    var settings = js_object();
+    settings.set_number("quantizationParameter", 12.0);
+    settings.set_number("groupOfPictures", 3.0);
+    return settings;
+}
+
+// `{ frames = scene.frames, ...settings } = {}`: the count, and the settings without it.
+struct Split { frames: i32; rest: JsValue; }
+fn split_frames(settings: JsValue): Split {
+    var rest = js_object();
+    if settings.is_undefined() { return {frames: scene.frames, rest: rest}; }
+    js_global("Object").call2("assign", rest, settings).must();
+    var frames = rest.get("frames");
+    rest.remove("frames");
+    return {frames: frames.is_undefined() ? scene.frames : frames.i32(), rest: rest};
+}
+
+fn assign3(target: JsValue, a: JsValue, b: JsValue, c: JsValue): JsValue {
+    var parts: JsValue[4] = {target, a, b, c};
+    return js_global("Object").call("assign", &parts[0], 4).must();
+}
+
+fn encode_sync(add: AddFrame, context: usize, settings: JsValue): JsValue {
+    var split = split_frames(settings);
+    var size = js_object();
+    size.set_number("width", convert(f64, scene.width));
+    size.set_number("height", convert(f64, scene.height));
+    var created = js_await(js_global("HME").call0("createH264MP4Encoder")).must();
+    var encoder = assign3(created, size, default_settings(), split.rest);
+    encoder.call0("initialize").must();
+    for (var i = 0; i < split.frames; i++) { js_await(add(context, encoder, i)).must(); }
+    var file = encoder.call0("finalize").must();
+    encoder.call0("delete").must();
+    return file;
+}
+
+// The frames and finalize() of encode_worker, which deletes the encoder however they end.
+struct WorkerRun { add: AddFrame; context: usize; encoder: JsValue; frames: i32; }
+fn encode_worker_frames(context: usize, argument: JsValue): JsValue {
+    var run = bits(WorkerRun*, context);
+    for (var i = 0; i < run.frames; i++) { js_await(run.add(run.context, run.encoder, i)).must(); }
+    return js_await(run.encoder.call0("finalize")).must();
+}
+
+fn encode_worker(add: AddFrame, context: usize, settings: JsValue): JsValue {
+    var split = split_frames(settings);
+    var options = js_object();
+    options.set_number("width", convert(f64, scene.width));
+    options.set_number("height", convert(f64, scene.height));
+    options.set_number("workers", 2.0);
+    assign3(options, default_settings(), split.rest, js_object());
+    var encoder = js_await(js_global("HME").call1("createH264MP4WorkerEncoder", options)).must();
+    var run: WorkerRun = {add: add, context: context, encoder: encoder, frames: split.frames};
+    var file = js_await(js_async(encode_worker_frames, bits(usize, &run)));
+    encoder.call0("delete");
+    return file.must();
+}
+
+// The bytes of a typed array or ArrayBuffer in a new buffer the caller disposes.
+fn bytes_of(value: JsValue): ByteBuffer {
+    var buffer: ByteBuffer = default;
+    value.bytes_into(&buffer);
+    return buffer;
+}
+
+// a.length === b.length && a.every((value, i) => value === b[i]), for arrays of bytes.
+fn same(a: JsValue, b: JsValue): bool {
+    if a.length() != b.length() { return false; }
+    var left = bytes_of(a);
+    defer bytes_dispose(&left);
+    var right = bytes_of(b);
+    defer bytes_dispose(&right);
+    return left.length == right.length && bytes_compare(left.data, left.length, right.data, right.length) == 0;
+}
+
+// The file that raw pixels give, which every other source must match. An odd size is made even here, and not by
+// the library.
+struct Padded { width: i32; height: i32; }
+fn add_padded(context: usize, encoder: JsValue, i: i32): JsValue {
+    var size = bits(Padded*, context);
+    var pixels = bits(u32*, expected_pixels(i));
+    defer free(pixels);
+    var count = convert(usize, size.width * size.height);
+    var repeated = alloc(u32, count);
+    defer free(repeated);
+    for (var y = 0; y < size.height; y++) {
+        var row = pixels + convert(usize, (y < scene.height - 1 ? y : scene.height - 1) * scene.width);
+        var out = repeated + convert(usize, y * size.width);
+        for (var x = 0; x < size.width; x++) { out[x] = row[scene.width - 1]; }
+        for (var x = 0; x < scene.width; x++) { out[x] = row[x]; }
+    }
+    encoder.call1("addFrameRgba", js_array_buffer(bits(u8*, repeated), count * 4)).must();
+    return js_undefined();
+}
+
+fn reference_with(settings: JsValue): JsValue {
+    var size: Padded = {width: scene.width + scene.width % 2, height: scene.height + scene.height % 2};
+    var all = js_object();
+    all.set_number("width", convert(f64, size.width));
+    all.set_number("height", convert(f64, size.height));
+    if !settings.is_undefined() { js_global("Object").call2("assign", all, settings).must(); }
+    return encode_sync(add_padded, bits(usize, &size), all);
+}
+fn reference(): JsValue { return reference_with(js_undefined()); }
+
+// Binary data for page.evaluate, which only returns JSON.
+fn to_base64(bytes: JsValue): JsValue {
+    var data = bytes_of(bytes);
+    defer bytes_dispose(&data);
+    var length = base64_encoded_length(data.length);
+    if length == 0 { return js_literal(""); }
+    var out = alloc(u8, length);
+    defer free(out);
+    base64_encode(out, data.data, data.length);
+    return js_string(out, length);
+}
+
+// A promise of the next event `name` of `target`, which rejects with the event on "error"
+// and with `timeout_error` after `timeout` milliseconds.
+fn next_event(target: JsValue, name: u8*, timeout: i32, timeout_error: JsValue): JsValue {
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var promise = js_promise(&resolve, &reject);
+    var once = js_object();
+    once.set_bool("once", true);
+    target.call3("addEventListener", js_literal(name), resolve, once);
+    target.call3("addEventListener", js_literal("error"), reject, once);
+    js_global_this().call3("setTimeout", reject, js_int(timeout), timeout_error);
+    return promise;
+}
+
+// The error text of a rejection from next_event: the video's own error, or the timeout.
+fn video_error_message(video: JsValue, reason: JsValue): JsValue {
+    if reason.instanceof("Error") { return reason.get("message"); }
+    var error = video.get("error");
+    // `video error ${video.error?.code}: ${video.error?.message}`
+    if error.is_nullish() { return js_literal("video error undefined: undefined"); }
+    return fmt("video error {}: {}").v(error.get("code")).v(error.get("message")).js();
+}
+
+struct PlayBack { video: JsValue; options: JsValue; }
+fn play_back_frames(context: usize, argument: JsValue): JsValue {
+    var play = bits(PlayBack*, context);
+    var video = play.video;
+    var loaded = js_await(next_event(video, "loadeddata", 30000, js_error(JsErrorKind.Error, "The video never fired loadeddata")));
+    if loaded.failed() { return js_throw(js_error_text_value(video_error_message(video, js_exception()))); }
+    var seeked = next_event(video, "seeked", 30000, js_error(JsErrorKind.Error, "The video never fired seeked"));
+    video.set("currentTime", play.options.get("time"));
+    if js_await(seeked).failed() { return js_throw(js_error_text_value(video_error_message(video, js_exception()))); }
+    settle(sleep(200.0));
+    var canvas = create_canvas("dom", play.options.get_i32("width"), play.options.get_i32("height"));
+    var context2d = canvas.call2("getContext", js_literal("2d"), js_parse('{"willReadFrequently": true}')).must();
+    context2d.call3("drawImage", video, js_int(0), js_int(0)).must();
+    var result = js_object();
+    var size = js_array();
+    size.push(video.get("videoWidth"));
+    size.push(video.get("videoHeight"));
+    result.set("size", size);
+    result.set("duration", video.get("duration"));
+    var pixels = js_array();
+    var points = play.options.get("points");
+    var count = points.length();
+    for (var k: u32 = 0; k < count; k++) {
+        var point = points.at(k);
+        var corner: JsValue[4] = {point.at(0), point.at(1), js_int(1), js_int(1)};
+        var data = context2d.call("getImageData", &corner[0], 4).must().get("data");
+        var color = js_array();
+        for (var channel: u32 = 0; channel < 3; channel++) { color.push(data.at(channel)); }
+        pixels.push(color);
+    }
+    result.set("pixels", pixels);
+    return result;
+}
+
+// new Error(message) for a message that is already a JavaScript string.
+fn js_error_text_value(message: JsValue): JsValue { return js_new1("Error", message); }
+
+// Plays a file in a <video> and returns the pixels at `points` of frame `i`, or an error text.
+fn play_back(file: JsValue, options: JsValue): JsValue {
+    var document = js_global("document");
+    var video = document.call1("createElement", js_literal("video")).must();
+    video.set_bool("muted", true);
+    video.set_bool("playsInline", true);
+    video.set_literal("preload", "auto");
+    var parts = js_array();
+    parts.push(file);
+    var blob = js_new2("Blob", parts, js_parse('{"type": "video/mp4"}')).must();
+    video.set("src", js_global("URL").call1("createObjectURL", blob));
+    document.get("body").call1("append", video);
+    var play: PlayBack = {video: video, options: options};
+    var result = js_await(js_async(play_back_frames, bits(usize, &play)));
+    if result.failed() {
+        var error = js_exception();
+        result = js_object();
+        result.set("error", error.get("message"));
+    }
+    video.call0("remove");
+    return result;
+}

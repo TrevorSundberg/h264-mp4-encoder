@@ -1,0 +1,52 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.browser_output;
+import library.bytes;
+import library.bytes_types;
+import system;
+import library.build_text;
+
+// The controls read by submit() and the elements filled by show() in bench/browser_page.tower.
+fn write_benchmark_page(): void {
+    var head: ByteBuffer = default;
+    defer bytes_dispose(&head);
+    text_add(&head, "<link rel=\"icon\" href=\"data:,\">\n<style>\n");
+    text_add(&head, "  :root { color-scheme: light dark; --line: color-mix(in srgb, currentColor 20%, transparent); }\n");
+    text_add(&head, "  body { font: 15px/1.5 system-ui, sans-serif; max-width: 960px; margin: 2rem auto; padding: 0 1rem; }\n");
+    text_add(&head, "  h1 { font-size: 1.5rem; } h2 { font-size: 1.1rem; margin: 2rem 0 0; }\n");
+    text_add(&head, "  p { margin: 0.4rem 0; } .note { opacity: 0.75; }\n");
+    text_add(&head, "  form { display: flex; flex-wrap: wrap; gap: 0.6rem 1.2rem; align-items: center; margin: 1rem 0; }\n");
+    text_add(&head, "  table { border-collapse: collapse; width: 100%; margin-top: 0.5rem; }\n");
+    text_add(&head, "  th, td { text-align: right; padding: 0.3rem 0.6rem; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }\n");
+    text_add(&head, "  th:first-child, td:first-child { text-align: left; }\n");
+    text_add(&head, "  #stage canvas { width: 320px; border: 1px solid var(--line); }\n");
+    text_add(&head, "  #status { min-height: 1.5em; font-weight: 600; }\n</style>\n");
+
+    var body: ByteBuffer = default;
+    defer bytes_dispose(&body);
+    var title: u8* = "h264-mp4-encoder browser benchmark";
+    text_add(&body, "<h1>");
+    text_add(&body, title);
+    text_add(&body, "</h1>\n");
+    text_add(&body, "<p>Records an animated canvas in several ways and shows how long each takes. ");
+    text_add(&body, "Keep this tab visible, and close other busy programs.</p>\n");
+    text_add(&body, "<form id=\"options\">\n");
+    text_add(&body, "  <label>Size <select name=\"size\"><option>1280x720</option><option selected>1920x1080</option></select></label>\n");
+    text_add(&body, "  <label>Canvas <select name=\"canvas\"><option value=\"2d\">2D</option>");
+    text_add(&body, "<option value=\"memory\">2D, willReadFrequently</option><option value=\"webgl\">WebGL</option></select></label>\n");
+    text_add(&body, "  <label>Speed <select name=\"speed\"><option>0</option><option selected>5</option><option>10</option></select></label>\n");
+    text_add(&body, "  <label><input type=\"checkbox\" name=\"v1\"> Compare with version 1 (downloads it)</label>\n");
+    text_add(&body, "  <button>Run</button>\n</form>\n");
+    text_add(&body, "<p id=\"status\"></p>\n<p id=\"environment\" class=\"note\"></p>\n");
+    text_add(&body, "<div id=\"results\"></div>\n<div id=\"stage\"></div>\n");
+
+    // Ordinary scripts, in order, work both over HTTP and when opening the file directly.
+    var scripts: u8*[2] = {"../../dist/h264-mp4-encoder.min.js", "browser_page.js"};
+    var page: ByteBuffer = default;
+    defer bytes_dispose(&page);
+    if !browser_page(&page, title, head.data, body.data, &scripts[0], 2) { out_of_memory(); }
+    var path: u8* = "build/bench/browser.html";
+    parent_make_or_fail(path);
+    file_write_or_fail(path, page.data, page.length);
+}

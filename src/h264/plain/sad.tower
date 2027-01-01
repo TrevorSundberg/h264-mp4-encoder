@@ -1,0 +1,88 @@
+// Block difference and copy kernels, scalar version.
+//
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md). Based on minih264, see THIRD_PARTY_LICENSES.md.
+import tower;
+import .types;
+import library.c_integers;
+import library.unaligned;
+import library.swar;
+
+// The sum of absolute differences of a w x h block. Widths that are a multiple of 8 go eight pixels at a time while the
+// 16-bit lane sums cannot overflow (at most 128 groups of eight, 128 * 510 < 65536).
+fn sad_block(a: Pixel*, a_stride: i32, b: Pixel*, b_stride: i32, w: i32, h: i32): i32 {
+    if (w & 7) == 0 && (w >> 3) * h <= 128 {
+        var lanes: u64 = 0;
+        for (var r: i32 = 0; r < h; r++) {
+            for (var c: i32 = 0; c < w; c += 8) {
+                lanes += swar_sad_u8x8(load_u64(a + c), load_u64(b + c));
+            }
+            a += a_stride;
+            b += b_stride;
+        }
+        return bits(i32, swar_sum_u16x4(lanes));
+    }
+    var sad: i32 = 0;
+    for (var r: i32 = 0; r < h; r++) {
+        for (var c: i32 = 0; c < w; c++) {
+            var d = convert(i32, a[c]) - convert(i32, b[c]);
+            sad += abs(d);
+        }
+        a += a_stride;
+        b += b_stride;
+    }
+    return sad;
+}
+
+// The SADs of the four 8x8 quarters of a macroblock in sad[0..3], and their total. b has a stride of 16.
+fn sad_mb_8x8(a: Pixel*, a_stride: i32, b: Pixel*, sad: i32*): i32 {
+    sad[0] = sad_block(a, a_stride, b, 16, 8, 8);
+    sad[1] = sad_block(a + 8, a_stride, b + 8, 16, 8, 8);
+    a += 8 * a_stride;
+    b += 8 * 16;
+    sad[2] = sad_block(a, a_stride, b, 16, 8, 8);
+    sad[3] = sad_block(a + 8, a_stride, b + 8, 16, 8, 8);
+    return sad[0] + sad[1] + sad[2] + sad[3];
+}
+
+fn sad_mb_wh(a: Pixel*, a_stride: i32, b: Pixel*, wh: Point): i32 {
+    return sad_block(a, a_stride, b, 16, wh.x, wh.y);
+}
+
+// s has a stride of 16. Both are 8-byte aligned.
+fn copy_8x8(d: Pixel*, d_stride: i32, s: Pixel*): void {
+    for (var cloop: i32 = 8; cloop > 0; cloop--) {
+        store_u64(d, load_u64(s));
+        s += 16;
+        d += d_stride;
+    }
+}
+
+// Two 8-byte words per row. (A 16-byte copy() gives the same loads and stores, but computes the address of the second
+// half apart, not as a load or store offset.)
+fn copy_16x16(d: Pixel*, d_stride: i32, s: Pixel*, s_stride: i32): void {
+    for (var cloop: i32 = 16; cloop > 0; cloop--) {
+        var left = load_u64(s);
+        var right = load_u64(s + 8);
+        store_u64(d, left);
+        store_u64(d + 8, right);
+        s += s_stride;
+        d += d_stride;
+    }
+}
+
+// Extends a w x h picture by guard pixels on each side, repeating the outermost pixels.
+fn copy_borders(pic: u8*, w: i32, h: i32, guard: i32): void {
+    var rowbytes = w + 2 * guard;
+    var d: u8* = pic - guard;
+    for (var r: i32 = 0; r < h; r++) {
+        fill(d, d[guard], guard);
+        fill(d + rowbytes - guard, d[rowbytes - guard - 1], guard);
+        d += rowbytes;
+    }
+    d = pic - guard - guard * rowbytes;
+    for (var r: i32 = 0; r < guard; r++) {
+        copy(d, pic - guard, rowbytes);
+        copy(d + (guard + h) * rowbytes, pic - guard + (h - 1) * rowbytes, rowbytes);
+        d += rowbytes;
+    }
+}

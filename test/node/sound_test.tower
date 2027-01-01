@@ -1,0 +1,911 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Raw audio that the library encodes itself.
+import tower;
+import library.js;
+import library.js_async;
+import library.float_math;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.frames;
+import .support.mp4;
+import .support.ffmpeg;
+import .support.sound;
+import .support.package;
+
+var width = 64;
+var height = 48;
+var Rate: f64 = 48000.0;
+var Codecs: u8*[2] = {"aac", "opus"};
+
+struct SoundTests {
+    frames: JsValue;
+    left: JsValue;
+    right: JsValue;
+    // { data: [left, right], sampleRate: RATE }
+    stereo: JsValue;
+    nothing: JsValue;
+    zero: JsValue;
+}
+var sound_tests: SoundTests = default;
+
+fn frame(i: u32): JsValue { return sound_tests.frames.at(i % 30); }
+fn stereo(): JsValue { return sound_tests.stereo; }
+fn track_of(codec: u8*): JsValue {
+    return js_object().with("codec", js_text(codec)).with_number("sampleRate", Rate).with("numberOfChannels", js_int(2)).with("bitrate", js_int(128000));
+}
+
+// Both encoders behind one interface.
+struct Opened { encoder: JsValue; worker: bool; }
+
+fn open(worker: bool, settings: JsValue): Opened {
+    if !worker {
+        var encoder = wait(hme().call0("createH264MP4Encoder"));
+        var all = js_object().with("width", js_int(width)).with("height", js_int(height));
+        if !settings.is_undefined() { all.assign(settings); }
+        encoder.assign(all).must();
+        encoder.call0("initialize").must();
+        return {encoder: encoder, worker: false};
+    }
+    var options = js_object().with("width", js_int(width)).with("height", js_int(height)).with("workers", js_int(1));
+    if !settings.is_undefined() { options.assign(settings); }
+    return {encoder: wait(hme().call1("createH264MP4WorkerEncoder", options)), worker: true};
+}
+
+fn add(opened: Opened, data: JsValue): JsValue {
+    if opened.worker { return opened.encoder.call1("addFrame", js_object().with("data", data).with("format", js_literal("rgba"))); }
+    return opened.encoder.call1("addFrameRgba", data);
+}
+
+// The options of encode(): { track, open, count, settings }.
+struct EncodeOptions { track: JsValue; worker: bool; count: u32; fragmented: bool; settings: JsValue; }
+
+fn options(): EncodeOptions { return {track: js_undefined(), worker: false, count: 30, fragmented: false, settings: js_undefined()}; }
+fn options_track(track: JsValue): EncodeOptions { var o = options(); o.track = track; return o; }
+
+struct EncodeCall { sounds: JsValue; options: EncodeOptions*; opened: Opened; pieces: JsValue; }
+
+fn encode_body(context: usize, unused: JsValue): JsValue {
+    var call = bits(EncodeCall*, context);
+    var encoder = call.opened.encoder;
+    if !call.options.track.is_undefined() { encoder.call1("addAudioTrack", call.options.track).must(); }
+    var count = call.sounds.length();
+    for (var i: u32 = 0; i < count; i++) { wait(encoder.call1("addAudio", call.sounds.at(i))); }
+    for (var i: u32 = 0; i < call.options.count; i++) { wait(add(call.opened, frame(i))); }
+    var file = wait(encoder.call0("finalize"));
+    return call.pieces.length() != 0 ? js_concat_pieces(call.pieces) : file;
+}
+
+// A file with `count` frames and the given sounds; a failed value with the
+// exception pending when it fails. The encoder is deleted in any case.
+fn encode_settled(sounds: JsValue, settings: EncodeOptions): JsValue {
+    var call: EncodeCall = default;
+    call.sounds = sounds;
+    call.options = &settings;
+    call.pieces = js_array();
+    var encoder_settings = settings.settings;
+    if settings.fragmented { encoder_settings = js_object().with("groupOfPictures", js_int(10)).with("onData", collector(call.pieces)); }
+    call.opened = open(settings.worker, encoder_settings);
+    // try { ... } finally { encoder.delete(); }
+    var result = settle(spawn(encode_body, bits(usize, &call)));
+    var failed = result.failed();
+    var error = failed ? js_exception() : js_undefined();
+    call.opened.encoder.call0("delete").must();
+    if failed { return js_throw(error); }
+    return result;
+}
+fn encode(sounds: JsValue, settings: EncodeOptions): JsValue { return encode_settled(sounds, settings).must(); }
+
+fn one(value: JsValue): JsValue { var array = js_array(); array.push(value); return array; }
+
+fn packets_of(file: JsValue): JsValue {
+    var samples = audio_track(file).get("samples");
+    var result = js_array();
+    var count = samples.length();
+    for (var i: u32 = 0; i < count; i++) {
+        result.push(js_global("Buffer").call1("from", samples.at(i).get("data")).call1("toString", js_literal("base64")));
+    }
+    return result;
+}
+
+fn decode_sound(path: JsValue): JsValue { return ffmpeg(path, js_parse('["-map", "0:a:0", "-f", "s16le"]')); }
+
+fn audio_stream(path: JsValue): JsValue {
+    var streams = probe(path).get("streams");
+    var count = streams.length();
+    for (var i: u32 = 0; i < count; i++) {
+        if streams.at(i).get("codec_type").equals("audio") { return streams.at(i); }
+    }
+    return js_undefined();
+}
+
+fn bytes_of(samples: JsValue): f64 {
+    var size = 0.0;
+    var count = samples.length();
+    for (var i: u32 = 0; i < count; i++) { size += samples.at(i).get("data").get_number("length"); }
+    return size;
+}
+
+// ---------------------------------------------------------------- per codec
+
+// context: codec * 100 + worker * 10 + fragmented
+fn sounds_the_same(t: Test*): void {
+    var codec = Codecs[t.context / 100];
+    var settings = options_track(track_of(codec));
+    settings.worker = (t.context / 10) % 10 != 0;
+    settings.fragmented = t.context % 10 != 0;
+    var file = encode(one(stereo()), settings);
+    assert_equal(video_track(file).get("samples").get("length"), js_int(30), js_undefined());
+    var track = audio_track(file);
+    assert_equal(track.get("codec"), js_literal(codec == "aac" ? "mp4a" : "Opus"), js_undefined());
+    assert_equal(track.get("timescale"), js_number(Rate), js_undefined());
+    var size = bytes_of(track.get("samples"));
+    assert_ok_with(size > 6000.0 && size < 24000.0, fmt("{} bytes for a second at 128 kbps").n(size).js());
+    if !has_ffmpeg() { return; }
+    var path = save_mp4(file);
+    var stream = audio_stream(path);
+    var info = js_array3(stream.get("codec_name"), stream.get("channels"), stream.get("sample_rate"));
+    assert_deep_equal(info, js_array3(js_text(codec), js_int(2), js_text_of(js_number(Rate))), js_undefined());
+    assert_equal(decode(path, width, height).get("length"), js_int(30), js_undefined());
+    var sound = decode_sound(path);
+    var length = sound.get_number("length") / 4.0;
+    assert_ok_with(length >= Rate && length < Rate + 1024.0, fmt("{} samples").n(length).js());
+    var channels = js_array2(sound_tests.left, sound_tests.right);
+    for (var i: u32 = 0; i < 2; i++) {
+        var ratio = signal_to_noise(channel_of(sound, 2, i), channels.at(i), 500, 48000 - 500);
+        assert_ok_with(ratio > 20.0, fmt("channel {}: {} dB").u(i).n(ratio).js());
+    }
+}
+
+// The sound cut into parts of the given sizes, in turn.
+fn cut(sizes: i32*, count: i32): JsValue {
+    var parts = js_array();
+    var at = 0;
+    var i = 0;
+    while convert(f64, at) < Rate {
+        var end = at + sizes[i % count];
+        parts.push(js_object().with("data", js_array2(sound_tests.left.call2("subarray", js_int(at), js_int(end)),
+            sound_tests.right.call2("subarray", js_int(at), js_int(end)))).with_number("sampleRate", Rate));
+        at += sizes[i % count];
+        i++;
+    }
+    return parts;
+}
+
+fn worker_same_packets(t: Test*): void {
+    var track = track_of(Codecs[t.context]);
+    var wanted = packets_of(encode(one(stereo()), options_track(track)));
+    var in_worker = options_track(track);
+    in_worker.worker = true;
+    assert_deep_equal(packets_of(encode(one(stereo()), in_worker)), wanted, js_undefined());
+    var small: i32[3] = {128, 1, 5000};
+    assert_deep_equal(packets_of(encode(cut(&small[0], 3), options_track(track))), wanted, js_undefined());
+    var large: i32[1] = {20000};
+    assert_deep_equal(packets_of(encode(cut(&large[0], 1), in_worker)), wanted, js_undefined());
+    var empty = js_object().spread(stereo()).with("data", js_array2(js_new1("Float32Array", js_int(0)), js_new1("Float32Array", js_int(0))));
+    assert_deep_equal(packets_of(encode(js_array2(empty, stereo()), options_track(track))), wanted, js_undefined());
+}
+
+struct RateCase { codec: u8*; rate: f64; }
+
+fn one_sample_rate(context: usize, unused: JsValue): JsValue {
+    var case = bits(RateCase*, context);
+    var sample_rate = case.rate;
+    var sound = js_object().with("data", sine(sample_rate, 440.0, convert(u32, sample_rate))).with_number("sampleRate", sample_rate)
+        .with("numberOfChannels", js_int(1));
+    var track = js_object().with("codec", js_text(case.codec)).with_number("sampleRate", sample_rate).with("numberOfChannels", js_int(1))
+        .with("bitrate", js_int(64000));
+    var path = save_mp4(encode(one(sound), options_track(track)));
+    var rate = audio_stream(path).get("sample_rate").number();
+    var low = sample_rate < 44100.0 ? sample_rate : 44100.0;
+    var fine = case.codec == "opus" ? rate == 48000.0 : rate >= low && rate <= 48000.0;
+    assert_ok_with(fine, fmt("{} became {}").n(sample_rate).n(rate).js());
+    var decoded = decode_sound(path);
+    var count = decoded.get_number("length") / 2.0;
+    assert_ok_with(count >= rate && count < rate + 1024.0, fmt("{}: {} samples at {}").n(sample_rate).n(count).n(rate).js());
+    var from = convert(u32, js_round(rate * 0.05));
+    var to = convert(u32, js_round(rate * 0.95));
+    var ratio = signal_to_noise(channel_of(decoded, 1, 0), sine(rate, 440.0, convert(u32, rate)), from, to);
+    assert_ok_with(ratio > 20.0, fmt("{}: {} dB").n(sample_rate).n(ratio).js());
+    return js_undefined();
+}
+
+fn every_sample_rate(t: Test*): void {
+    var rates: f64[10] = {8000.0, 11025.0, 16000.0, 22050.0, 32000.0, 44100.0, 47999.0, 88200.0, 96000.0, 192000.0};
+    // Not on the stack: when one of them fails, this returns while the others still run.
+    var cases = alloc(RateCase, 10);
+    var all = js_array();
+    for (var i = 0; i < 10; i++) {
+        cases[i] = {codec: Codecs[t.context], rate: rates[i]};
+        all.push(spawn(one_sample_rate, bits(usize, &cases[i])));
+    }
+    wait(js_global("Promise").call1("all", all));
+    free(cases);
+}
+
+struct ChannelCase { codec: u8*; count: i32; }
+
+fn one_channel_count(context: usize, unused: JsValue): JsValue {
+    var case = bits(ChannelCase*, context);
+    var count = case.count;
+    // The fourth of 6 or more is the bass, which has only low tones.
+    var channels = js_array();
+    for (var c = 0; c < count; c++) {
+        var frequency = count > 5 && c == 3 ? 60.0 : convert(f64, 300 + 170 * c);
+        channels.push(sine_gain(Rate, frequency, 48000, 0.4));
+    }
+    var track = js_object().with("codec", js_text(case.codec)).with_number("sampleRate", Rate).with("numberOfChannels", js_int(count))
+        .with("bitrate", js_int(96000 * count));
+    var path = save_mp4(encode(one(js_object().with("data", channels).with_number("sampleRate", Rate)), options_track(track)));
+    var stream = audio_stream(path);
+    // AAC has no 4 and 7: a silent center is added to the 4, and the back of the 7 is shared by two.
+    var wanted = count;
+    if case.codec == "aac" && count == 4 { wanted = 5; }
+    if case.codec == "aac" && count == 7 { wanted = 8; }
+    assert_equal(stream.get("channels"), js_int(wanted), js_undefined());
+    var decoded = decode_sound(path);
+    if wanted != count { return js_undefined(); }
+    for (var c = 0; c < count; c++) {
+        var ratio = signal_to_noise(channel_of(decoded, convert(u32, count), convert(u32, c)), channels.at(convert(u32, c)), 2000, 48000 - 2000);
+        assert_ok_with(ratio > 15.0, fmt("{} channels, number {}: {} dB").i(count).i(c).n(ratio).js());
+    }
+    return js_undefined();
+}
+
+fn every_channel_count(t: Test*): void {
+    var cases = alloc(ChannelCase, 8); // As in every_sample_rate.
+    var all = js_array();
+    for (var i = 0; i < 8; i++) {
+        cases[i] = {codec: Codecs[t.context], count: i + 1};
+        all.push(spawn(one_channel_count, bits(usize, &cases[i])));
+    }
+    wait(js_global("Promise").call1("all", all));
+    free(cases);
+}
+
+struct BitrateCase { codec: u8*; bitrate: f64; }
+
+fn one_bitrate(context: usize, unused: JsValue): JsValue {
+    var case = bits(BitrateCase*, context);
+    var track = track_of(case.codec).with_number("bitrate", case.bitrate);
+    var path = save_mp4(encode(one(stereo()), options_track(track)));
+    assert_ok(decode_sound(path).get_number("length") >= Rate * 4.0, "decodeSound(path).length >= RATE * 4");
+    var packets = probe(path).get("packets");
+    var sum = 0.0;
+    var count = packets.length();
+    for (var i: u32 = 0; i < count; i++) {
+        var packet = packets.at(i);
+        if packet.get("codec_type").equals("audio") { sum += packet.get("size").number(); }
+    }
+    return js_number(sum);
+}
+
+fn extreme_bitrates(t: Test*): void {
+    var bitrates: f64[5] = {1.0, 8000.0, 32000.0, 320000.0, 100000000.0};
+    var cases = alloc(BitrateCase, 5); // As in every_sample_rate.
+    var all = js_array();
+    for (var i = 0; i < 5; i++) {
+        cases[i] = {codec: Codecs[t.context], bitrate: bitrates[i]};
+        all.push(spawn(one_bitrate, bits(usize, &cases[i])));
+    }
+    var sizes = wait(js_global("Promise").call1("all", all));
+    free(cases);
+    var text = fmt("bytes: {}").v(sizes).js();
+    for (var i: u32 = 1; i < 5; i++) { assert_ok_with(sizes.at(i).number() >= sizes.at(i - 1).number(), text); }
+    assert_ok_with(sizes.at(1).number() < 3000.0 && sizes.at(2).number() < 6500.0, text);
+}
+
+fn all_zero(bytes: JsValue): bool {
+    var length = convert(usize, bytes.get_u32("length"));
+    var data = alloc(u8, length + 1);
+    defer free(data);
+    bytes.read_bytes(0, data, length);
+    for (var i: usize = 0; i < length; i++) {
+        if data[i] != 0 { return false; }
+    }
+    return true;
+}
+
+fn silence(t: Test*): void {
+    var track = track_of(Codecs[t.context]);
+    var quiet = js_object().with("data", js_array2(js_new1("Float32Array", js_number(Rate)), js_new1("Float32Array", js_number(Rate))))
+        .with_number("sampleRate", Rate);
+    var silent = encode(one(quiet), options_track(track));
+    var size = bytes_of(audio_track(silent).get("samples"));
+    assert_ok_with(size < 1500.0, fmt("{} bytes of silence").n(size).js());
+    if !has_ffmpeg() { return; }
+    assert_ok(all_zero(decode_sound(save_mp4(silent))), "decodeSound(save(silent)).every(byte => byte === 0)");
+    var values: f32[8] = default;
+    values[0] = convert(f32, 0.0 / 0.0);
+    values[1] = convert(f32, 1.0 / 0.0);
+    values[2] = convert(f32, -1.0 / 0.0);
+    values[3] = convert(f32, 1e30);
+    values[4] = convert(f32, -1e30);
+    values[5] = convert(f32, 1e-40);
+    values[6] = 1.0;
+    values[7] = -1.0;
+    var samples = alloc(f32, 48000);
+    defer free(samples);
+    for (var i: u64 = 0; i < 48000; i++) { samples[i] = values[(i * i) % 8]; }
+    var hostile = js_typed_copy(JsArray.Float32, samples, 48000);
+    var hostile_sound = js_object().with("data", hostile).with_number("sampleRate", Rate).with("numberOfChannels", js_int(2));
+    assert_ok(decode_sound(save_mp4(encode(one(hostile_sound), options_track(track)))).get_number("length") > Rate,
+        "decodeSound(...).length > RATE");
+}
+
+fn shorter_than_a_packet(t: Test*): void {
+    var codec = Codecs[t.context];
+    var lengths: i32[7] = {1, 100, 959, 960, 961, 1024, 1025};
+    for (var l = 0; l < 7; l++) {
+        var length = lengths[l];
+        var sound = js_object().with("data", sound_tests.left.call2("subarray", js_int(0), js_int(length))).with_number("sampleRate", Rate)
+            .with("numberOfChannels", js_int(1));
+        var settings = options_track(track_of(codec).with("numberOfChannels", js_int(1)));
+        settings.count = 1;
+        var file = encode(one(sound), settings);
+        var samples = audio_track(file).get("samples");
+        var all_have_data = true;
+        var count = samples.length();
+        for (var i: u32 = 0; i < count; i++) {
+            if !(samples.at(i).get("data").get_number("length") > 0.0) { all_have_data = false; }
+        }
+        assert_ok_with(count > 0 && all_have_data, fmt("{} samples").i(length).js());
+        // ffmpeg plays nothing of an Opus file with one sample, not even if it wrote the file itself.
+        if has_ffmpeg() && (codec == "aac" || length > 1) {
+            assert_ok_with(decode_sound(save_mp4(file)).get_number("length") / 2.0 >= convert(f64, length), fmt("{} samples").i(length).js());
+        }
+    }
+    var none = js_object().with("data", js_new1("Float32Array", js_int(0))).with_number("sampleRate", Rate).with("numberOfChannels", js_int(1));
+    var settings = options();
+    settings.count = 1;
+    assert_equal(audio_track(encode(one(none), settings)), js_undefined(), js_undefined());
+}
+
+fn codec_tests(codec: usize): void {
+    var name = Codecs[codec];
+    var opens: u8*[2] = {"sync", "worker"};
+    for (var o: usize = 0; o < 2; o++) {
+        for (var f: usize = 0; f < 2; f++) {
+            var title = f != 0 ? fmt("{}, {}, fragmented: it sounds the same, at the right time").s(name).s(opens[o]).text()
+                : fmt("{}, {}: it sounds the same, at the right time").s(name).s(opens[o]).text();
+            test(title, sounds_the_same, codec * 100 + o * 10 + f);
+        }
+    }
+    test(fmt("{}: a worker makes the same packets, however the sound is cut").s(name).text(), worker_same_packets, codec);
+    test_options(fmt("{}: every sample rate").s(name).text(), needs_ffmpeg(), 0.0, every_sample_rate, codec);
+    test_options(fmt("{}: every number of channels, each in its place").s(name).text(), needs_ffmpeg(), 0.0, every_channel_count, codec);
+    test_options(fmt("{}: extreme bitrates").s(name).text(), needs_ffmpeg(), 0.0, extreme_bitrates, codec);
+    test(fmt("{}: silence is small, and hostile samples can be decoded").s(name).text(), silence, codec);
+    test(fmt("{}: sounds shorter than a packet").s(name).text(), shorter_than_a_packet, codec);
+}
+
+// ---------------------------------------------------------------- what addAudio accepts
+
+struct Accepts { short: JsValue; exact: JsValue; source: JsValue; }
+var accepts: Accepts = default;
+
+// The samples as 16 bits have them, so that every larger type can have them too:
+// channel.map(value => Math.round(value * 32768) / 32768).
+fn exactly_16_bits(channel: JsValue): JsValue {
+    var length = channel.get_u32("length");
+    var samples = alloc(f32, convert(usize, length) + 1);
+    defer free(samples);
+    channel.read_bytes(0, bits(u8*, samples), convert(usize, length) * 4);
+    for (var i: u32 = 0; i < length; i++) {
+        samples[i] = convert(f32, js_round(convert(f64, samples[i]) * 32768.0) / 32768.0);
+    }
+    return js_typed_copy(JsArray.Float32, samples, convert(usize, length));
+}
+
+fn encode_one_settled(sound: JsValue): JsValue {
+    var settings = options();
+    settings.count = 1;
+    var file = encode_settled(one(sound), settings);
+    if file.failed() { return file; }
+    return packets_of(file);
+}
+fn encode_one(sound: JsValue): JsValue { return encode_one_settled(sound).must(); }
+
+fn source(): JsValue { return js_object().spread(accepts.source); }
+fn exact_sound(): JsValue { return js_object().with("data", accepts.exact).with_number("sampleRate", Rate); }
+
+fn all_formats(t: Test*): void {
+    var wanted = encode_one(exact_sound());
+    var formats = sound_formats();
+    var narrow = js_array();
+    var count = formats.length();
+    for (var f: u32 = 0; f < count; f++) {
+        var format = formats.at(f);
+        var packets = encode_one(source().with("data", pack(accepts.exact, format)).with("format", format));
+        if js_regex("^(.8|.law)", "").call1("test", format).truthy() {
+            narrow.push(packets);
+        } else {
+            assert_deep_equal(packets, wanted, format);
+        }
+    }
+    // One byte is not enough for the same packets, but the variants must agree with each other.
+    var u8_packets = narrow.at(0);
+    for (var i: u32 = 1; i < 4; i++) { assert_deep_equal(narrow.at(i), u8_packets, js_undefined()); }
+    assert_deep_equal(narrow.at(5), narrow.at(4), js_undefined());
+    assert_deep_equal(narrow.at(7), narrow.at(6), js_undefined());
+}
+
+fn one_byte_sounds_right(t: Test*): void {
+    var formats: u8*[4] = {"u8", "s8", "alaw", "ulaw"};
+    for (var f = 0; f < 4; f++) {
+        var format = js_text(formats[f]);
+        var data = pack(js_array2(sound_tests.left, sound_tests.right), format);
+        var settings = options();
+        settings.count = 1;
+        var sound = decode_sound(save_mp4(encode(one(source().with("data", data).with("format", format)), settings)));
+        var ratio = signal_to_noise(channel_of(sound, 2, 0), sound_tests.left, 500, 48000 - 500);
+        assert_ok_with(ratio > 20.0, fmt("{}: {} dB").s(formats[f]).n(ratio).js());
+    }
+}
+
+// channel => exact[channel]
+fn channel_data(context: usize, channel: JsValue): JsValue { return accepts.exact.at(channel.u32()); }
+
+struct AudioDataLike { bytes: JsValue; planar: bool; }
+fn allocation_size(context: usize, unused: JsValue): JsValue {
+    var like = bits(AudioDataLike*, context);
+    return js_number(like.bytes.get_number("length") / (like.planar ? 2.0 : 1.0));
+}
+// (target, { planeIndex }) => target.set(bytes.subarray(planeIndex * target.length, (planeIndex + 1) * target.length))
+fn copy_plane(context: usize, arguments: JsValue): JsValue {
+    var like = bits(AudioDataLike*, context);
+    var target = arguments.at(0);
+    var plane = arguments.at(1).get_number("planeIndex");
+    var length = target.get_number("length");
+    return target.call1("set", like.bytes.call2("subarray", js_number(plane * length), js_number((plane + 1.0) * length)));
+}
+
+fn typed_arrays(t: Test*): void {
+    var wanted = encode_one(exact_sound());
+    var s16 = pack(accepts.exact, js_literal("s16"));
+    var shifted = js_new1("Uint8Array", js_int(s16.get_i32("length") + 3));
+    shifted.call2("set", s16, js_int(3)).must();
+    var shared = js_new1("Uint8Array", js_new1("SharedArrayBuffer", s16.get("length")));
+    shared.call1("set", s16).must();
+    var names = js_array();
+    var sounds = js_array();
+    names.push(js_literal("Int16Array")); sounds.push(source().with("data", js_new1("Int16Array", s16.get("buffer"))));
+    names.push(js_literal("Int32Array")); sounds.push(source().with("data", js_new1("Int32Array", pack(accepts.exact, js_literal("s32")).get("buffer"))));
+    names.push(js_literal("Float32Array")); sounds.push(source().with("data", js_new1("Float32Array", pack(accepts.exact, js_literal("f32")).get("buffer"))));
+    names.push(js_literal("Float64Array")); sounds.push(source().with("data", js_new1("Float64Array", pack(accepts.exact, js_literal("f64")).get("buffer"))));
+    names.push(js_literal("ArrayBuffer")); sounds.push(source().with("data", s16.get("buffer")).with("format", js_literal("s16")));
+    names.push(js_literal("Buffer")); sounds.push(source().with("data", js_global("Buffer").call1("from", s16)).with("format", js_literal("s16")));
+    names.push(js_literal("an odd address")); sounds.push(source().with("data", shifted.call1("subarray", js_int(3))).with("format", js_literal("s16")));
+    names.push(js_literal("SharedArrayBuffer")); sounds.push(source().with("data", shared.get("buffer")).with("format", js_literal("s16")));
+    var per_channel = js_array2(pack(one(accepts.exact.at(0)), js_literal("s16")), pack(one(accepts.exact.at(1)), js_literal("s16")));
+    names.push(js_literal("an array for each channel"));
+    sounds.push(js_object().with_number("sampleRate", Rate).with("data", per_channel).with("format", js_literal("s16")));
+    names.push(js_literal("AudioBuffer"));
+    sounds.push(source().with("length", js_int(6000)).with("getChannelData", js_function(channel_data, 0)));
+    var count = names.length();
+    for (var i: u32 = 0; i < count; i++) {
+        var name = names.at(i);
+        assert_deep_equal(encode_one(sounds.at(i)), wanted, name);
+        if name.equals("SharedArrayBuffer") {
+            var settings = options();
+            settings.count = 1;
+            settings.worker = true;
+            assert_deep_equal(packets_of(encode(one(sounds.at(i)), settings)), wanted, fmt("{} in a worker").v(name).js());
+        }
+    }
+    var formats: u8*[4] = {"s16", "s16-planar", "f32", "f32-planar"};
+    var likes: AudioDataLike[4] = default;
+    for (var f = 0; f < 4; f++) {
+        var format = js_text(formats[f]);
+        likes[f] = {bytes: pack(accepts.exact, format), planar: f % 2 == 1};
+        var audio_data = source().with("format", format).with("allocationSize", js_function(allocation_size, bits(usize, &likes[f])))
+            .with("copyTo", js_function_arguments(copy_plane, bits(usize, &likes[f])));
+        assert_deep_equal(encode_one(audio_data), wanted, fmt("AudioData with {}").s(formats[f]).js());
+    }
+}
+
+fn wav_sound(data: JsValue): JsValue { return js_object().with("data", data).with("format", js_literal("wav")); }
+
+fn wav_files(t: Test*): void {
+    var wanted = encode_one(exact_sound());
+    // A chunk with an odd size has a byte more.
+    var odd = js_parse('[76, 73, 83, 84, 3, 0, 0, 0, 1, 2, 3, 0]');
+    var formats: u8*[5] = {"s16", "s24", "s32", "f32", "f64"};
+    var variants = js_array();
+    variants.push(js_object());
+    variants.push(js_parse('{ extended: true }'));
+    variants.push(js_parse('{ size: 4294967295 }'));
+    variants.push(js_parse('{ size: 0 }'));
+    variants.push(js_object().with("extra", odd));
+    for (var f = 0; f < 5; f++) {
+        for (var v: u32 = 0; v < 5; v++) {
+            var settings = variants.at(v);
+            assert_deep_equal(encode_one(wav_sound(wav(accepts.exact, Rate, formats[f], settings))), wanted,
+                fmt("{} {}").s(formats[f]).j(settings).js());
+        }
+    }
+    var narrow: u8*[3] = {"u8", "alaw", "ulaw"};
+    for (var f = 0; f < 3; f++) {
+        var format = js_text(narrow[f]);
+        assert_deep_equal(encode_one(wav_sound(wav(accepts.exact, Rate, narrow[f], js_undefined()))),
+            encode_one(source().with("data", pack(accepts.exact, format)).with("format", format)), format);
+    }
+    var file = wav(accepts.exact, Rate, "s16", js_undefined());
+    assert_rejects(encode_one_settled(wav_sound(js_new1("Uint8Array", js_int(100)))), error_message("This is not a WAV file"), js_undefined());
+    assert_rejects(encode_one_settled(wav_sound(js_new1("Uint8Array", js_int(0)))), error_message("This is not a WAV file"), js_undefined());
+    assert_rejects(encode_one_settled(wav_sound(file.call2("subarray", js_int(0), js_int(40)))), error_message("The WAV file has no samples"), js_undefined());
+    var compressed = file.call0("slice");
+    compressed.set_at(20, js_int(17));
+    assert_rejects(encode_one_settled(wav_sound(compressed)), error_message("Unsupported WAV file: format 17 with 16 bits"), js_undefined());
+}
+
+fn wav_tail(t: Test*): void {
+    var wanted = encode_one(exact_sound());
+    var tail = js_parse('[76, 73, 83, 84, 200, 0, 0, 0]');
+    for (var i = 0; i < 200; i++) { tail.push(js_int(99)); }
+    var variants = js_array3(js_object().with("tail", tail), js_object().with("tail", tail).with("isLong", js_bool(true)),
+        js_parse('{ isLong: true }'));
+    for (var v: u32 = 0; v < 3; v++) {
+        var settings = variants.at(v);
+        assert_deep_equal(encode_one(wav_sound(wav(accepts.exact, Rate, "s16", settings))), wanted,
+            js_global("Object").call1("keys", settings).call0("join"));
+    }
+    var empty = wav(js_array2(js_array(), js_array()), Rate, "s16", js_object().with("tail", tail));
+    var settings = options();
+    settings.count = 1;
+    assert_equal(audio_track(encode(one(wav_sound(empty)), settings)), js_undefined(), js_undefined());
+}
+
+fn speakers(t: Test*): void {
+    var tones = js_array();
+    var frequencies: f64[4] = {440.0, 700.0, 1100.0, 1700.0};
+    for (var i = 0; i < 4; i++) { tones.push(exactly_16_bits(sine_gain(Rate, frequencies[i], 6000, 0.2))); }
+    var a = tones.at(0);
+    var b = tones.at(1);
+    var c = tones.at(2);
+    var d = tones.at(3);
+    var none = js_new1("Float32Array", js_int(6000));
+    var names: u8*[6] = {"3.1", "2.1", "4.0", "5.1 with its sides", "a mask for fewer channels", "speakers in the ceiling"};
+    var masks: i32[6] = {15, 11, 263, 1551, 3, 20483};
+    var layouts = js_array();
+    layouts.push(js_array2(js_array_of4(a, b, c, d), js_array_of6(a, b, c, d, none, none)));
+    layouts.push(js_array2(js_array3(a, b, d), js_array_of6(a, b, none, d, none, none)));
+    var seven = js_array_of6(a, b, c, none, d, none);
+    seven.push(none);
+    layouts.push(js_array2(js_array_of4(a, b, c, d), seven));
+    layouts.push(js_array2(js_array_of6(a, b, c, none, d, a), js_array_of6(a, b, c, none, d, a)));
+    layouts.push(js_array2(js_array3(a, b, c), js_array3(a, b, c)));
+    layouts.push(js_array2(js_array_of4(a, b, c, d), js_array_of4(a, b, c, d)));
+    for (var l = 0; l < 6; l++) {
+        var layout = layouts.at(convert(u32, l));
+        var sound = wav_sound(wav(layout.at(0), Rate, "s16", js_object().with("mask", js_int(masks[l]))));
+        var usual = js_object().with("data", layout.at(1)).with_number("sampleRate", Rate);
+        var counts: i32[2] = {2, 6};
+        for (var n = 0; n < 2; n++) {
+            assert_deep_equal(encode_for(sound, counts[n]), encode_for(usual, counts[n]), fmt("{} as {} channels").s(names[l]).i(counts[n]).js());
+        }
+    }
+}
+
+fn js_array_of4(a: JsValue, b: JsValue, c: JsValue, d: JsValue): JsValue { var array = js_array3(a, b, c); array.push(d); return array; }
+fn js_array_of6(a: JsValue, b: JsValue, c: JsValue, d: JsValue, e: JsValue, f: JsValue): JsValue {
+    var array = js_array_of4(a, b, c, d);
+    array.push(e);
+    array.push(f);
+    return array;
+}
+
+fn encode_for(sound: JsValue, channels: i32): JsValue {
+    var settings = options_track(js_parse('{ codec: "aac", sampleRate: 48000, bitrate: 128000 }').with("numberOfChannels", js_int(channels)));
+    settings.count = 1;
+    return packets_of(encode(one(sound), settings));
+}
+
+fn length_of(sounds: JsValue, track: JsValue): f64 {
+    var full = js_parse('{ codec: "opus", sampleRate: 48000, numberOfChannels: 2, bitrate: 64000 }');
+    if !track.is_undefined() { full.assign(track); }
+    var settings = options_track(full);
+    settings.count = 1;
+    var samples = audio_track(encode(sounds, settings)).get("samples");
+    var sum = 0.0;
+    var count = samples.length();
+    for (var i: u32 = 0; i < count; i++) { sum += samples.at(i).get_number("duration"); }
+    return sum;
+}
+
+fn piece_of(sample_rate: f64, channels: i32): JsValue {
+    return js_object().with("data", js_new1("Float32Array", js_int(128 * channels))).with_number("sampleRate", sample_rate)
+        .with("numberOfChannels", js_int(channels));
+}
+
+fn many_changes(t: Test*): void {
+    var first_sound = js_object().with("data", js_new1("Float32Array", js_int(9600))).with_number("sampleRate", Rate).with("numberOfChannels", js_int(1));
+    var delay = length_of(one(first_sound), js_undefined()) - 9600.0;
+    var rates: f64[6] = {44100.0, 44100.0, 44100.0, 32000.0, 11025.0, 96000.0};
+    var channel_counts: i32[6] = {1, 2, 1, 1, 3, 1};
+    for (var p = 0; p < 3; p++) {
+        var first = piece_of(rates[p * 2], channel_counts[p * 2]);
+        var second = piece_of(rates[p * 2 + 1], channel_counts[p * 2 + 1]);
+        var sounds = js_array();
+        for (var i = 0; i < 1000; i++) { sounds.push(i % 2 != 0 ? second : first); }
+        var length = length_of(sounds, js_undefined()) - delay;
+        var wanted = 500.0 * 128.0 * (Rate / rates[p * 2] + Rate / rates[p * 2 + 1]);
+        assert_ok_with(length >= wanted - 0.000001 && length < wanted + 1.0, fmt("{} samples instead of {}").n(length).n(wanted).js());
+    }
+    // The same sound, first in one channel and then in two, is the same as in two from the start.
+    var tone = sine(44100.0, 440.0, 8820);
+    var head = tone.call2("subarray", js_int(0), js_int(4001));
+    var rest = tone.call1("subarray", js_int(4001));
+    var split = js_array2(js_object().with("data", one(head)).with("sampleRate", js_int(44100)),
+        js_object().with("data", js_array2(rest, rest)).with("sampleRate", js_int(44100)));
+    var whole = one(js_object().with("data", js_array2(tone, tone)).with("sampleRate", js_int(44100)));
+    assert_deep_equal(encode_all(split), encode_all(whole), js_undefined());
+}
+
+fn encode_all(sounds: JsValue): JsValue {
+    var settings = options_track(js_parse('{ codec: "aac", sampleRate: 48000, numberOfChannels: 2, bitrate: 128000 }'));
+    settings.count = 1;
+    return packets_of(encode(sounds, settings));
+}
+
+fn rate_changes_halfway(t: Test*): void {
+    var sounds = js_array();
+    sounds.push(stereo());
+    sounds.push(js_object().with("data", sine(8000.0, 440.0, 8000)).with("sampleRate", js_int(8000)).with("numberOfChannels", js_int(1)));
+    var six = sine_gain(96000.0, 440.0, 96000, 0.1);
+    var channels = js_array();
+    for (var i = 0; i < 6; i++) { channels.push(six); }
+    sounds.push(js_object().with("data", channels).with("sampleRate", js_int(96000)));
+    var settings = options_track(js_parse('{ codec: "aac", sampleRate: 48000, numberOfChannels: 2 }'));
+    var sound = channel_of(decode_sound(save_mp4(encode(sounds, settings))), 2, 0);
+    var length = sound.get_number("length");
+    assert_ok_with(length >= 3.0 * Rate && length < 3.0 * Rate + 1024.0, fmt("{} samples").n(length).js());
+    // Left, center and the left side: 0.1 + 0.071 + 0.071
+    var gains: f64[3] = {0.5, 0.5, 0.2414};
+    for (var s: u32 = 0; s < 3; s++) {
+        var part = sound.call1("subarray", js_number(convert(f64, s) * Rate));
+        var ratio = signal_to_noise(part, sine_gain(Rate, 440.0, 48000, gains[s]), 3000, 48000 - 3000);
+        assert_ok_with(ratio > 20.0, fmt("second {}: {} dB").u(s).n(ratio).js());
+    }
+}
+
+fn accepts_suite(context: usize): void {
+    test("all formats", all_formats, 0);
+    test_options("one byte per sample sounds right", needs_ffmpeg(), 0.0, one_byte_sounds_right, 0);
+    test("typed arrays, views, and shared memory", typed_arrays, 0);
+    test("WAV files", wav_files, 0);
+    test("WAV files with something after the samples", wav_tail, 0);
+    test("the speakers of a WAV file", speakers, 0);
+    test("many changes neither delay the sound nor interrupt it", many_changes, 0);
+    test_options("another rate and other channels halfway", needs_ffmpeg(), 0.0, rate_changes_halfway, 0);
+}
+
+// ---------------------------------------------------------------- errors and the rest
+
+// assert.rejects(async () => encoder.addAudio(sound), { message })
+fn refuses(encoder: JsValue, sound: JsValue, message: JsValue): void {
+    assert_rejects(encoder.call1("addAudio", sound), js_object().with("message", message), js_undefined());
+}
+
+fn zero_size(context: usize, unused: JsValue): JsValue { return js_int(0); }
+
+fn errors(t: Test*): void {
+    var opened = open(t.context != 0, js_undefined());
+    var encoder = opened.encoder;
+    var data = js_new1("Uint8Array", js_int(12));
+    var sample_rate = js_int(48000);
+    refuses(encoder, js_object().with("data", data).with("sampleRate", sample_rate).with("numberOfChannels", js_int(1)),
+        js_literal("The audio data needs a format, such as \"s16\""));
+    refuses(encoder, js_object().with("data", js_array()).with("sampleRate", sample_rate), js_literal("The audio data has no channels"));
+    var kind = js_literal("Audio data must be a typed array or an ArrayBuffer");
+    var wrongs = js_array();
+    wrongs.push(js_undefined());
+    wrongs.push(js_null());
+    wrongs.push(js_new1("Blob", one(data)));
+    wrongs.push(js_int(12));
+    wrongs.push(js_literal("text"));
+    wrongs.push(js_parse('[0.1, 0.2]'));
+    for (var w: u32 = 0; w < 6; w++) {
+        var wrong = wrongs.at(w);
+        var is_array = js_global("Array").call1("isArray", wrong).truthy();
+        refuses(encoder, js_object().with("data", wrong).with("format", js_literal("f32")).with("sampleRate", sample_rate)
+            .with("numberOfChannels", js_int(is_array ? 2 : 1)), kind);
+    }
+    refuses(encoder, js_object().with("data", js_new1("Blob", one(data))).with("format", js_literal("wav")), kind);
+    refuses(encoder, js_object().with("data", data).with("format", js_literal("mp3")).with("sampleRate", sample_rate).with("numberOfChannels", js_int(1)),
+        js_literal("Unknown audio format: mp3"));
+    refuses(encoder, js_object().with("data", data).with("format", js_literal("u8be")).with("sampleRate", sample_rate).with("numberOfChannels", js_int(1)),
+        js_literal("Unknown audio format: u8be"));
+    refuses(encoder, js_object().with("data", data).with("format", js_literal("s16")).with("numberOfChannels", js_int(1)),
+        js_literal("sampleRate must be from 1000 to 1000000, not undefined"));
+    refuses(encoder, js_object().with("data", data).with("format", js_literal("s16")).with("sampleRate", sample_rate),
+        js_literal("numberOfChannels must be from 1 to 8, not undefined"));
+    refuses(encoder, js_object().with("data", data).with("format", js_literal("s16")).with("sampleRate", sample_rate).with("numberOfChannels", js_int(9)),
+        js_literal("numberOfChannels must be from 1 to 8, not 9"));
+    refuses(encoder, js_object().with("data", data).with("format", js_literal("s16")).with("sampleRate", sample_rate).with_number("numberOfChannels", 1.5),
+        js_literal("numberOfChannels must be an integer, not 1.5"));
+    refuses(encoder, js_object().with("data", data).with("format", js_literal("s16")).with("sampleRate", sample_rate).with("numberOfChannels", js_int(4)),
+        js_literal("12 bytes are not a whole number of s16 samples for 4 channels"));
+    refuses(encoder, js_object().with("data", data).with("format", js_literal("s16-planar")).with("sampleRate", sample_rate).with("numberOfChannels", js_int(4)),
+        js_literal("12 bytes are not a whole number of s16-planar samples for 4 channels"));
+    refuses(encoder, js_object().with("data", js_array2(data, data)).with("format", js_literal("s16")).with("sampleRate", sample_rate).with("numberOfChannels", js_int(1)),
+        js_literal("There are 2 arrays for 1 channels"));
+    refuses(encoder, js_object().with("data", js_array2(data, js_new1("Uint8Array", js_int(2)))).with("format", js_literal("s16")).with("sampleRate", sample_rate),
+        js_literal("14 bytes are not a whole number of s16 samples for 2 channels"));
+    var closed = js_object().with("format", js_null()).with("sampleRate", sample_rate).with("numberOfChannels", js_int(1))
+        .with("allocationSize", js_function(zero_size, 0)).with("copyTo", sound_tests.nothing);
+    refuses(encoder, closed, js_literal("The AudioData is closed, or its format is unknown"));
+    assert_throws(encoder.call1("addAudioTrack", js_parse('{ codec: "aac", sampleRate: 48000, numberOfChannels: 2, bitrate: 0 }')),
+        error_message("bitrate must be from 1 to 100000000, not 0"), js_undefined());
+    assert_throws(encoder.call1("addAudioTrack", js_parse('{ codec: "opus", sampleRate: 48000, numberOfChannels: 9, bitrate: 64000 }')),
+        error_message("numberOfChannels must be from 1 to 8, not 9"), js_undefined());
+    // None of that has changed anything.
+    wait(encoder.call1("addAudio", stereo()));
+    var message = "A video can have audio from addAudio or from addAudioChunk, but not from both";
+    assert_throws(encoder.call1("addAudioChunk", data), error_message(message), js_undefined());
+    assert_throws(encoder.call1("addAudioTrack", js_parse('{ codec: "aac", sampleRate: 48000, numberOfChannels: 2 }')),
+        error_message("There is already an audio track"), js_undefined());
+    wait(add(opened, frame(0)));
+    assert_ok(audio_track(wait(encoder.call0("finalize"))).get("samples").get_number("length") > 40.0, "more than 40 packets");
+    encoder.call0("delete").must();
+
+    var other = open(t.context != 0, js_undefined());
+    other.encoder.call1("addAudioTrack", js_parse('{ codec: "aac", sampleRate: 48000, numberOfChannels: 2, bitrate: 64000 }')).must();
+    other.encoder.call1("addAudioChunk", data).must();
+    refuses(other.encoder, stereo(), js_text(message));
+    other.encoder.call0("delete").must();
+}
+
+fn needs_audio_early(t: Test*): void {
+    var settings = js_object().with("groupOfPictures", js_int(2)).with("onData", sound_tests.nothing);
+    var opened = open(false, settings);
+    for (var i: u32 = 0; i < 3; i++) { add(opened, frame(i)).must(); }
+    assert_throws(opened.encoder.call1("addAudio", stereo()),
+        error_message("Add the audio track before the second group of pictures when using onData"), js_undefined());
+    opened.encoder.call0("delete").must();
+    var chunks = open(false, js_object().with("groupOfPictures", js_int(2)).with("onData", sound_tests.nothing));
+    chunks.encoder.call1("addAudioTrack", js_parse('{ codec: "aac", sampleRate: 48000, numberOfChannels: 2 }')).must();
+    for (var i: u32 = 0; i < 3; i++) { add(chunks, frame(i)).must(); }
+    assert_throws(chunks.encoder.call1("addAudio", stereo()),
+        error_message("With onData, addAudioTrack needs a bitrate for addAudio, and none for addAudioChunk"), js_undefined());
+    chunks.encoder.call0("delete").must();
+    var declared = open(false, js_object().with("groupOfPictures", js_int(2)).with("onData", sound_tests.nothing));
+    declared.encoder.call1("addAudioTrack", js_parse('{ codec: "aac", sampleRate: 48000, numberOfChannels: 2, bitrate: 96000 }')).must();
+    for (var i: u32 = 0; i < 3; i++) { add(declared, frame(i)).must(); }
+    declared.encoder.call1("addAudio", stereo()).must();
+    declared.encoder.call0("finalize").must();
+    declared.encoder.call0("delete").must();
+}
+
+struct Streamed { fails: bool; pieces: JsValue; }
+fn streamed_on_data(context: usize, piece: JsValue): JsValue {
+    var streamed = bits(Streamed*, context);
+    if streamed.fails { return js_throw(js_new1("Error", js_literal("The disk is full"))); }
+    streamed.pieces.push(piece);
+    return js_undefined();
+}
+
+fn finalize_again(t: Test*): void {
+    var settings = options();
+    settings.count = 1;
+    var wanted = packets_of(encode(one(stereo()), settings));
+    var opened = open(false, js_undefined());
+    opened.encoder.call1("addAudio", stereo()).must();
+    assert_throws(opened.encoder.call0("finalize"), error_message("No frames were added"), js_undefined());
+    add(opened, frame(0)).must();
+    assert_deep_equal(packets_of(opened.encoder.call0("finalize").must()), wanted, js_undefined());
+    opened.encoder.call0("delete").must();
+
+    var state: Streamed = {fails: true, pieces: js_array()};
+    var streamed = open(false, js_object().with("onData", js_function(streamed_on_data, bits(usize, &state))));
+    add(streamed, frame(0)).must();
+    streamed.encoder.call1("addAudio", stereo()).must();
+    assert_throws(streamed.encoder.call0("finalize"), error_message("The disk is full"), js_undefined());
+    state.fails = false;
+    streamed.encoder.call0("finalize").must(); // What was given to onData is gone, but nothing else breaks.
+    streamed.encoder.call0("delete").must();
+}
+
+fn sound_with_pictures(t: Test*): void {
+    var files = js_array();
+    for (var o = 0; o < 2; o++) {
+        var pieces = js_array();
+        var opened = open(o == 1, js_object().with("groupOfPictures", js_int(10)).with("onData", collector(pieces)));
+        opened.encoder.call1("addAudioTrack", js_parse('{ codec: "aac", sampleRate: 48000, numberOfChannels: 2, bitrate: 128000 }')).must();
+        wait(opened.encoder.call1("addAudio", stereo()));
+        for (var i: u32 = 0; i < 30; i++) { wait(add(opened, frame(i))); }
+        wait(opened.encoder.call0("finalize"));
+        opened.encoder.call0("delete").must();
+        files.push(js_global("Buffer").call1("concat", pieces));
+        var header = pieces.at(0);
+        var seconds = js_array();
+        var count = pieces.length();
+        for (var p: u32 = 1; p < count; p++) {
+            var joined = js_new1("Uint8Array", js_global("Buffer").call1("concat", js_array2(header, pieces.at(p))));
+            var samples = audio_track(joined).get("samples");
+            var sum = 0.0;
+            var sample_count = samples.length();
+            for (var s: u32 = 0; s < sample_count; s++) { sum += samples.at(s).get_number("duration"); }
+            seconds.push(js_number(sum / Rate));
+        }
+        assert_equal(seconds.get("length"), js_int(3), js_undefined());
+        // A third of a second in each, and the delay of the encoder in the last.
+        var text = fmt("{} seconds of sound").v(seconds.call0("join")).js();
+        for (var i: u32 = 0; i < 3; i++) {
+            assert_ok_with(f64_abs(seconds.at(i).number() - 1.0 / 3.0) < (i == 2 ? 0.08 : 0.03), text);
+        }
+    }
+    assert_ok(files.at(0).call1("equals", files.at(1)).truthy(), "The worker makes another file");
+}
+
+// More pictures and sounds than the container reads from its queues at once, in one file (context 0) or one fragment. The
+// sync encoder's queues are in its core's memory, the worker encoder's in JavaScript's.
+fn many_samples(t: Test*): void {
+    var sound = js_object().with("data", one(sine(Rate, 440.0, 8 * 48000))).with_number("sampleRate", Rate);
+    var files = js_array();
+    for (var o = 0; o < 2; o++) {
+        var pieces = js_array();
+        var settings = options();
+        settings.worker = o == 1;
+        settings.count = 600;
+        if t.context == 1 { settings.settings = js_object().with("groupOfPictures", js_int(600)).with("onData", collector(pieces)); }
+        var file = encode(one(sound), settings);
+        files.push(t.context == 1 ? js_concat_pieces(pieces) : file);
+    }
+    assert_equal(video_track(files.at(0)).get("samples").get("length"), js_int(600), js_literal("pictures"));
+    assert_ok(audio_track(files.at(0)).get("samples").get_number("length") > 370.0, "more than 370 packets of sound");
+    assert_equal(js_global("Buffer").call2("compare", files.at(0), files.at(1)), js_int(0), js_literal("The worker makes another file"));
+}
+
+fn delete_while_encoding(t: Test*): void {
+    var opened = open(true, js_undefined());
+    var sound = js_object().with("data", js_new1("Float32Array", js_number(Rate * 120.0))).with_number("sampleRate", Rate)
+        .with("numberOfChannels", js_int(1));
+    var pending = opened.encoder.call1("addAudio", sound).must();
+    opened.encoder.call0("delete").must();
+    assert_rejects(pending, error_message("The encoder was deleted"), js_undefined());
+}
+
+fn overwrite_samples(t: Test*): void {
+    var settings = options();
+    settings.count = 1;
+    var wanted = packets_of(encode(one(stereo()), settings));
+    var opened = open(true, js_undefined());
+    var data = js_array2(sound_tests.left.call0("slice"), sound_tests.right.call0("slice"));
+    var done = opened.encoder.call1("addAudio", js_object().with("data", data).with_number("sampleRate", Rate)).must();
+    data.at(0).call1("fill", js_int(1)).must();
+    data.at(1).call1("fill", js_int(1)).must();
+    wait(done);
+    wait(add(opened, frame(0)));
+    assert_deep_equal(packets_of(wait(opened.encoder.call0("finalize"))), wanted, js_undefined());
+    opened.encoder.call0("delete").must();
+}
+
+fn nothing(context: usize, unused: JsValue): JsValue { return js_undefined(); }
+
+fn register(): void {
+    package_open();
+    sound_tests.frames = patterns(width, height, 30).keep();
+    sound_tests.left = sine(Rate, 440.0, 48000).keep();
+    sound_tests.right = sine_gain(Rate, 1234.0, 48000, 0.3).keep();
+    sound_tests.stereo = js_object().with("data", js_array2(sound_tests.left, sound_tests.right)).with_number("sampleRate", Rate).keep();
+    sound_tests.nothing = js_function(nothing, 0).keep();
+    var short = js_array2(sound_tests.left.call2("subarray", js_int(0), js_int(6000)), sound_tests.right.call2("subarray", js_int(0), js_int(6000)));
+    accepts.short = short.keep();
+    accepts.exact = js_array2(exactly_16_bits(short.at(0)), exactly_16_bits(short.at(1))).keep();
+    accepts.source = js_object().with_number("sampleRate", Rate).with("numberOfChannels", js_int(2)).keep();
+    for (var c: usize = 0; c < 2; c++) { codec_tests(c); }
+    describe("what addAudio accepts", accepts_suite, 0);
+    test("sync: errors", errors, 0);
+    test("worker: errors", errors, 1);
+    test("a fragmented file needs to know its audio before the second group", needs_audio_early, 0);
+    test("finalize can be called again", finalize_again, 0);
+    test("with onData, sound comes with its pictures", sound_with_pictures, 0);
+    test("many pictures and sounds in one file", many_samples, 0);
+    test("many pictures and sounds in one fragment", many_samples, 1);
+    test("a worker encoder can be deleted while it encodes sound", delete_while_encoding, 0);
+    test("the samples may be overwritten as soon as addAudio returns", overwrite_samples, 0);
+}
+
+export fn test_main(host: u32): u32 { return run_test_file(host, register); }

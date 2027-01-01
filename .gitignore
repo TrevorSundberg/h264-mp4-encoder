@@ -1,6 +1,8 @@
 node_modules
-build
-dist
-embuild
-.toolchain
+/build
+/dist
+/embuild
+/.toolchain
 *.tgz
+# Written by the build (scripts/build): emitted shaders as Tower modules.
+/src/generated

@@ -1,0 +1,38 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// shrink: the pictures that are a quarter as wide and high, and checksums of what they show.
+import tower;
+import library.float_vectors;
+import library.vector_lanes;
+import library.vector_bits;
+import library.graphics.shader_modules;
+import shader_common;
+
+/// A checksum of all pixels behind a word, to tell what has changed
+[private] var checksum: u32;
+
+/// The mean of 4x4 pixels.
+fn mean(x: u32, y: u32): u32 {
+    var sum: u32 = 0;
+    for (var i: u32 = 0; i < 4; i++) {
+        var word = picture[(y * 4 + i) * LUMA + x];
+        sum += (word & 0xff00ff) + ((word >> 8) & 0xff00ff);
+        checksum = (checksum ^ word) * 16777619;
+    }
+    return ((sum & 0xffff) + (sum >> 16) + 8) >> 4;
+}
+
+[compute(8, 8, 1)]
+fn shrink(invocation: ComputeInvocation): void {
+    var id = invocation.global_id;
+    if id.x >= LOW_WORDS || id.y >= LOW_ROWS { return; }
+    var y = bits(u32, clamp(bits(i32, id.y) - LOW_PAD, 0, bits(i32, ROWS) * 4 - 1));
+    var word: u32 = 0;
+    for (var i: i32 = 0; i < 4; i++) {
+        var x = bits(u32, clamp(bits(i32, id.x) * 4 + i - LOW_PAD, 0, bits(i32, COLUMNS) * 4 - 1));
+        word |= mean(x, y) << bits(u32, i * 8);
+    }
+    var at = (frame.low * LOW_ROWS + id.y) * LOW_WORDS + id.x;
+    low[at] = word;
+    prints[at] = checksum;
+}

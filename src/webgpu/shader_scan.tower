@@ -1,0 +1,79 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// A running total over all macroblocks, in one workgroup: each invocation goes through its share
+// twice, four at a time, as most of the time is spent waiting for memory. S says what is summed
+// (RunsScan, StartsScan): the value of a macroblock, how two combine, what to store with the total
+// of all before, and what to store at the end.
+import tower;
+import library.float_vectors;
+import library.vector_lanes;
+import library.vector_bits;
+import library.graphics.shader_modules;
+import shader_common;
+
+/// Macroblocks of an invocation: ceil(COUNT / 1024) * 4.
+[override] var SCAN_SHARE: u32;
+
+struct RunsScan { unused: u32; }
+struct StartsScan { unused: u32; }
+
+[workgroup] var totals: u32[256];
+[workgroup] var before: u32[16];
+
+fn value_of(S: type, i: u32): u32 {
+    var mb = min(i, COUNT - 1);
+    comptime if type_value(S) == type_value(RunsScan) {
+        // The number of the last macroblock that is not skipped, plus one.
+        var value = (blocks[mb * BLOCK] & SKIP) != 0 ? 0 : mb + 1;
+        return i < COUNT ? value : 0;
+    } else {
+        // `measure` has left the length of each where its start will be.
+        var value = blocks[mb * BLOCK + START];
+        return i < COUNT ? value : 0;
+    }
+}
+fn values_of(S: type, i: u32): u32_4 { return {value_of(S, i), value_of(S, i + 1), value_of(S, i + 2), value_of(S, i + 3)}; }
+fn combine(S: type, a: u32, b: u32): u32 {
+    comptime if type_value(S) == type_value(RunsScan) { return max(a, b); } else { return a + b; }
+}
+
+fn scan(S: type, id: u32): void {
+    var first = id * SCAN_SHARE;
+    var total: u32 = 0;
+    for (var i = first; i < first + SCAN_SHARE; i += 4) {
+        var values = values_of(S, i);
+        total = combine(S, total, combine(S, combine(S, values.x, values.y), combine(S, values.z, values.w)));
+    }
+    totals[id] = total;
+    workgroup_barrier();
+    // Running totals within each 16 of those, and then of the sixteens
+    if id < 16 {
+        total = 0;
+        for (var i = id * 16; i < id * 16 + 16; i++) { total = combine(S, total, totals[i]); totals[i] = total; }
+    }
+    workgroup_barrier();
+    if id == 0 {
+        total = 0;
+        for (var i: u32 = 0; i < 16; i++) { before[i] = total; total = combine(S, total, totals[i * 16 + 15]); }
+    }
+    workgroup_barrier();
+    total = before[id / 16];
+    if id % 16 > 0 { total = combine(S, total, totals[id - 1]); }
+    for (var i = first; i < first + SCAN_SHARE; i += 4) {
+        var values = values_of(S, i);
+        for (var j: u32 = 0; j < 4; j++) {
+            var mb = i + j;
+            if mb < COUNT {
+                comptime if type_value(S) == type_value(RunsScan) {
+                    blocks[mb * BLOCK + RUN] = mb - total;
+                } else {
+                    blocks[mb * BLOCK + START] = frame.start + total;
+                }
+            }
+            total = combine(S, total, lane(values, j));
+        }
+    }
+    if id == 255 {
+        comptime if type_value(S) == type_value(RunsScan) { coded[1] = COUNT - total; } else { coded[0] = total; }
+    }
+}

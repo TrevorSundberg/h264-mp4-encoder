@@ -1,0 +1,358 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// H.264 encoder of the module: raw frames in, length-prefixed (AVCC) access units out. The encoder itself is in
+// src/h264; this file converts and queues its input, and turns its output into the samples of an MP4 file.
+import tower;
+import hme;
+import memory;
+import .h264.types;
+import .h264.encoder;
+import .color.color;
+import library.float_math;
+
+// Motion vectors are 16-bit quarter pixels, which caps each side below 8192. The largest
+// H.264 level allows 139264 macroblocks.
+var MAX_SIDE: u32 = 8176;
+var MAX_MACROBLOCKS: u32 = 139264;
+var MAX_PARAMETER_SET: u32 = 64;
+
+struct hme_encoder {
+    width: u32;             // Of the input.
+    height: u32;
+    gop: u32;
+    matrix: u32;
+    denoise: u32;
+    speed: u32;
+    qp: u32;
+    kbps: u32;
+    nalu_bytes: u32;
+    fps: f64;
+
+    frame_in_group: u32;
+    group: u32;
+
+    persist: Encoder*;
+    scratch: Scratch*;
+    converted: u8*;
+    converted_format: u32;
+    input: u8*;
+    input_capacity: usize;
+
+    output: u8*;
+    output_size: u32;
+    is_key: u32;
+    sps: u8[64];            // MAX_PARAMETER_SET
+    pps: u8[64];
+    sps_size: u32;
+    pps_size: u32;
+    failed: u32;
+    alive: u32;             // EncoderAlive until destroy. Not at the start, where a freed block has words of the heap.
+}
+
+// The mark of a live encoder. hme_encoder_destroy clears it before it frees the encoder, so that destroying the same
+// encoder again does nothing: a block freed twice would break the free list of the heap.
+var EncoderAlive: u32 = 2779096485;
+
+fn align_16(value: u32): u32 { return (value + 15) & ~convert(u32, 15); }
+fn align_2(value: u32): u32 { return (value + 1) & ~convert(u32, 1); }
+
+fn clamp_u32(value: u32, low: u32, high: u32): u32 {
+    return value < low ? low : value > high ? high : value;
+}
+
+// Returns null if the size is unsupported or memory ran out. A gop of 0 means that only the
+// first frame is a key frame. fps and kbps only choose the H.264 level and buffer model. The video
+// has an even size: the last column or row of an odd one is repeated. The planes of chroma then have
+// one more column or row than half as many, for the last pixels.
+export fn hme_encoder_create(width: u32, height: u32, gop: u32,
+                             denoise: u32, matrix: u32, fps: f64, kbps: u32): hme_encoder* {
+    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE ||
+        (align_16(width) / 16) * (align_16(height) / 16) > MAX_MACROBLOCKS || gop > 2147483647 || !(fps > 0.0) {
+        return null;
+    }
+
+    var encoder = alloc(hme_encoder, 1);
+    if encoder == null {
+        return null;
+    }
+    *encoder = default;
+    encoder.alive = EncoderAlive;
+    encoder.width = width;
+    encoder.height = height;
+    encoder.gop = gop;
+    encoder.matrix = matrix;
+    encoder.denoise = denoise != 0 ? 1 : 0;
+    hme_encoder_rate(encoder, 0, 33, kbps, fps, 0);
+
+    var param: CreateParams = default;
+    param.width = bits(i32, align_2(width));
+    param.height = bits(i32, align_2(height));
+    param.gop = bits(i32, gop);
+    param.const_input_flag = 1;
+    param.temporal_denoise_flag = bits(i32, encoder.denoise);
+    // One second of video, so key frames can spend what they need.
+    param.vbv_size_bytes = bits(i32, clamp_u32(kbps, 100, 800000) * 125);
+    param.macroblocks_per_second = convert(f64, align_16(width) / 16) * convert(f64, align_16(height) / 16) * fps;
+    param.vui_matrix = matrix == Matrix.Bt601 ? 6 : 1;
+
+    var persist_size = 0;
+    var scratch_size = 0;
+    if H264E_sizeof(&param, &persist_size, &scratch_size) == H264E_STATUS_SUCCESS {
+        encoder.persist = bits(Encoder*, aligned(convert(usize, persist_size)));
+        encoder.scratch = bits(Scratch*, aligned(convert(usize, scratch_size)));
+    }
+    if encoder.persist == null || encoder.scratch == null ||
+        H264E_init(encoder.persist, &param) != H264E_STATUS_SUCCESS {
+        hme_encoder_destroy(encoder);
+        return null;
+    }
+    return encoder;
+}
+
+export fn hme_encoder_destroy(encoder: hme_encoder*): void {
+    if encoder != null && encoder.alive == EncoderAlive {
+        encoder.alive = 0;
+        release(bits(u8*, encoder.persist));
+        release(bits(u8*, encoder.scratch));
+        release(encoder.converted);
+        release(encoder.input);
+        encoder.persist = null;
+        encoder.scratch = null;
+        encoder.converted = null;
+        encoder.input = null;
+        free(encoder);
+    }
+}
+
+// May be called before any frame. kbps of 0 selects constant quantization at qp.
+export fn hme_encoder_rate(encoder: hme_encoder*, speed: u32, qp: u32, kbps: u32, fps: f64, nalu_bytes: u32): void {
+    encoder.speed = clamp_u32(speed, 0, 10);
+    encoder.qp = clamp_u32(qp, 10, 51);
+    encoder.kbps = clamp_u32(kbps, 0, 800000);
+    encoder.fps = fps > 0.0 ? fps : 30.0;
+    encoder.nalu_bytes = clamp_u32(nalu_bytes, 0, 2147483647 / 8);
+}
+
+fn hme_encoder_input_size(encoder: hme_encoder*, format: u32): usize {
+    var pixels = convert(usize, encoder.width) * encoder.height;
+    var chroma = convert(usize, align_2(encoder.width) / 2) * (align_2(encoder.height) / 2);
+    var bytes = pixel_bytes(format);
+    return bytes != 0 ? pixels * bytes : pixels + 2 * chroma;
+}
+
+// Where the caller writes the next frame. Allocated on first use; may grow (and so detach
+// any view of) the linear memory. Null if memory ran out.
+export fn hme_encoder_input(encoder: hme_encoder*, format: u32): u8* {
+    var size = hme_encoder_input_size(encoder, format);
+    if size > encoder.input_capacity {
+        release(encoder.input);
+        encoder.input = aligned(size);
+        encoder.input_capacity = encoder.input != null ? size : 0;
+    }
+    return encoder.input;
+}
+
+fn copy_plane(out: u8*, out_stride: usize, input: u8*, width: usize, height: usize): void {
+    for (var row: usize = 0; row < height; row++) {
+        copy(out + row * out_stride, input + row * width, width);
+    }
+}
+
+// The encoder writes every NAL unit into one buffer behind 4-byte start codes. Swapping each start
+// code for a length yields the MP4 sample in place, with no copy.
+fn on_nalu(data: u8*, size: i32, context: void*): void {
+    var encoder = bits(hme_encoder*, context);
+    var nal_type = convert(u32, data[0] & 31);
+    if nal_type == 7 || nal_type == 8 {
+        if size > bits(i32, MAX_PARAMETER_SET) {
+            encoder.failed = 1;
+            return;
+        }
+        copy(nal_type == 7 ? &encoder.sps[0] : &encoder.pps[0], data, convert(usize, size));
+        if nal_type == 7 { encoder.sps_size = bits(u32, size); } else { encoder.pps_size = bits(u32, size); }
+        return;
+    }
+    var prefix = data - 4;
+    prefix[0] = convert(u8, (size >> 24) & 255);
+    prefix[1] = convert(u8, (size >> 16) & 255);
+    prefix[2] = convert(u8, (size >> 8) & 255);
+    prefix[3] = convert(u8, size & 255);
+    if encoder.output_size == 0 {
+        encoder.output = prefix;
+    }
+    encoder.output_size += bits(u32, size) + 4;
+}
+
+// Makes the next frame an IDR and drops all state carried over from earlier frames, so the
+// result depends only on the frames of this group. Groups encoded by separate instances can
+// therefore be concatenated. Adjacent groups must differ in the low bit of index.
+export fn hme_encoder_begin_group(encoder: hme_encoder*, index: u32): void {
+    encoder.frame_in_group = 0;
+    encoder.group = index;
+}
+
+// The planes inside one block of plane_size bytes.
+fn planes_at(encoder: hme_encoder*, block: u8*, rows: u32): Planes {
+    var y_size = convert(usize, align_16(encoder.width)) * rows;
+    return { y: block, u: block + y_size, v: block + y_size * 5 / 4, y_stride: align_16(encoder.width), uv_stride: align_16(encoder.width) / 2 };
+}
+
+fn plane_size(encoder: hme_encoder*, rows: u32): usize {
+    return convert(usize, align_16(encoder.width)) * rows * 3 / 2;
+}
+
+// Converts rows of the input, of which first is even, to the start of the planes. The last column and
+// the last row of an odd size are repeated, as the planes of the encoder are always even.
+fn convert_input(encoder: hme_encoder*, format: u32, first: u32, rows: u32, planes: Planes*): void {
+    var width = encoder.width;
+    var columns = align_2(width) / 2;
+    var pixels = convert(usize, width) * encoder.height;
+    var skipped = convert(usize, width) * first;
+    if pixel_bytes(format) != 0 {
+        hme_convert_rgb(encoder.input + skipped * pixel_bytes(format), width, rows, format, encoder.matrix, planes);
+        return;
+    }
+    copy_plane(planes.y, planes.y_stride, encoder.input + skipped, width, rows);
+    for (var row: u32 = 0; row < rows && width % 2 != 0; row++) {
+        var end = planes.y + convert(usize, row) * planes.y_stride + width;
+        *end = end[-1];
+    }
+    if rows % 2 != 0 {
+        var below = planes.y + convert(usize, rows) * planes.y_stride;
+        copy(below, below - planes.y_stride, convert(usize, align_2(width)));
+    }
+    var chroma = convert(usize, columns) * (align_2(encoder.height) / 2);
+    var before = convert(usize, columns) * (first / 2);
+    if format == Format.Nv12 {
+        hme_split_nv12(encoder.input + pixels + before * 2, width, rows, planes);
+        return;
+    }
+    copy_plane(planes.u, planes.uv_stride, encoder.input + pixels + before, columns, align_2(rows) / 2);
+    copy_plane(planes.v, planes.uv_stride, encoder.input + pixels + chroma + before, columns, align_2(rows) / 2);
+}
+
+// Converts a row of macroblocks right before it is encoded, always to the same place, which stays in the cache.
+fn on_row(mb_y: i32, input: YuvPlanes*, context: void*): void {
+    var encoder = bits(hme_encoder*, context);
+    var planes = planes_at(encoder, encoder.converted, 16);
+    var first = bits(u32, mb_y) * 16;
+    var left = encoder.height - first;
+    convert_input(encoder, encoder.converted_format, first, left < 16 ? left : 16, &planes);
+    // Where a whole picture would start. That is outside of the buffer, so calculate with numbers and not with
+    // pointers.
+    input.yuv[0] = bits(u8*, bits(usize, planes.y) - convert(usize, first) * planes.y_stride);
+    input.yuv[1] = bits(u8*, bits(usize, planes.u) - convert(usize, first) / 2 * planes.uv_stride);
+    input.yuv[2] = bits(u8*, bits(usize, planes.v) - convert(usize, first) / 2 * planes.uv_stride);
+}
+
+fn has_input(encoder: hme_encoder*, format: u32): bool {
+    return format < Format.Count && encoder.input_capacity >= hme_encoder_input_size(encoder, format);
+}
+
+// Encodes the frame in hme_encoder_input. Returns the access unit size, or a negative Status.
+export fn hme_encoder_encode(encoder: hme_encoder*, format: u32): i32 {
+    if !has_input(encoder, format) {
+        return Status.ErrorArgument;
+    }
+    if format == Format.I420 && encoder.width % 16 == 0 && encoder.height % 2 == 0 {
+        return encode_planes(encoder, planes_at(encoder, encoder.input, encoder.height), false); // Already laid out as needed.
+    }
+    // The denoise filter needs the whole frame first.
+    var rows = encoder.denoise != 0 ? align_2(encoder.height) : 16;
+    if encoder.converted == null {
+        encoder.converted = aligned(plane_size(encoder, rows));
+        if encoder.converted == null {
+            return Status.ErrorMemory;
+        }
+    }
+    var planes = planes_at(encoder, encoder.converted, rows);
+    encoder.converted_format = format;
+    if encoder.denoise != 0 {
+        convert_input(encoder, format, 0, encoder.height, &planes);
+    }
+    return encode_planes(encoder, planes, encoder.denoise == 0);
+}
+
+// The same in two steps, to queue frames in their smallest form. store converts the frame in
+// hme_encoder_input into a new hme_alloc block (null if memory ran out) that the caller frees
+// after encoding it.
+export fn hme_encoder_store(encoder: hme_encoder*, format: u32): u8* {
+    var rows = align_2(encoder.height);
+    var stored = has_input(encoder, format) ? hme_alloc(plane_size(encoder, rows)) : null;
+    if stored != null {
+        var planes = planes_at(encoder, stored, rows);
+        convert_input(encoder, format, 0, encoder.height, &planes);
+    }
+    return stored;
+}
+
+// Internal link to the worker, omitted from the public exports. As in hme_encoder_store, but the caller copies
+// a few rows of RGB at a time. Every group starts on an even row so a chroma sample never straddles two groups.
+export fn hme_encoder_store_rgb_rows(encoder: hme_encoder*, format: u32, pixels: u8*, first: u32, rows: u32, block: u8*): u8* {
+    var height = align_2(encoder.height);
+    var stored = first == 0 ? hme_alloc(plane_size(encoder, height)) : block;
+    if stored == null { return null; }
+    var planes = planes_at(encoder, stored, height);
+    planes.y = planes.y + first * planes.y_stride;
+    planes.u = planes.u + first / 2 * planes.uv_stride;
+    planes.v = planes.v + first / 2 * planes.uv_stride;
+    hme_convert_rgb(pixels, encoder.width, rows, format, encoder.matrix, &planes);
+    return stored;
+}
+
+export fn hme_encoder_encode_stored(encoder: hme_encoder*, stored: u8*): i32 {
+    return stored != null ? encode_planes(encoder, planes_at(encoder, stored, align_2(encoder.height)), false) : Status.ErrorArgument;
+}
+
+fn encode_planes(encoder: hme_encoder*, planes: Planes, by_row: bool): i32 {
+    if encoder.gop != 0 && encoder.frame_in_group >= encoder.gop {
+        hme_encoder_begin_group(encoder, encoder.group + 1);
+    }
+    encoder.is_key = encoder.frame_in_group == 0 ? 1 : 0;
+    if encoder.is_key != 0 {
+        H264E_begin_group(encoder.persist, bits(i32, encoder.group & 1), encoder.kbps == 0 ? 1 : 0);
+    }
+
+    var run: RunParams = default;
+    run.frame_type = encoder.is_key != 0 ? H264E_FRAME_TYPE_KEY : H264E_FRAME_TYPE_P;
+    run.encode_speed = bits(i32, encoder.speed);
+    run.desired_nalu_bytes = bits(i32, encoder.nalu_bytes);
+    if encoder.kbps != 0 {
+        var bytes = convert(f64, encoder.kbps) * 125.0 / encoder.fps;
+        run.desired_frame_bytes = bytes < 1.0 ? 1 : bytes > convert(f64, 2147483647 / 128) ? 2147483647 / 128 : i32_trunc_sat_f64(bytes);
+        run.qp_min = 10;
+        run.qp_max = 50;
+    } else {
+        run.qp_min = bits(i32, encoder.qp);
+        run.qp_max = bits(i32, encoder.qp);
+    }
+    run.nalu_callback = on_nalu;
+    run.nalu_callback_token = encoder;
+    run.row_callback = by_row ? on_row : null;
+
+    var frame: YuvPlanes;
+    frame.yuv[0] = planes.y;
+    frame.yuv[1] = planes.u;
+    frame.yuv[2] = planes.v;
+    frame.stride[0] = bits(i32, planes.y_stride);
+    frame.stride[1] = bits(i32, planes.uv_stride);
+    frame.stride[2] = bits(i32, planes.uv_stride);
+    var coded: u8* = null;
+    var coded_size = 0;
+    encoder.output = null;
+    encoder.output_size = 0;
+    encoder.failed = 0;
+    if H264E_encode(encoder.persist, encoder.scratch, &run, &frame, &coded, &coded_size) != H264E_STATUS_SUCCESS ||
+        encoder.failed != 0 || encoder.output_size == 0 {
+        return Status.ErrorEncode;
+    }
+    encoder.frame_in_group++;
+    return bits(i32, encoder.output_size);
+}
+
+export fn hme_encoder_output(encoder: hme_encoder*): u8* { return encoder.output; }
+export fn hme_encoder_is_key(encoder: hme_encoder*): u32 { return encoder.is_key; }
+export fn hme_encoder_sps(encoder: hme_encoder*): u8* { return &encoder.sps[0]; }
+export fn hme_encoder_sps_size(encoder: hme_encoder*): u32 { return encoder.sps_size; }
+export fn hme_encoder_pps(encoder: hme_encoder*): u8* { return &encoder.pps[0]; }
+export fn hme_encoder_pps_size(encoder: hme_encoder*): u32 { return encoder.pps_size; }

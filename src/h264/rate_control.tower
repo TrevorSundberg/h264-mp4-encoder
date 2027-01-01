@@ -1,0 +1,348 @@
+// Rate control: quantizer constants for a QP, frame bit budget, and the adaptation after each frame or macroblock.
+//
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md). Based on minih264, see THIRD_PARTY_LICENSES.md.
+//
+// Signed and unsigned numbers mix here: bits() reinterprets them, and all arithmetic wraps at 32 bits.
+import tower;
+import types;
+import tables;
+import standard;
+import kernels;
+import bitstream;
+import nal;
+import library.c_integers;
+
+// Fixed-point arithmetic
+
+// Product of two numbers in Q16
+fn mul32x32shr16(x: u32, y: u32): u32 {
+    var r = (x >> 16) * (y & 65535) + x * (y >> 16) + ((y & 65535) * (x & 65535) >> 16);
+    return r;
+}
+
+// Integer division with a result in Q16
+fn div_q16(numer: u32, denum: u32): u32 {
+    var f: u32 = 1 << clz32(denum);
+    for (;;) {
+        denum = denum * f >> 16;
+        numer = mul32x32shr16(numer, f);
+        f = 131072 - denum;     // (1 << 17) - denum
+        if denum == 65535 {
+            break;
+        }
+    }
+    return numer;
+}
+
+// Largest thr with thr*q <= 65536 - round. q is a positive quantizer (at least 22), and
+// the numerator is in [32768, 98303], so the exact quotient fits in 16 bits.
+fn rc_rnd2thr(round: i32, q: i32): u16 {
+    return convert(u16, (65536 - round) / q);
+}
+
+fn inter_dead_zone(enc: Encoder*, qp: i32): u16 {
+    return enc.slice.type == SLICE_TYPE_P ? g_rnd_inter[qp] : g_deadzonei[qp];
+}
+
+// Sets the quantizer constants (dead zone and rounding) for a QP
+fn rc_set_qp(enc: Encoder*, qp: i32): void {
+    qp = min(qp, enc.run_param.qp_max);
+    qp = max(qp, enc.run_param.qp_min);
+    qp = min(qp, 51);
+
+    if enc.rc.qp != qp {
+        enc.rc.qp = qp;
+
+        for (var cloop = 2; cloop != 0; cloop--) {
+            var qdat0 = &enc.rc.qdat[2 - cloop][0];
+            var qdat = qdat0;
+            var qp_div6 = qp*86 >> 9;
+            var qp_mod6 = qp - qp_div6*6;
+            var quant_coeff = &g_quant_coeff[qp_mod6*6];
+
+            // Quantizer and dequantizer
+            for (var i = 0; i < 3; i++) {
+                qdat[0] = wrap_u16(convert(i32, quant_coeff[0]) << 1 >> qp_div6);
+                qdat[1] = wrap_u16(convert(i32, quant_coeff[1]) << qp_div6);
+                qdat += 2;
+                quant_coeff += 2;
+            }
+
+            // Quantizer dead zone for P slices and chroma
+            qdat[0] = inter_dead_zone(enc, qp);
+            // Quantizer dead zone for I slices
+            qdat[1] = g_deadzonei[qp];
+
+            var thr_inter = convert(i32, g_thr_inter[qp]) - 32767;
+            var thr_inter2 = convert(i32, g_thr_inter2[qp]) - 32767;
+            qdat[2] = wrap_u16(thr_inter);
+            qdat[3] = wrap_u16(thr_inter2);
+            qdat += 4;
+
+            var thr0 = rc_rnd2thr(thr_inter, qdat0[0]);
+            var thr2 = rc_rnd2thr(thr_inter, qdat0[2]);
+            var thr1 = rc_rnd2thr(thr_inter, qdat0[4]);
+            qdat[0] = thr0; qdat[2] = thr0;
+            qdat[1] = thr2; qdat[3] = thr2;
+            qdat[4] = thr2; qdat[6] = thr2;
+            qdat[5] = thr1; qdat[7] = thr1;
+            qdat += 8;
+            thr0 = rc_rnd2thr(thr_inter2, qdat0[0]);
+            thr2 = rc_rnd2thr(thr_inter2, qdat0[2]);
+            thr1 = rc_rnd2thr(thr_inter2, qdat0[4]);
+            qdat[0] = thr0; qdat[2] = thr0;
+            qdat[1] = thr2; qdat[3] = thr2;
+            qdat[4] = thr2; qdat[6] = thr2;
+            qdat[5] = thr1; qdat[7] = thr1;
+            qdat += 8;
+            qdat[0] = qdat0[0]; qdat[2] = qdat0[0];
+            qdat[1] = qdat0[2]; qdat[3] = qdat0[2];
+            qdat[4] = qdat0[2]; qdat[6] = qdat0[2];
+            qdat[5] = qdat0[4]; qdat[7] = qdat0[4];
+            qdat += 8;
+            qdat[0] = qdat0[1]; qdat[2] = qdat0[1];
+            qdat[1] = qdat0[3]; qdat[3] = qdat0[3];
+            qdat[4] = qdat0[3]; qdat[6] = qdat0[3];
+            qdat[5] = qdat0[5]; qdat[7] = qdat0[5];
+
+            qp = qpy2qpc[qp + DQP_CHROMA];
+        }
+    }
+}
+
+// Estimates the bit budget and the QP of a frame:
+//   1. the size of I and P macroblocks at the same quality,
+//   2. the size of the I frame,
+//   3. the VBV level to return to
+fn rc_estimate_qp(enc: Encoder*, is_intra: i32, is_refers_to_long_term: i32): i32 {
+    // With constant quantization, the two budget limits below are both zero, as are nominal_p
+    // and the target drift. Keep the same buffer model in case a later frame asks for a bit rate.
+    if enc.run_param.desired_frame_bytes == 0 && enc.run_param.qp_min == enc.run_param.qp_max {
+        if is_intra != 0 || (H264E_RATE_CONTROL_GOLDEN_FRAMES && is_refers_to_long_term != 0) {
+            enc.rc.vbv_target_level = enc.rc.vbv_bits;
+        }
+        enc.rc.vbv_target_level = max(enc.rc.vbv_target_level, 0);
+        enc.rc.bit_budget = 0;
+        return enc.run_param.qp_min;
+    }
+    var np = min(bits(u32, enc.param.gop) - 1, convert(u32, 63));
+    var nmb = enc.frame.nmb;
+
+    var qp = -1;
+    var add_bits: i32;
+    var bit_budget = enc.run_param.desired_frame_bytes*8;
+    var nominal_p: i32;
+    var gop_bits: i32;
+
+    // Estimate the QP
+    for (;;) {
+        qp++;
+        gop_bits = bits(i32, convert(u32, bits_per_mb[0][qp])*np + bits_per_mb[1][qp]);
+        if !(convert(i64, gop_bits)*nmb > convert(i64, np + 1)*enc.run_param.desired_frame_bytes*8 && qp < 40) {
+            break;
+        }
+    }
+
+    // desired*gop = i + p*(gop-1);   i/p = alpha;
+    // p = desired * gop / (gop-1+alpha) and i = p*alpha or i = (desired-p)*gop + p;
+    var peak_factor_q16 = div_q16(convert(u32, bits_per_mb[1][qp]) << 16, convert(u32, bits_per_mb[0][qp]) << 16);
+    if np != 0 {
+        var ratio_q16 = div_q16((np + 1) << 16, (np << 16) + peak_factor_q16);
+        nominal_p = bits(i32, mul32x32shr16(bits(u32, enc.run_param.desired_frame_bytes*8), ratio_q16));
+    } else {
+        nominal_p = 0;
+    }
+
+    var stationary_vbv_level = min(enc.param.vbv_size_bytes*8 >> 4, enc.run_param.desired_frame_bytes*8);
+
+    if is_intra != 0 {
+        // If all frames are key frames, each of them gets the whole budget, not none of it
+        var nominal_i = np != 0 ? bits(i32, mul32x32shr16(bits(u32, nominal_p), peak_factor_q16)) : bit_budget;
+        add_bits = nominal_i - bit_budget;
+    } else if H264E_RATE_CONTROL_GOLDEN_FRAMES && is_refers_to_long_term != 0 {
+        var d_qp = enc.rc.max_dqp - enc.rc.dqp_smooth;
+        d_qp = max(d_qp, 2);
+        d_qp = min(d_qp, 12);
+        d_qp = d_qp * 4 * 85 >> 8;
+
+        var peak_factor_golden_q16 = (peak_factor_q16 - 65536) * bits(u32, d_qp) >> 4;
+        var nominal_golden = bits(i32, bits(u32, nominal_p) + mul32x32shr16(bits(u32, nominal_p), peak_factor_golden_q16));
+        add_bits = nominal_golden - bit_budget;
+    } else {
+        add_bits = nominal_p - bit_budget;
+
+        // Drift to the stationary level
+        if enc.param.vbv_size_bytes != 0 {
+            add_bits += (enc.rc.vbv_target_level - enc.rc.vbv_bits) >> 4;
+        }
+    }
+    if enc.param.vbv_size_bytes != 0 {
+        add_bits = min(add_bits, enc.param.vbv_size_bytes*7 - enc.rc.vbv_bits);
+    }
+
+    bit_budget += add_bits;
+    bit_budget = min(bit_budget, enc.run_param.desired_frame_bytes*8*16);
+    bit_budget = max(bit_budget, enc.run_param.desired_frame_bytes*8 >> 2);
+
+    if is_intra != 0 || (H264E_RATE_CONTROL_GOLDEN_FRAMES && is_refers_to_long_term != 0) {
+        // Raise the VBV target for the load of an I frame, so that the QP does not adapt to it afterwards
+        enc.rc.vbv_target_level = enc.rc.vbv_bits + bit_budget - enc.run_param.desired_frame_bytes*8;
+    }
+
+    // Let the VBV target drift slowly to the stationary level...
+    enc.rc.vbv_target_level -= enc.run_param.desired_frame_bytes*8 - nominal_p;
+
+    // ...until it is reached
+    enc.rc.vbv_target_level = max(enc.rc.vbv_target_level, stationary_vbv_level);
+
+    enc.rc.bit_budget = bit_budget;
+
+    if enc.param.fine_rate_control_flag != 0 && enc.frame.num != 0 {
+        qp = enc.rc.qp_smooth >> 8;
+    } else {
+        if H264E_RATE_CONTROL_GOLDEN_FRAMES && is_refers_to_long_term != 0 {
+            for (qp = 0; qp < 42 - 1; qp++) {
+                if ((convert(i32, bits_per_mb[0][qp]) + bits_per_mb[1][qp]) >> 1)*nmb < bit_budget {
+                    break;
+                }
+            }
+        } else {
+            var bits_row = &bits_per_mb[is_intra != 0 ? 1 : 0][0];
+            for (qp = 0; qp < 42 - 1; qp++) {
+                if convert(i32, bits_row[qp])*nmb < bit_budget {
+                    break;
+                }
+            }
+        }
+        qp += MIN_QP;
+
+        if H264E_RATE_CONTROL_GOLDEN_FRAMES && is_refers_to_long_term != 0 {
+            var dqp = max(enc.rc.max_dqp, enc.rc.dqp_smooth);
+            dqp = min(dqp, enc.rc.dqp_smooth + 6);
+            qp += dqp;
+            qp = max(enc.rc.prev_qp, qp);
+        } else {
+            qp += enc.rc.dqp_smooth;
+        }
+
+        // Motion compensation works less well from a reference with a high QP, so the QP should increase
+        if enc.rc.prev_qp > qp + 1 {
+            qp = (enc.rc.prev_qp + qp + 1)/2;
+        }
+    }
+
+    return qp;
+}
+
+fn rc_frame_start(enc: Encoder*, is_intra: i32, is_refers_to_long_term: i32): i32 {
+    var previous = enc.rc.qp;
+    rc_set_qp(enc, rc_estimate_qp(enc, is_intra, is_refers_to_long_term));
+    var qp = enc.rc.qp;
+    if previous == qp {
+        // Only the inter dead zones also depend on the slice type.
+        enc.rc.qdat[0][OFFS_RND_INTER] = inter_dead_zone(enc, qp);
+        enc.rc.qdat[1][OFFS_RND_INTER] = inter_dead_zone(enc, qpy2qpc[qp + DQP_CHROMA]);
+    }
+
+    enc.rc.qp_smooth = qp << 8;
+    enc.rc.prev_qp = qp;
+
+    return enc.rc.vbv_bits > enc.param.vbv_size_bytes*8 ? 1 : 0;
+}
+
+// Updates the state after a frame
+fn rc_frame_end(enc: Encoder*, intra_flag: i32, skip_flag: i32, is_refers_to_long_term: i32): void {
+    // 1. Adapt the QP offset
+    if skip_flag == 0 {
+        var nmb = enc.frame.nmb;
+        // The QP that would have been right for the size of the frame
+        var qp = 0;
+        while qp != 41 && convert(i32, bits_per_mb[intra_flag][qp])*nmb > bits(i32, enc.out_pos)*8 - 32 {
+            qp++;
+        }
+
+        qp += MIN_QP;
+
+        if is_refers_to_long_term == 0 {
+            // Follow the estimate at once until it has been right for the first time. One step per
+            // frame is too slow for short videos, and for workers, which each start from nothing.
+            var error = (enc.rc.qp_smooth >> 8) - enc.rc.dqp_smooth - qp;
+            if error >= -1 && error <= 1 {
+                enc.rc.settled = 1;
+            } else if enc.rc.settled == 0 {
+                enc.rc.dqp_smooth += error;
+            } else {
+                enc.rc.dqp_smooth += error < 0 ? -1 : 1;
+            }
+        }
+        if intra_flag != 0 || is_refers_to_long_term != 0 {
+            enc.rc.max_dqp = enc.rc.dqp_smooth;
+        } else {
+            enc.rc.max_dqp = max(enc.rc.max_dqp, (enc.rc.qp_smooth >> 8) - qp);
+        }
+    }
+
+    // 2. Update the VBV model
+    enc.rc.vbv_bits = bits(i32, bits(u32, enc.rc.vbv_bits) + (enc.out_pos*8 - bits(u32, enc.run_param.desired_frame_bytes*8)));
+
+    // 3. Handle its overflow and underflow
+    if enc.param.vbv_size_bytes != 0 {
+        if enc.rc.vbv_bits < 0 {        // VBV underflow
+            if enc.param.vbv_underflow_stuffing_flag != 0 {
+                // Write filler data
+                nal_start(enc, 12); // filler_data_rbsp
+                for (;;) {
+                    put_u(enc, 8, 255);
+                    enc.rc.vbv_bits += 8;
+                    if enc.rc.vbv_bits >= 0 {
+                        break;
+                    }
+                }
+                nal_end(enc);
+            } else {
+                // Ignore the underflow
+                enc.rc.vbv_bits = 0;
+            }
+        }
+        if enc.rc.vbv_bits > enc.param.vbv_size_bytes*8 { // VBV overflow
+            if enc.param.vbv_overflow_empty_frame_flag == 0 {
+                // Ignore the overflow
+                enc.rc.vbv_bits = enc.param.vbv_size_bytes*8;
+            }
+        }
+    } else {
+        enc.rc.vbv_bits = 0;
+    }
+}
+
+// Updates the state after a macroblock, and sets the QP of the next one
+fn rc_mb_end(enc: Encoder*): void {
+    // bits so far / macroblocks so far = budget / all macroblocks
+    var bits_coded = bits(i32, bs_get_pos_bits(&enc.bs) + enc.out_pos*8 + 1);
+    var mb_coded = enc.mb.num; // counted already: 1, 2, ...
+    var err = bits_coded*enc.frame.nmb - enc.rc.bit_budget*mb_coded;
+    var d_err = err - enc.rc.prev_err;
+    var qp = enc.rc.qp;
+    enc.rc.prev_err = err;
+
+    if err > 0 && d_err > 0 {
+        // Risk of overflow
+        if enc.rc.stable_count < 3 {
+            qp++;                       // not stable: increase the QP
+        }
+        enc.rc.stable_count = 0;        // not stable
+    } else if err < 0 && d_err < 0 {
+        // Risk of underflow
+        if enc.rc.stable_count < 3 {
+            qp--;
+        }
+        enc.rc.stable_count = 0;
+    } else {
+        // Stable
+        enc.rc.stable_count++;
+    }
+    enc.rc.qp_smooth += qp - (enc.rc.qp_smooth >> 8);
+    qp = min(qp, enc.rc.prev_qp + 3);
+    qp = max(qp, enc.rc.prev_qp - 3);
+    rc_set_qp(enc, qp);
+}

@@ -1,0 +1,578 @@
+// Top level of the H.264 encoder: memory layout, initialization, and the encoding of a frame.
+//
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md). Based on minih264, see THIRD_PARTY_LICENSES.md.
+import tower;
+import types;
+import .module.hme;
+import kernels;
+import bitstream;
+import motion;
+import macroblock;
+import nal;
+import headers;
+import rate_control;
+import library.c_integers;
+
+// Pixel copy functions
+
+// Copies one plane
+fn pix_copy_pic(dst: Pixel*, dst_stride: i32, src: Pixel*, src_stride: i32, w: i32, h: i32): void {
+    for (; h > 0; h--) {
+        copy(dst, src, convert(usize, w));
+        dst += dst_stride;
+        src += src_stride;
+    }
+}
+
+// Copies the reconstructed frame to the reference picture, and extends its borders
+fn pix_copy_recon_pic_to_ref(enc: Encoder*): void {
+    var h = enc.frame.h;
+    var w = enc.frame.w;
+    var guard = 16;
+    for (var c = 0; c < 3; c++) {
+        if enc.param.const_input_flag != 0 {
+            var t = enc.ref.yuv[c];
+            enc.ref.yuv[c] = enc.dec.yuv[c];
+            enc.dec.yuv[c] = t;
+        } else {
+            pix_copy_pic(enc.ref.yuv[c], w + 2*guard, enc.dec.yuv[c], w, w, h);
+        }
+
+        copy_borders(enc.ref.yuv[c], w, h, guard);
+        if c == 0 {
+            guard >>= 1;
+            w >>= 1;
+            h >>= 1;
+        }
+    }
+}
+
+// Memory layout
+
+// The allocators below count with addresses as numbers, so that they also run without memory, to find the size.
+// Each block is aligned to 16 bytes.
+fn align_128bit(p: usize): usize {
+    return (p + 15) & ~convert(usize, 15);
+}
+
+// Lays out the memory that the encoder keeps from frame to frame, after the encoder itself. Returns its size.
+fn enc_alloc(enc: Encoder*, par: CreateParams*, p: usize): i32 {
+    var p0 = p;
+    var nmbx = (par.width  + 15) >> 4;
+    var nmby = (par.height + 15) >> 4;
+    var nref_frames = 1 + par.max_long_term_reference_frames + par.const_input_flag;
+    if H264E_ENABLE_DENOISE {
+        nref_frames += par.temporal_denoise_flag != 0 ? 1 : 0;
+    }
+    p = align_128bit(p);
+    if enc != null { enc.ref.yuv[0] = bits(u8*, p); }
+    p += convert(usize, ((nmbx + 2) * (nmby + 2) * 384) * nref_frames);
+    p = align_128bit(p);
+    if enc != null { enc.mv_before = bits(Point*, p); }
+    p += convert(usize, nmbx*nmby)*sizeof(Point);
+    return bits(i32, convert(u32, ((p - p0) + 15) & 4294967280));    // rounded down to a multiple of 16
+}
+
+// Lays out the scratch memory. Returns its size.
+fn enc_alloc_scratch(enc: Encoder*, par: CreateParams*, p: usize): i32 {
+    var p0 = p;
+    var nmbx = (par.width  + 15) >> 4;
+    var nmby = (par.height + 15) >> 4;
+    p = align_128bit(p);
+    if enc != null { enc.scratch = bits(Scratch*, p); }
+    p += sizeof(Scratch);
+    // The coded frame. Worst case: 27 CAVLC blocks (16 luma, 8 chroma, 3 DC) of at most 16 levels * 28 bits plus
+    // 16 + 9 + 15 * 4 bits of tokens, and 32 bytes of macroblock header. Escaping adds half.
+    // Pages that are never written are never committed, so the reservation itself is free.
+    p = align_128bit(p);
+    if enc != null { enc.out = bits(u8*, p); }
+    p += convert(usize, nmbx * nmby * (27 * 67 + 32) * 3/2 + 1024);
+
+    p = align_128bit(p);
+    if enc != null { enc.nnz = bits(u8*, p); }
+    p += convert(usize, nmbx*8 + 8);
+    p = align_128bit(p);
+    if enc != null { enc.mv_pred = bits(Point*, p); }
+    p += convert(usize, nmbx*4 + 8)*sizeof(Point);
+    p = align_128bit(p);
+    if enc != null { enc.i4x4mode = bits(i32*, p); }
+    p += convert(usize, nmbx*4 + 4);
+    p = align_128bit(p);
+    if enc != null { enc.df.df_qp = bits(u8*, p); }
+    p += convert(usize, nmbx);
+    p = align_128bit(p);
+    if enc != null { enc.df.mb_type = bits(i8*, p); }
+    p += convert(usize, nmbx);
+    p = align_128bit(p);
+    if enc != null { enc.df.df_nzflag = bits(u8*, p); }
+    p += convert(usize, nmbx);
+    p = align_128bit(p);
+    if enc != null { enc.top_line = bits(Pixel*, p); }
+    p += convert(usize, nmbx*32 + 32 + 16);
+    comptime if HME_SIMD {
+        var plane = convert(usize, (nmbx + 2)*16*(HALF_PEL_ROWS + 16));
+        p = align_128bit(p);
+        if enc != null { enc.half.hor = bits(Pixel*, p); }
+        p += plane;
+        p = align_128bit(p);
+        if enc != null { enc.half.ver = bits(Pixel*, p); }
+        p += plane;
+        p = align_128bit(p);
+        if enc != null { enc.half.diag = bits(Pixel*, p); }
+        p += plane;
+        p = align_128bit(p);
+        if enc != null { enc.half.filled = bits(u16*, p); }
+        p += convert(usize, (nmbx + 2)*(HALF_PEL_ROWS/16))*sizeof(u16);
+    }
+    return convert(i32, p - p0);
+}
+
+// Points frm to the planes of a picture with borders of 16 pixels (8 for chroma). Returns the end of the picture.
+fn io_yuv_set_pointers(base: Pixel*, frm: YuvPlanes*, w: i32, h: i32): Pixel* {
+    var s = w + (16 + 16);    // borders
+    var guard = 16;
+    for (var i = 0; i < 3; i++) {
+        frm.stride[i] = s;
+        frm.yuv[i] = base + (s + 1)*guard;
+        base += s*(h + 2*guard);
+        if i == 0 {
+            guard >>= 1;
+            s >>= 1;
+            h >>= 1;
+        }
+    }
+    return base;
+}
+
+// Checks the parameters of a new encoder. Returns an error code, or H264E_STATUS_SUCCESS.
+fn enc_check_create_params(par: CreateParams*): i32 {
+    if par == null {
+        return H264E_STATUS_BAD_ARGUMENT;   // NULL argument
+    }
+    if (par.vbv_size_bytes | par.gop) < 0 {
+        return H264E_STATUS_BAD_PARAMETER;  // negative GOP or VBV size
+    }
+    if par.width <= 0 || par.height <= 0 {
+        return H264E_STATUS_BAD_PARAMETER;  // non-positive frame size
+    }
+    if bits(u32, par.const_input_flag | par.fine_rate_control_flag |
+        par.vbv_overflow_empty_frame_flag | par.vbv_underflow_stuffing_flag) > 1 {
+        return H264E_STATUS_BAD_PARAMETER;  // Any flag is not 0 or 1
+    }
+    if bits(u32, par.max_long_term_reference_frames) > bits(u32, MAX_LONG_TERM_FRAMES) {
+        return H264E_STATUS_BAD_PARAMETER;  // Too many long-term reference frames requested
+    }
+    if ((par.width | par.height) & 1) != 0 {
+        return H264E_STATUS_SIZE_NOT_MULTIPLE_2; // Frame size must be a multiple of 2
+    }
+    if ((par.width | par.height) & 15) != 0 && par.const_input_flag == 0 {
+        // The picture is reconstructed in place of the input, which must hold whole macroblocks
+        return H264E_STATUS_SIZE_NOT_MULTIPLE_16;
+    }
+    return H264E_STATUS_SUCCESS;
+}
+
+// Returns the sizes of the two memory blocks for the given parameters
+fn H264E_sizeof(par: CreateParams*, sizeof_persist: i32*, sizeof_scratch: i32*): i32 {
+    var error = enc_check_create_params(par);
+    if sizeof_persist == null || sizeof_scratch == null {
+        error = H264E_STATUS_BAD_ARGUMENT;
+    }
+    if error != 0 {
+        return error;
+    }
+
+    *sizeof_persist = enc_alloc(null, par, 1) + convert(i32, sizeof(Encoder));
+    *sizeof_scratch = enc_alloc_scratch(null, par, 1);
+    return error;
+}
+
+// Initializes an encoder in memory of the size that H264E_sizeof gives
+fn H264E_init(enc: Encoder*, opt: CreateParams*): i32 {
+    *enc = default;
+
+    enc.frame.nmbx = (opt.width  + 15) >> 4;
+    enc.frame.nmby = (opt.height + 15) >> 4;
+    enc.frame.nmb = enc.frame.nmbx*enc.frame.nmby;
+    enc.frame.w = enc.frame.nmbx*16;
+    enc.frame.h = enc.frame.nmby*16;
+    enc.frame.mv_limit.tl = point(-MV_GUARD*4, -MV_GUARD*4);
+    enc.frame.mv_qpel_limit.tl = mv_add(enc.frame.mv_limit.tl, point(4*4, 4*4));
+    enc.frame.mv_limit.br = point((enc.frame.nmbx*16 - (16 - MV_GUARD))*4, (enc.frame.nmby*16 - (16 - MV_GUARD))*4);
+    enc.frame.mv_qpel_limit.br = mv_add(enc.frame.mv_limit.br, point(-4*4, -4*4));
+    enc.frame.cropping_flag = ((opt.width | opt.height) & 15) != 0 ? 1 : 0;
+    enc.param = *opt;
+
+    enc_alloc(enc, opt, bits(usize, enc + 1));
+
+    var base = io_yuv_set_pointers(enc.ref.yuv[0], &enc.ref, enc.frame.nmbx*16, enc.frame.nmby*16);
+    if H264E_ENABLE_DENOISE && enc.param.temporal_denoise_flag != 0 {
+        var p = base;
+        base = io_yuv_set_pointers(base, &enc.denoise, enc.frame.nmbx*16, enc.frame.nmby*16);
+        fill(p, 0, bits(usize, base) - bits(usize, p));
+    }
+    if enc.param.const_input_flag != 0 {
+        base = io_yuv_set_pointers(base, &enc.dec, enc.frame.nmbx*16, enc.frame.nmby*16);
+    }
+    if enc.param.max_long_term_reference_frames != 0 {
+        var t: YuvPlanes;
+        for (var i = 0; i < enc.param.max_long_term_reference_frames; i++) {
+            base = io_yuv_set_pointers(base, &t, enc.frame.nmbx*16, enc.frame.nmby*16);
+            enc.lt_yuv[i][0] = t.yuv[0];
+            enc.lt_yuv[i][1] = t.yuv[1];
+            enc.lt_yuv[i][2] = t.yuv[2];
+        }
+    }
+    return H264E_STATUS_SUCCESS;
+}
+
+// Macroblocks read and write 100 pixel rows in parallel, which is too much for the prefetchers of a CPU,
+// and WebAssembly has no prefetch instruction. Reading one byte of every cache line in the order of
+// memory brings the next row of macroblocks into the level 2 cache much faster.
+// Returns the bytes combined: the caller stores them, so that the optimizer keeps the reads.
+fn touch_rows(p: Pixel*, stride: i32, width: i32, rows: i32): u32 {
+    var touched: u32 = 0;
+    for (; rows > 0; rows--) {
+        // A pointer walk, counted down: one addition less per read than an index
+        var q = p;
+        for (var k = (width + 63) >> 6; k > 0; k--) {
+            touched |= *q;
+            q += 64;
+        }
+        p += stride;
+    }
+    return touched;
+}
+
+fn prefetch_row(enc: Encoder*): void {
+    var touched: u32 = 0;
+    for (var i = 0; i < 3; i++) {
+        var size = i != 0 ? 8 : 16;
+        var y = enc.mb.y*size;
+        var width = enc.frame.nmbx*size;
+        var shift = i != 0 ? 1 : 0;
+        if enc.run_param.row_callback == null {
+            touched |= touch_rows(enc.inp.yuv[i] + y*enc.inp.stride[i], enc.inp.stride[i], enc.param.width >> shift, min(size, (enc.param.height >> shift) - y));
+        }
+        touched |= touch_rows(enc.dec.yuv[i], enc.dec.stride[i], width, size);
+        if enc.slice.type == SLICE_TYPE_P {
+            // Motion reaches into the next row, and this one has been read before
+            touched |= touch_rows(enc.ref.yuv[i] + (y + size/2)*enc.ref.stride[i], enc.ref.stride[i], width, size);
+        }
+    }
+    // The first macroblock of the row overwrites this byte before it reads it
+    enc.scratch.mb_pix_inp[0] = convert(u8, touched & 255);
+}
+
+fn encode_slice(enc: Encoder*, frame_type: i32, long_term_idx_use: i32, long_term_idx_update: i32, pps_id: i32): void {
+    encode_slice_header(enc, frame_type, long_term_idx_use, long_term_idx_update, pps_id, 0);
+    for (;;) {
+        // Start of a row
+        if enc.run_param.row_callback != null {
+            enc.run_param.row_callback(enc.mb.y, &enc.inp, enc.run_param.nalu_callback_token);
+        }
+        prefetch_row(enc);
+        for (;;) {
+            if enc.run_param.desired_nalu_bytes != 0 && enc.mb.num != enc.slice.start_mb_num &&
+                bs_get_pos_bits(&enc.bs) > bits(u32, enc.run_param.desired_nalu_bytes)*8 {
+                // Start a new slice
+                if enc.mb.skip_run != 0 {
+                    put_ue(enc, enc.mb.skip_run);
+                }
+                nal_end(enc);
+                encode_slice_header(enc, frame_type, long_term_idx_use, long_term_idx_update, pps_id, 0);
+            }
+
+            mb_encode(enc);
+
+            enc.dec.yuv[0] += 16;
+            enc.dec.yuv[1] += 8;
+            enc.dec.yuv[2] += 8;
+
+            enc.mb.num++;  // before rc_mb_end
+            if enc.param.fine_rate_control_flag != 0 {
+                rc_mb_end(enc);
+            }
+            enc.mb.x++;
+            if enc.mb.x >= enc.frame.nmbx {
+                break;
+            }
+        }
+
+        var k = 16;
+        for (var i = 0; i < 3; i++) {
+            enc.dec.yuv[i] += k*(enc.dec.stride[i] - enc.frame.nmbx);
+            k = 8;
+        }
+
+        // start new row
+        enc.mb.x = 0;
+        var nnz_words = bits(u32*, enc.nnz);
+        nnz_words[0] = bits(u32, 16843009 * NNZ_NA);    // 0x01010101 * NNZ_NA: no neighbors to the left
+        nnz_words[1] = bits(u32, 16843009 * NNZ_NA);
+        enc.i4x4mode[0] = -1;
+
+        enc.mb.y++;
+        if enc.mb.y >= enc.frame.nmby {
+            break;
+        }
+    }
+
+    if enc.mb.skip_run != 0 {
+        put_ue(enc, enc.mb.skip_run);
+    }
+
+    nal_end(enc);
+    var k = 16;
+    for (var i = 0; i < 3; i++) {
+        enc.dec.yuv[i] -= k*enc.dec.stride[i]*enc.frame.nmby;
+        k = 8;
+    }
+}
+
+// Exchanges the planes of the reference picture with those of a long-term reference
+fn swap_ref_with_long_term(enc: Encoder*, index: i32): void {
+    for (var i = 0; i < 3; i++) {
+        var t = enc.ref.yuv[i];
+        enc.ref.yuv[i] = enc.lt_yuv[index][i];
+        enc.lt_yuv[index][i] = t;
+    }
+}
+
+fn H264E_encode_one(enc: Encoder*, opt: RunParams*,
+    long_term_idx_use: i32, is_refers_to_long_term: i32, long_term_idx_update: i32,
+    frame_type: i32, pps_id: i32): i32
+{
+    enc.slice.type = long_term_idx_use < 0 ? SLICE_TYPE_I : SLICE_TYPE_P;
+    rc_frame_start(enc, long_term_idx_use < 0 ? 1 : 0, is_refers_to_long_term);
+
+    enc.mb.x = 0;
+    enc.mb.y = 0;
+    enc.mb.num = 0;
+    fill(enc.df.df_nzflag, 0, convert(usize, enc.frame.nmbx));
+    fill(enc.df.mb_type, 0, convert(usize, enc.frame.nmbx)); // nothing is above the first row
+    comptime if HME_SIMD {
+        fill(enc.half.filled, 0, convert(usize, (enc.frame.nmbx + 2)*(HALF_PEL_ROWS/16))*sizeof(u16));
+        // Only the search of partitions stores SADs for later vectors (search.tower).
+        if enc.run_param.encode_speed < 1 { fill(&enc.scratch.memo[0], 0, sizeof(SadMemo)*256); }
+    }
+
+    if enc.slice.type == SLICE_TYPE_I {
+        // Groups of pictures do not depend on each other
+        fill(enc.mv_before, 0, convert(usize, enc.frame.nmb)*sizeof(Point));
+    }
+
+    if long_term_idx_use > 0 {
+        // Activate long-term reference buffer
+        swap_ref_with_long_term(enc, long_term_idx_use - 1);
+    }
+
+    if enc.param.vbv_size_bytes != 0 && long_term_idx_use == 0 && long_term_idx_update <= 0 &&
+        enc.rc.vbv_bits - enc.run_param.desired_frame_bytes*8 > enc.param.vbv_size_bytes*8 {
+        // The VBV overflows: write a frame of skipped macroblocks
+        encode_slice_header(enc, frame_type, long_term_idx_use, long_term_idx_update, pps_id, 0);
+        enc.mb.skip_run = enc.frame.nmb;
+        put_ue(enc, enc.mb.skip_run);
+        nal_end(enc);
+        var k = 16;
+        for (var i = 0; i < 3; i++) {
+            pix_copy_pic(enc.dec.yuv[i], enc.dec.stride[i], enc.ref.yuv[i], enc.ref.stride[i], enc.frame.nmbx*k, enc.frame.nmby*k);
+            k = 8;
+        }
+    } else {
+        encode_slice(enc, frame_type, long_term_idx_use, long_term_idx_update, pps_id);
+    }
+
+    // Remember which references exist, for the reference marking of the next frames
+    if frame_type == H264E_FRAME_TYPE_KEY {
+        // Reset long-term reference frames
+        fill(&enc.lt_used[0], 0, sizeof(u8)*convert(usize, MAX_LONG_TERM_FRAMES));
+        // This frame counts as a long-term reference, if there are any
+        enc.short_term_used = 0;
+    }
+    if long_term_idx_update > 0 {
+        enc.lt_used[long_term_idx_update - 1] = 1;
+    } else if long_term_idx_update == 0 {
+        enc.short_term_used = 1;
+    }
+
+    rc_frame_end(enc, long_term_idx_use == -1 ? 1 : 0, enc.mb.skip_run == enc.frame.nmb ? 1 : 0, is_refers_to_long_term);
+
+    if long_term_idx_use > 0 {
+        // deactivate long-term reference
+        swap_ref_with_long_term(enc, long_term_idx_use - 1);
+    }
+
+    if long_term_idx_update != -1 {
+        pix_copy_recon_pic_to_ref(enc);
+
+        enc.frame.num++;
+        if enc.frame.num >= enc.param.gop && enc.param.gop != 0 && opt.frame_type == H264E_FRAME_TYPE_DEFAULT {
+            enc.frame.num = 0;     // The next frame is a key frame
+        }
+
+        if long_term_idx_update > 0 {
+            swap_ref_with_long_term(enc, long_term_idx_update - 1);
+        }
+    }
+
+    return H264E_STATUS_SUCCESS;
+}
+
+// The SIMD kernels read the input as whole words of 8 bytes, so its planes must be aligned
+fn check_parameters_align(opt: CreateParams*, input: YuvPlanes*): i32 {
+    var min_align: usize = HME_SIMD ? 7 : 0;
+    if opt.const_input_flag != 0 && opt.temporal_denoise_flag != 0 {
+        min_align = 0;
+    }
+    for (var i = 0; i < 3; i++) {
+        if (bits(usize, input.yuv[i]) & min_align) != 0 {
+            return i != 0 ? H264E_STATUS_BAD_CHROMA_ALIGN : H264E_STATUS_BAD_LUMA_ALIGN;
+        }
+        if (bits(u32, input.stride[i]) & convert(u32, min_align)) != 0 {
+            return i != 0 ? H264E_STATUS_BAD_CHROMA_STRIDE : H264E_STATUS_BAD_LUMA_STRIDE;
+        }
+    }
+    return H264E_STATUS_SUCCESS;
+}
+
+// Encodes one frame. coded_data points into the scratch memory afterwards.
+fn H264E_encode(enc: Encoder*, scratch: Scratch*, opt: RunParams*,
+    input: YuvPlanes*, coded_data: u8**, sizeof_coded_data: i32*): i32
+{
+    var error = check_parameters_align(&enc.param, input);
+    if error != 0 {
+        return error;
+    }
+    enc_alloc_scratch(enc, &enc.param, bits(usize, scratch));
+
+    enc.inp = *input;
+
+    if H264E_ENABLE_DENOISE {
+        // Each group starts from its own first frame, whatever the speed, because the speed may change within the
+        // group.
+        // The filter needs more than 2 pixels per side beyond its borders, in the chroma planes too.
+        var denoise = enc.param.temporal_denoise_flag != 0 && enc.param.width > 8 && enc.param.height > 8;
+        if denoise && opt.frame_type == H264E_FRAME_TYPE_KEY {
+            for (var i = 0; i < 3; i++) {
+                var sh = i != 0 ? 1 : 0;
+                for (var row = 0; row < enc.param.height >> sh; row++) {
+                    copy(enc.denoise.yuv[i] + row*enc.denoise.stride[i], input.yuv[i] + row*input.stride[i], convert(usize, enc.param.width >> sh));
+                }
+            }
+        }
+        if denoise && opt.encode_speed < 2 {
+            var sh = 0;
+            for (var i = 0; i < 3; i++) {
+                denoise_run(input.yuv[i], enc.denoise.yuv[i], enc.param.width >> sh, enc.param.height >> sh, input.stride[i], enc.denoise.stride[i]);
+                enc.inp.yuv[i] = enc.denoise.yuv[i];
+                enc.inp.stride[i] = enc.denoise.stride[i];
+                sh = 1;
+            }
+        }
+    }
+
+    enc.out_pos = 0;   // reset the output position
+
+    if opt != null {
+        enc.run_param = *opt;  // local copy of the parameters
+    }
+    opt = &enc.run_param;      // refer to the local copy
+
+    // Correct a QP out of range without an error
+    if enc.run_param.qp_max == 0 || enc.run_param.qp_max > 51 {
+        enc.run_param.qp_max = 51;
+    }
+    if enc.run_param.qp_min == 0 || enc.run_param.qp_min < MIN_QP {
+        enc.run_param.qp_min = MIN_QP;
+    }
+
+    enc.speed.disable_deblock = opt.encode_speed >= 8 ? 1 : 0;
+
+    if enc.param.const_input_flag == 0 {
+        // Reconstruct the picture in place of the input
+        enc.dec = *input;
+    }
+
+    var frame_type = opt.frame_type;
+    if frame_type == H264E_FRAME_TYPE_DEFAULT {
+        frame_type = enc.frame.num != 0 ? H264E_FRAME_TYPE_P : H264E_FRAME_TYPE_KEY;
+    }
+    // Which references the frame uses and replaces: 0 is the short-term one, -1 none
+    var long_term_idx_use: i32;
+    var long_term_idx_update: i32;
+    if frame_type == H264E_FRAME_TYPE_KEY {
+        long_term_idx_use = -1;
+        long_term_idx_update = enc.param.max_long_term_reference_frames > 0 ? 1 : 0;
+    } else if frame_type == H264E_FRAME_TYPE_GOLDEN {
+        long_term_idx_use = 1;
+        long_term_idx_update = 1;
+    } else if frame_type == H264E_FRAME_TYPE_RECOVERY {
+        long_term_idx_use = 1;
+        long_term_idx_update = 0;
+    } else if frame_type == H264E_FRAME_TYPE_P {
+        long_term_idx_use = enc.most_recent_ref_frame_idx;
+        long_term_idx_update = 0;
+    } else if frame_type == H264E_FRAME_TYPE_DROPPABLE {
+        long_term_idx_use = enc.most_recent_ref_frame_idx;
+        long_term_idx_update = -1;
+    } else if frame_type == H264E_FRAME_TYPE_CUSTOM {
+        long_term_idx_use = opt.long_term_idx_use;
+        long_term_idx_update = opt.long_term_idx_update;
+        if long_term_idx_use == 0 {
+            long_term_idx_use = enc.most_recent_ref_frame_idx;
+        }
+        if long_term_idx_use < 0 {
+            // Without a reference it is a key frame
+            frame_type = H264E_FRAME_TYPE_KEY;
+        }
+    } else {
+        // H264E_FRAME_TYPE_I and unknown types
+        long_term_idx_use = -1;
+        long_term_idx_update = 0;
+    }
+
+    var is_refers_to_long_term = 0;
+    if H264E_RATE_CONTROL_GOLDEN_FRAMES {
+        is_refers_to_long_term = long_term_idx_use != enc.most_recent_ref_frame_idx && long_term_idx_use >= 0 ? 1 : 0;
+    }
+
+    if long_term_idx_update >= 0 {
+        enc.most_recent_ref_frame_idx = long_term_idx_update;
+    }
+    if frame_type == H264E_FRAME_TYPE_KEY {
+        enc.sps.pic_init_qp = 30;
+        enc.next_idr_pic_id ^= 1;
+        enc.frame.num = 0;
+
+        encode_sps(enc);
+        encode_pps(enc, 0);
+    } else {
+        if enc.sps.pic_init_qp == 0 {
+            return H264E_STATUS_BAD_FRAME_TYPE;
+        }
+        if long_term_idx_use > enc.param.max_long_term_reference_frames ||
+            long_term_idx_update > enc.param.max_long_term_reference_frames ||
+            long_term_idx_use > MAX_LONG_TERM_FRAMES {
+            return H264E_STATUS_BAD_FRAME_TYPE;
+        }
+    }
+
+    H264E_encode_one(enc, opt, long_term_idx_use, is_refers_to_long_term, long_term_idx_update,
+        frame_type, enc.param.sps_id*4);
+
+    *sizeof_coded_data = bits(i32, enc.out_pos);
+    *coded_data = enc.out;
+    return H264E_STATUS_SUCCESS;
+}
+
+// Starts an independent group of pictures
+fn H264E_begin_group(enc: Encoder*, idr_pic_id: i32, reset_rate_control: i32): void {
+    enc.next_idr_pic_id = convert(u8, (idr_pic_id & 1) ^ 1); // the key frame toggles it
+    enc.frame.num = 0;
+    enc.mv_clusters[0] = default;
+    enc.mv_clusters[1] = default;
+    if reset_rate_control != 0 {
+        enc.rc = default;
+    }
+}

@@ -1,0 +1,27 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// WebGL programs owned by the page while the encoder uses its context.
+import tower;
+import library.float_vectors;
+import library.vector_lanes;
+import library.graphics.shader_modules;
+
+[vertex_attribute] var place: vec(f32, 4);
+[vertex_output] var kept: vec(f32, 4);
+[point_size] var diameter: f32;
+
+[vertex] fn state_vertex(): vec(f32, 4) {
+    kept = place;
+    diameter = 9.0;
+    return place;
+}
+
+[fragment] fn state_color(): vec(f32, 4) { return {1.0, 0.0, 0.0, 1.0}; }
+
+[vertex] fn feedback_vertex(input: VertexInput): vec(f32, 4) {
+    kept = convert_lanes(vec(f32, 4), convert(f32, input.vertex_index));
+    diameter = 1.0;
+    return {0.0, 0.0, 0.0, 1.0};
+}
+
+[fragment] fn feedback_color(): vec(f32, 4) { return {1.0, 1.0, 1.0, 1.0}; }

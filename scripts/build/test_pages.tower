@@ -1,0 +1,78 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Documents served at /page/. The tests exercise the browser's own script
+// loader, with different entry points and a strict policy on one page.
+import tower;
+import library.bytes;
+import library.bytes_types;
+import system;
+import library.build_text;
+import library.browser_output;
+
+var TestPageDirectory: u8* = "build/test/browser/page";
+
+fn write_test_asset(name: u8*, body: ByteBuffer*): void {
+    var path: ByteBuffer = default;
+    defer bytes_dispose(&path);
+    path_join(&path, TestPageDirectory, name);
+    file_write_or_fail(path.data, body.data, body.length);
+}
+
+enum TestPage: u8 { Module, Empty, Scripts, Strict }
+
+fn test_page_imports(out: ByteBuffer*, kind: TestPage): void {
+    if kind == TestPage.Module || kind == TestPage.Strict {
+        text_add(out, "import * as HME from \"/package/dist/index.mjs\";\n");
+    }
+    if kind == TestPage.Strict {
+        text_add(out, "import \"/package/dist/h264-mp4-encoder.webgpu.min.js\";\n");
+    }
+    text_add(out, "import { load } from \"/page/tower.mjs\";\n");
+}
+
+fn write_test_page(name: u8*, title: u8*, kind: TestPage): void {
+    var script: ByteBuffer = default;
+    defer bytes_dispose(&script);
+    test_page_imports(&script, kind);
+    // The shader tests use index.html?module=page_shaders.
+    if kind == TestPage.Module {
+        text_add(&script, "const module = new URLSearchParams(location.search).get(\"module\") ?? \"page\";\n");
+    }
+    text_add(&script, "Object.assign(window, { ");
+    if kind == TestPage.Module || kind == TestPage.Strict { text_add(&script, "HME, "); }
+    text_add(&script, kind == TestPage.Module ? "tower: await load(module)" : "tower: await load()");
+    text_add(&script, ", ready: true });\n");
+
+    var page: ByteBuffer = default;
+    defer bytes_dispose(&page);
+    var strict = kind == TestPage.Strict;
+    if strict { write_test_asset("csp.js", &script); }
+    // script_page inserts the classic scripts at this marker before navigation.
+    var markup: u8* = kind == TestPage.Scripts ? "<!-- scripts -->\n" : null;
+    if !browser_module_page(&page, title, markup, strict ? "/page/csp.js" : null, strict ? null : &script) {
+        fail("cannot generate test page ", name);
+    }
+    write_test_asset(name, &page);
+}
+
+fn write_test_pages(): void {
+    directory_make_or_fail(TestPageDirectory);
+    write_test_page("index.html", "h264-mp4-encoder tests", TestPage.Module);
+    write_test_page("empty.html", "A page that loads nothing by itself but the tests' own module", TestPage.Empty);
+    write_test_page("script.html", "One or more script files", TestPage.Scripts);
+    write_test_page("csp.html", "A strict Content-Security-Policy, which the server sends as a header", TestPage.Strict);
+    file_copy_or_fail("test/browser/page/dot.svg", "build/test/browser/page/dot.svg");
+
+    var worker: ByteBuffer = default;
+    defer bytes_dispose(&worker);
+    // A module worker hosting its own encoder and OffscreenCanvas.
+    test_page_imports(&worker, TestPage.Module);
+    text_add(&worker, "globalThis.HME = HME;\npostMessage(await (await load()).suite_nested());\n");
+    write_test_asset("nested.js", &worker);
+
+    // A classic worker. Install the requested WebCodecs fault before the
+    // real package worker runs. The query selects the fault and frame.
+    text_set(&worker, "importScripts(\"/page/tower-worker.js\");\n");
+    text_add(&worker, "towerWorker(location.origin, \"broken_worker\", location.search, () => importScripts(\"/package/dist/worker.js\"));\n");
+    write_test_asset("broken-worker.js", &worker);
+}

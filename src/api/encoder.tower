@@ -1,0 +1,607 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// createH264MP4Encoder, the version 1 interface that encodes on the calling thread. The realm instance keeps the state
+// of each encoder, makes its core instance and builds the returned object, whose functions carry the encoder's id
+// (encoders.tower).
+//
+// No state lives on the returned object. The object therefore keeps working behind a Proxy, which is how Vue and MobX
+// wrap whatever is stored in their state. Its functions hold the properties, among them onData, and the realm has a
+// handle on them only while a method runs. Tower's js_bound_method and define_forwarded let the garbage collector
+// reclaim the object even when onData can reach it. delete() frees the core instance and other state while the
+// properties keep working. Without delete(), the rest goes once the functions have been collected.
+import tower;
+import library.js;
+import nullish_errors;
+import js_helpers;
+import native;
+import settings;
+import loader;
+import frames;
+import container;
+import audio;
+import encoders;
+import spare_core;
+import .browser.canvas;
+
+// ---------------------------------------------------------------------------------------
+// In the realm
+// ---------------------------------------------------------------------------------------
+
+fn sync_core_loaded(context: usize, core: JsValue): JsValue {
+    return sync_create(core, realm_services(), realm_table());
+}
+
+// createH264MP4Encoder(options = {}): constructs an encoder that runs on the calling thread, once the WebAssembly is
+// ready. As an async function, it reports every failure by rejecting. `early` holds the options that the package's
+// entry read at the call (`wasm`), as the caller may change them afterwards.
+fn create_encoder(early: JsValue): JsValue {
+    var core = load_module(early);
+    if core.failed() { return js_rejected(js_exception()); }
+    return core.then(sync_core_loaded, null, 0);
+}
+
+// ---------------------------------------------------------------------------------------
+// The encoder
+// ---------------------------------------------------------------------------------------
+
+struct SyncVideo {
+    // The size, which the properties cannot change while the video runs.
+    width: u32;
+    height: u32;
+    frames: FrameEncoder*;
+    container: Container*;
+    count: u32;
+    // Starts with the first sound.
+    sounds: SoundEncoder*;
+    // Set once finalize or delete let go of it; a method below on the stack may still use it.
+    retired: bool;
+    next_retired: SyncVideo*;
+}
+
+struct SyncEncoder {
+    // The id of the encoder in encoders.tower, and the context of its callbacks (the id with 0).
+    id: u32;
+    context: usize;
+    // The core module (kept), whose instance this is.
+    module: JsValue;
+    // The core instance; closed by delete().
+    native: Native;
+    deleted: bool;
+    // The properties: the settings in the order of settings_defaults, outputFilename and debug. The container and the
+    // frame encoder read them live, and onData is called as a method of this object. The handle is that of the running
+    // method, whose function holds the object; between two calls there is none.
+    properties: JsValue;
+    // The realm's services, with FS (kept).
+    realm: JsValue;
+    // Between initialize and finalize.
+    video: SyncVideo*;
+    // Methods run the caller's code (onData, getters, valueOf) while they hold the video and the core, and that code
+    // may call delete or finalize. The method below must be able to go on with what it holds: such videos wait in
+    // `retired`, and the core stays open, until the outermost method returns. `depth` counts the methods on the stack.
+    depth: u32;
+    retired: SyncVideo*;
+    close_pending: bool;
+    // The properties as JavaScript values (kept), in the order of property_name. Until onData has been called
+    // (settings_exposed) only the setters below change the properties object, so the checks of every frame read these
+    // instead. Only while all are primitives: an object could lead back to the encoder, as onData does,
+    // whose value here is not kept up to date.
+    mirror: JsValue[13];
+    has_mirror: bool;
+    // A successful rate check of the mirror, while all four settings are numbers and still unchanged.
+    checked_rate: RateValues;
+    has_checked_rate: bool;
+    // Whether onData has had the properties object (settings.tower).
+    exposed: bool;
+    // The realm instance's WebAssembly.Table (kept; undefined without one), and the slots in it for the direct calls
+    // into the core (frames.tower).
+    table: JsValue;
+    slots: CoreSlots;
+}
+
+// The encoder of a function's context; null once it has been freed.
+fn sync_of(context: usize): SyncEncoder* { return bits(SyncEncoder*, encoder_state(context_id(context))); }
+
+// The properties of the version 1 interface: the settings in the order of settings_defaults, then these two.
+fn property_count(): usize { return setting_count() + 2; }
+
+fn property_name(index: usize): u8* {
+    if index < setting_count() { return setting_name(index); }
+    return index == setting_count() ? "outputFilename" : "debug";
+}
+
+// Properties that size the encoder, and so cannot change while it runs: width, height, groupOfPictures,
+// temporalDenoise, desiredNaluBytes, colorSpace and onData.
+fn is_locked(index: usize): bool { return index <= 1 || (index >= 6 && index <= 10); }
+
+// Settings that version 1 rounded down: width, height, kbps, speed, quantizationParameter, groupOfPictures
+// and desiredNaluBytes.
+fn is_rounded(index: usize): bool { return index <= 1 || (index >= 3 && index <= 6) || index == 8; }
+
+fn on_data_index(): usize { return setting_count() - 1; }
+
+fn debug_index(): usize { return setting_count() + 1; }
+
+fn debug_value(state: SyncEncoder*): JsValue {
+    if state.has_mirror && !state.exposed { return state.mirror[debug_index()]; }
+    return state.properties.get("debug");
+}
+
+// The setters of the object. They hold the properties, and work without the encoder.
+fn sync_set(context: usize, properties: JsValue, value_argument: JsValue, b: JsValue): JsValue {
+    var state = sync_of(context);
+    var index = convert(usize, context_small(context));
+    var value = value_argument;
+    var name = property_name(index);
+    if state != null && state.video != null && is_locked(index) {
+        var text: Text = default;
+        defer text.dispose();
+        text.add("Cannot set ");
+        text.add(name);
+        text.add(" after initialize");
+        return js_throw(text.error(JsErrorKind.Error));
+    }
+    if is_rounded(index) && value.type() == JsType.Number && !value.small() {
+        value = js_number(js_trunc(value.number()));
+    }
+    if !properties.set(name, value) { return js_failed(); }
+    // An accessor that the caller put on the properties, onData's `this`, may have deleted the encoder.
+    state = sync_of(context);
+    if state == null || index == on_data_index() { return js_undefined(); }
+    if !is_primitive(value) {
+        state.has_mirror = false;
+        return js_undefined();
+    }
+    if index >= 2 && index <= 5 { state.has_checked_rate = false; }
+    state.mirror[index].release();
+    state.mirror[index] = value.keep();
+    return js_undefined();
+}
+
+// The current video, or null with the error pending.
+fn current(state: SyncEncoder*): SyncVideo* {
+    if state.deleted {
+        js_throw_error(JsErrorKind.Error, "The encoder was deleted");
+        return null;
+    }
+    if state.video == null { js_throw_error(JsErrorKind.Error, "Function initialize has not been called"); }
+    return state.video;
+}
+
+fn destroy_video(video: SyncVideo*): void {
+    SoundEncoder_destroy(video.sounds);
+    Container_destroy(video.container);
+    FrameEncoder_destroy(video.frames);
+    free(video);
+}
+
+// Lets go of a video: freed now, or when the outermost method returns if another one is below this one.
+fn retire(state: SyncEncoder*, video: SyncVideo*): void {
+    video.retired = true;
+    if state.depth > 1 {
+        video.next_retired = state.retired;
+        state.retired = video;
+    } else {
+        destroy_video(video);
+    }
+}
+
+// What the methods let go of while others were below them, once none is.
+fn release_retired(state: SyncEncoder*): void {
+    while state.retired != null {
+        var video = state.retired;
+        state.retired = video.next_retired;
+        destroy_video(video);
+    }
+    if state.close_pending {
+        state.close_pending = false;
+        if state.native.is_open() {
+            core_slots_uninstall(&state.slots);
+            core_release(&state.native, state.module);
+        }
+    }
+}
+
+fn sync_initialize(state: SyncEncoder*): JsValue {
+    if state.deleted { return js_throw_error(JsErrorKind.Error, "The encoder was deleted"); }
+    if state.video != null {
+        return js_throw_error(JsErrorKind.Error, "Cannot call initialize more than once without calling finalize");
+    }
+    var checked = check_settings(state.properties);
+    if checked.failed() { return checked; }
+    // The caller's code (a valueOf) may delete the encoder in the checks, or while the frame encoder converts the frame
+    // rate: initialize then throws a TypeError, as there is no core left to use.
+    if state.deleted { return js_throw(nullish_read_error("native", "hme_encoder_create", false)); }
+    var frames = frame_encoder_create(&state.native, state.properties);
+    if frames == null { return js_failed(); }
+    // It gets the handle of the running method (encode_frame) instead of one of its own.
+    frames.settings.release();
+    frames.settings = js_undefined();
+    frames.slots = &state.slots;
+    frames.exposed = &state.exposed;
+    if state.deleted {
+        FrameEncoder_destroy(frames);
+        return js_throw(nullish_read_error("native", "hme_muxer_create", false));
+    }
+    var container = container_create(&state.native, &state.properties);
+    if container == null {
+        FrameEncoder_destroy(frames);
+        return js_failed();
+    }
+    container.exposed = &state.exposed;
+    var video = alloc(SyncVideo, 1);
+    if video == null {
+        Container_destroy(container);
+        FrameEncoder_destroy(frames);
+        return out_of_memory();
+    }
+    *video = default;
+    video.width = frames.width;
+    video.height = frames.height;
+    video.frames = frames;
+    video.container = container;
+    // A video that the caller's code started meanwhile is dropped: this one replaces it.
+    if state.video != null { retire(state, state.video); }
+    state.video = video;
+    return js_undefined();
+}
+
+// The checks of addFrame that come before the bytes: the format, `frameOptions?.duration` and the rate, whose
+// values go to `rate`.
+fn check_frame(state: SyncEncoder*, format: JsValue, index: i32, options: JsValue, rate: RateValues*): JsValue {
+    if index < 0 {
+        return throw_with_value(JsErrorKind.RangeError, "Unknown pixel format: ", format, "");
+    }
+    var duration = get_optional(options, "duration");
+    if duration.failed() { return duration; }
+    var checked = check_duration(duration);
+    if checked.failed() { return checked; }
+    // frameRate, kbps, speed and quantizationParameter are properties 2 to 5.
+    if !state.has_mirror || state.exposed { return check_rate_values(state.properties, rate); }
+    if state.has_checked_rate {
+        *rate = state.checked_rate;
+        return js_undefined();
+    }
+    checked = check_rate_of(&state.mirror[2], rate);
+    if checked.ok() && rate.frame_rate_is_number {
+        state.checked_rate = *rate;
+        state.has_checked_rate = true;
+    }
+    return checked;
+}
+
+// The rest of addFrame once the frame is in the input: encodes it and adds it to the video.
+fn encode_frame(state: SyncEncoder*, video: SyncVideo*, format: u32, options: JsValue, rate: RateValues*): JsValue {
+    var frames = video.frames;
+    // The checks have just read the settings. What is not a number yet is converted with ToNumber, which throws for a
+    // BigInt frame rate.
+    var frame_rate = rate.frame_rate_number;
+    if !rate.frame_rate_is_number && !js_to_number(rate.frame_rate, &frame_rate) { return js_failed(); }
+    frames.settings = state.properties;
+    var rated = frames.set_rate(rate.speed.number(), rate.quantization_parameter.number(), rate.kbps.number(), frame_rate);
+    frames.settings = js_undefined();
+    if rated.failed() { return rated; }
+    var is_key = false;
+    var size: usize = 0;
+    // The packet comes kept, and add_video takes it over.
+    var data = frames.encode_sized(format, &is_key, &size);
+    if data.failed() { return data; }
+    if video.count == 0 {
+        var sets = frames.parameter_sets();
+        var set = sets.failed() ? sets : video.container.set_video(sets.get("sps"), sets.get("pps"));
+        if set.failed() {
+            data.release();
+            return set;
+        }
+    }
+    var duration = get_optional(options, "duration");
+    if duration.failed() {
+        data.release();
+        return duration;
+    }
+    var added = add_video(video.container, data, size, is_key, duration);
+    if added.failed() { return added; }
+    if debug_value(state).truthy() {
+        var text: Text = default;
+        defer text.dispose();
+        text.add("frame=");
+        text.add_integer(convert(i64, video.count));
+        text.add(", key=");
+        text.add(is_key ? "true" : "false");
+        text.add(", bytes=");
+        text.add_integer(convert(i64, size));
+        var logged = js_global("console").call1("log", text.string());
+        if logged.failed() { return logged; }
+    }
+    video.count++;
+    return js_undefined();
+}
+
+// `known` is the index of `format` when the caller knows it (addFrameYuv, addFrameRgba; `format` is then not
+// needed), else -1.
+fn sync_add_frame(state: SyncEncoder*, buffer: JsValue, format: JsValue, known: i32, options: JsValue): JsValue {
+    var video = current(state);
+    if video == null { return js_failed(); }
+    var rate: RateValues = default;
+    var found = known >= 0 ? known : format_index(format);
+    var checked = check_frame(state, format, found, options, &rate);
+    if checked.failed() { return checked; }
+    // As in version 1, strings are UTF-8. A fresh byte view also detects detached buffers.
+    var bytes = buffer.is_string() ? js_new0("TextEncoder").call1("encode", buffer) : to_bytes(buffer);
+    if bytes.failed() { return bytes; }
+    var length = bytes.get_number("length");
+    var properties = state.properties;
+    var index = convert(u32, found);
+    var wanted = frame_size(video.width, video.height, index);
+    if length != convert(f64, wanted) {
+        var text: Text = default;
+        defer text.dispose();
+        text.add("A ");
+        text.add_value(properties.get("width"));
+        text.add("x");
+        text.add_value(properties.get("height"));
+        text.add(" ");
+        text.add(format_name(index));
+        text.add(" frame has ");
+        text.add_integer(convert(i64, wanted));
+        text.add(" bytes, not ");
+        text.add_number(length);
+        return js_throw(text.error(JsErrorKind.RangeError));
+    }
+    if !video.frames.write(index, bytes) { return js_failed(); }
+    return encode_frame(state, video, index, options, &rate);
+}
+
+fn sync_add_frame_canvas(state: SyncEncoder*, canvas: JsValue, options: JsValue): JsValue {
+    var video = current(state);
+    if video == null { return js_failed(); }
+    var width = js_to_uint32(state.properties.get_number("width"));
+    var height = js_to_uint32(state.properties.get_number("height"));
+    var pixels = canvas_grab(state.realm, canvas, width, height);
+    if pixels.failed() { return pixels; }
+    return sync_add_frame(state, pixels, js_undefined(), convert(i32, Format.Rgba), options);
+}
+
+// The sink of the sound encoder: each packet goes into the container.
+fn sound_packet(context: usize, data: JsValue, seconds: f64): void {
+    bits(Container*, context).add_sound(data, seconds);
+}
+
+fn sync_add_audio(state: SyncEncoder*, source: JsValue): JsValue {
+    var video = current(state);
+    if video == null { return js_failed(); }
+    var sound: Sound = default;
+    var read = read_sound(source, &sound);
+    if read.failed() { return read; }
+    var track = video.container.use_sound_track(&sound);
+    if track.failed() { return track; }
+    if video.sounds == null {
+        // The caller's code (a getter of the source) may have deleted the encoder.
+        if state.deleted {
+            return js_throw(nullish_read_error("native", "hme_audio_create", false));
+        }
+        video.sounds = sound_encoder_create(&state.native, track, sound_packet, bits(usize, video.container));
+        if video.sounds == null { return js_failed(); }
+    }
+    return video.sounds.add(&sound);
+}
+
+fn sync_finalize(state: SyncEncoder*): JsValue {
+    var video = current(state);
+    if video == null { return js_failed(); }
+    var checked = check_rate(state.properties);
+    if checked.failed() { return checked; }
+    // More can follow.
+    if video.count == 0 { return js_throw_error(JsErrorKind.Error, "No frames were added"); }
+    if video.sounds != null {
+        var finished = video.sounds.finish();
+        if finished.failed() { return finished; }
+    }
+    // If onData throws, finalize may be called again.
+    var file = video.container.finish();
+    if file.failed() { return file; }
+    // onData may have finalized or deleted it already, or started another video, which is dropped.
+    if !video.retired { retire(state, video); }
+    if state.video != null && state.video != video { retire(state, state.video); }
+    state.video = null;
+    if !state.properties.get("onData").truthy() {
+        var stored = state.realm.get("FS").call2("writeFile", state.properties.get("outputFilename"), file);
+        if stored.failed() { return stored; }
+    }
+    return file;
+}
+
+enum SyncMethod: u32 {
+    Initialize, AddFrameYuv, AddFrameRgba, AddFrame, AddFrameCanvas, AddAudioTrack, AddAudioChunk, AddAudio, Finalize,
+    Delete
+}
+
+fn sync_method(context: usize, properties: JsValue, first: JsValue, second: JsValue): JsValue {
+    return sync_call(context, properties, first, second, js_undefined());
+}
+
+// The same for a method with a third parameter: [properties, ...arguments].
+fn sync_method_long(context: usize, arguments: JsValue): JsValue {
+    return sync_call(context, arguments.at(0), arguments.at(1), arguments.at(2), arguments.at(3));
+}
+
+fn sync_call(context: usize, properties: JsValue, first: JsValue, second: JsValue, third: JsValue): JsValue {
+    var state = sync_of(context);
+    var method = context_small(context);
+    // A nested delete() can leave cleanup pending until the outer method returns. JavaScript called during
+    // cleanup must already see the encoder as deleted, or a second delete could free the same state twice.
+    if state == null || state.deleted {
+        if method == SyncMethod.Delete { return js_undefined(); }
+        return js_throw_error(JsErrorKind.Error, "The encoder was deleted");
+    }
+    // Set by every method, also by one in a callback of another: after a trap, `depth` stays too high.
+    var outer = state.properties;
+    state.properties = properties;
+    state.depth++;
+    var result = sync_method_run(state, method, first, second, third);
+    state.depth--;
+    state.properties = outer;
+    if state.depth == 0 {
+        release_retired(state);
+        if state.deleted { sync_free(state); }
+    }
+    return result;
+}
+
+fn sync_method_run(state: SyncEncoder*, method: u32, first: JsValue, second: JsValue, third: JsValue): JsValue {
+    match method {
+        0 => { return sync_initialize(state); }
+        1 => { return sync_add_frame(state, first, js_undefined(), convert(i32, Format.I420), second); }
+        2 => { return sync_add_frame(state, first, js_undefined(), convert(i32, Format.Rgba), second); }
+        3 => { return sync_add_frame(state, first, second, -1, third); }
+        4 => { return sync_add_frame_canvas(state, first, second); }
+        5 => {
+            var video = current(state);
+            if video == null { return js_failed(); }
+            return video.container.add_audio_track(first);
+        }
+        6 => {
+            var video = current(state);
+            if video == null { return js_failed(); }
+            return video.container.add_audio_chunk(first, second);
+        }
+        7 => { return sync_add_audio(state, first); }
+        8 => { return sync_finalize(state); }
+        _ => {
+            // delete(): frees all memory (once no method below uses it). The encoder must not be used again;
+            // files in FS remain.
+            if state.video != null {
+                retire(state, state.video);
+                state.video = null;
+            }
+            state.deleted = true;
+            if state.depth > 1 {
+                state.close_pending = true;
+            } else if state.native.is_open() {
+                core_slots_uninstall(&state.slots);
+                core_release(&state.native, state.module);
+            }
+            return js_undefined();
+        }
+    }
+}
+
+fn method_name(method: usize): u8* {
+    match method {
+        0 => { return "initialize"; }
+        1 => { return "addFrameYuv"; }
+        2 => { return "addFrameRgba"; }
+        3 => { return "addFrame"; }
+        4 => { return "addFrameCanvas"; }
+        5 => { return "addAudioTrack"; }
+        6 => { return "addAudioChunk"; }
+        7 => { return "addAudio"; }
+        8 => { return "finalize"; }
+        _ => { return "delete"; }
+    }
+}
+
+// The number of parameters that each method shows as its `length`, those of version 1.
+fn method_length(method: usize): i32 {
+    match method {
+        0 => { return 0; }
+        3 => { return 3; }
+        5 => { return 1; }
+        7 => { return 1; }
+        8 => { return 0; }
+        9 => { return 0; }
+        _ => { return 2; }
+    }
+}
+
+// The core instance is ready: builds the properties and the object.
+fn sync_core_ready(context: usize, exports: JsValue): JsValue {
+    var state = sync_of(context);
+    if state == null { return js_undefined(); }
+    native_open(&state.native, exports);
+    core_slots_install(&state.slots, state.table, &state.native);
+    var properties = settings_defaults(true);
+    for (var index: usize = 0; index < property_count(); index++) {
+        state.mirror[index] = properties.get(property_name(index)).keep();
+    }
+    state.has_mirror = true;
+    var encoder = js_dictionary();
+    for (var method: u32 = 0; method <= SyncMethod.Delete; method++) {
+        var name = method_name(convert(usize, method));
+        var length = method_length(convert(usize, method));
+        var context = encoder_context(state.id, method);
+        encoder.set(name, length > 2 ? make_bound(name, length, sync_method_long, context, properties)
+            : js_bound_method(name, length, sync_method, context, properties));
+    }
+    encoder.set("FS", state.realm.get("FS"));
+    // So that { ...encoder } and Object.assign see the properties, as they did in version 1.
+    for (var index: usize = 0; index < property_count(); index++) {
+        var small = convert(u32, index);
+        if !encoder.define_forwarded(property_name(index), properties, sync_set, encoder_context(state.id, small)) {
+            return sync_create_failed(context, js_exception());
+        }
+    }
+    // Every function holds the properties, so the encoder is freed once none of them can be called any more: also a
+    // method that the caller has taken off the object keeps it.
+    encoder_watch(properties, state.id, sync_collected);
+    return with_object_prototype(encoder);
+}
+
+// Makes the core instance, then the encoder object (a promise). `table` is the realm instance's own table, or
+// undefined.
+fn sync_create(core: JsValue, realm: JsValue, table: JsValue): JsValue {
+    var state = alloc(SyncEncoder, 1);
+    if state == null { return js_rejected(out_of_memory()); }
+    *state = default;
+    state.id = encoder_open(bits(usize, state));
+    if state.id == 0 {
+        free(state);
+        return js_rejected(out_of_memory());
+    }
+    state.context = encoder_context(state.id, 0);
+    state.realm = realm.dup().keep();
+    state.table = table.dup().keep();
+    state.module = core.dup().keep();
+    // Every encoder has a core instance of its own, so dropping the encoder releases all of its memory; the instance
+    // of an earlier encoder may serve (spare_core.tower).
+    var instantiated = core_instance(core);
+    if instantiated.failed() {
+        var error = js_exception();
+        sync_free(state);
+        return js_rejected(error);
+    }
+    return instantiated.then(sync_core_ready, sync_create_failed, state.context);
+}
+
+// Creating failed: the encoder is freed and the error thrown again.
+fn sync_create_failed(context: usize, error: JsValue): JsValue {
+    var state = sync_of(context);
+    if state != null { sync_free(state); }
+    return js_throw(error);
+}
+
+// Lets go of everything the encoder holds, and of the encoder.
+fn sync_free(state: SyncEncoder*): void {
+    if state.video != null {
+        state.video.retired = true;
+        destroy_video(state.video);
+        state.video = null;
+    }
+    // No method runs while the realm frees an encoder, so a delete() that still waits for the outermost method to
+    // return means that a trap unwound that method, maybe in a direct call of the core, which no failure count sees:
+    // its instance is closed here, never kept as the spare.
+    state.close_pending = false;
+    release_retired(state);
+    if state.native.is_open() {
+        core_slots_uninstall(&state.slots);
+        native_close(&state.native);
+    }
+    for (var index: usize = 0; index < 13; index++) { state.mirror[index].release(); }
+    state.realm.release();
+    state.table.release();
+    state.module.release();
+    encoder_close(state.id);
+    free(state);
+}
+
+// The encoder's functions have been collected (encoders.tower).
+fn sync_collected(state: usize): void { sync_free(bits(SyncEncoder*, state)); }

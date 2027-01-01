@@ -1,0 +1,66 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// luma: predicts each 4x4 block of luma of a P macroblock from the reference picture (clause
+// 8.4.2.2.1), transforms and quantizes what is left, and notes what that takes.
+import tower;
+import library.float_vectors;
+import library.vector_lanes;
+import library.vector_bits;
+import library.graphics.shader_modules;
+import shader_common;
+import shader_transform;
+import shader_quantizer;
+import shader_motion_common;
+
+fn limited(value: i32_4): i32_4 { return clamp(value, splat4i(0), splat4i(255)); }
+
+[compute(64, 1, 1)]
+fn luma(invocation: ComputeInvocation): void {
+    var id = invocation.global_id;
+    var mb = id.x / 16;
+    if mb >= COUNT || motion[mb * 4] == NO_VECTOR { return; }
+    var i = id.x % 16;
+    var block = block_at(i);
+    var corner: u32_2 = {mb % COLUMNS, mb / COLUMNS};
+    var p = corner * 16 + block * 4;
+    var v = unpack_vector(motion[mb * 4 + i / 4]);
+    var start = bits_lanes(u32_2, bits_lanes(i32_2, p) + (v >> 2) + PAD - 2);
+    var shift = start.x % 4 * 8;
+    var f = bits_lanes(u32_2, v & 3);
+    var has_next = equal_lanes(f, splat2u(3));
+    // Nine rows, from the second above the block on: four pixels from the column of the vector on, or
+    // from the next one, and what lies half a pixel after each column
+    var whole: i32_4[9] = default;
+    var across: i32_4[9] = default;
+    for (var y: u32 = 0; y < 9; y++) {
+        var at = (start.y + y) * REF_LUMA + start.x / 4;
+        var words: u32_3 = {reference[at], reference[at + 1], reference[at + 2]};
+        // In two steps, as a shift by 32 bits is one by 0
+        var row = (words >> shift) | ((append_lane(words.yz, reference[at + 3]) << 8) << (24 - shift));
+        var a = unpack(row.x);
+        var b = unpack(row.y);
+        across[y] = tap_across(a.xy, join_lanes(a.zw, b.xy), append_lane(b.zw, bits(i32, row.z & 255)));
+        whole[y] = has_next.x ? prepend_lane(a.w, b.xyz) : join_lanes(a.zw, b.xy);
+    }
+    // Clause 8.4.2.2.1: every position is one of these, or the mean of two.
+    var at = p.y * LUMA + p.x / 4;
+    var residual: Block = default;
+    for (var y: u32 = 0; y < 4; y++) {
+        var near = has_next.y ? whole[y + 3] : whole[y + 2];
+        var right = limited(((has_next.y ? across[y + 3] : across[y + 2]) + 16) >> 5);
+        var down = limited((tap(whole[y], whole[y + 1], whole[y + 2], whole[y + 3], whole[y + 4], whole[y + 5]) + 16) >> 5);
+        var middle = limited((tap(across[y], across[y + 1], across[y + 2], across[y + 3], across[y + 4], across[y + 5]) + 512) >> 10);
+        var one = f.x == 0 ? (f.y == 0 ? near : down) : (f.y == 2 || (f.x == 2 && f.y != 0) ? middle : right);
+        var other = f.x == 0 || f.y == 0 ? near : (f.x == 2 ? right : down);
+        if f % 2 == splat2u(0) { other = one; }
+        var prediction = (one + other + 1) >> 1;
+        recon[at + y * LUMA] = pack(prediction);
+        residual.rows[y] = unpack(picture[at + y * LUMA]) - prediction;
+    }
+    var bits_left = 15 + frame.qp / 6;
+    var c = forward(residual);
+    var found = quantize_block(c, frame.scale, (1 << bits_left) * 2 / 9, bits_left);
+    var note = describe(c, found, frame.scale, 0, bits_left);
+    levels[mb * LEVELS + NOTES + i] = note;
+    if note != 0 { store_block(mb * LEVELS + i * 8, found); }
+}

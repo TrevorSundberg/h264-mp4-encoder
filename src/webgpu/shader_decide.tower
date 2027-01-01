@@ -1,0 +1,95 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// decide: which blocks of a P macroblock keep their coefficients, whether the macroblock is skipped,
+// and the difference of its vector from the predicted one (clause 8.4.1).
+import tower;
+import library.float_vectors;
+import library.vector_lanes;
+import library.vector_bits;
+import library.graphics.shader_modules;
+import shader_common;
+
+struct Neighbor { vector: i32_2; exists: bool; is_inter: bool; }
+/// By column and row of 8x8 blocks in the picture.
+fn neighbor(p: i32_2): Neighbor {
+    if p.x < 0 || p.y < 0 || p.x >= bits(i32, COLUMNS) * 2 { return {vector: splat2i(0), exists: false, is_inter: false}; }
+    var word = motion[(bits(u32, p.y / 2) * COLUMNS + bits(u32, p.x / 2)) * 4 + bits(u32, p.y % 2 * 2 + p.x % 2)];
+    if word == NO_VECTOR { return {vector: splat2i(0), exists: true, is_inter: false}; }
+    return {vector: unpack_vector(word), exists: true, is_inter: true};
+}
+fn offset_of(x: i32, y: i32): i32_2 { return {x, y}; }
+/// Clause 8.4.1.3, where a and b are the neighbors to the left and above.
+fn predicted(corner: i32_2, a: Neighbor, b: Neighbor): i32_2 {
+    var c = neighbor(corner + offset_of(2, -1));
+    if !c.exists { c = neighbor(corner + offset_of(-1, -1)); }
+    if !b.exists && !c.exists && a.exists { return a.vector; }
+    var usable = (a.is_inter ? 1 : 0) + (b.is_inter ? 1 : 0) + (c.is_inter ? 1 : 0);
+    if usable == 1 { return a.is_inter ? a.vector : (b.is_inter ? b.vector : c.vector); }
+    return median(a.vector, b.vector, c.vector);
+}
+
+[workgroup] var luma_worth: f32[64];
+[workgroup] var chroma_worth: f32[64];
+[workgroup] var counts: u32[64];
+[workgroup] var chroma_counts: u32[64];
+
+// Four invocations for each macroblock: one for each 8x8 block of luma, which also looks at two of
+// chroma, and packs the counts of a row.
+[compute(64, 1, 1)]
+fn decide(invocation: ComputeInvocation): void {
+    var id = invocation.global_id;
+    var index = invocation.local_index;
+    var mb = id.x / 4;
+    var part = id.x % 4;
+    var is_inter = mb < COUNT && motion[min(mb, COUNT - 1) * 4] != NO_VECTOR;
+    var notes = mb * LEVELS + NOTES;
+    // A coefficient has to be worth its bits: 0.85 * 2^((qp - 12) / 3) for each, in 16ths of the
+    // squared step, whatever the quantizer.
+    var price: f32 = 2.2;
+    if is_inter {
+        var at = notes + part * 4;
+        var own: u32_4 = {levels[at], levels[at + 1], levels[at + 2], levels[at + 3]};
+        var luma_bits = convert_lanes(f32_4, max((own >> 8) & 255, splat4u(1)));
+        luma_worth[index] = dot(convert_lanes(f32_4, own >> 16) - luma_bits * price, splat4f(1.0));
+        var colors: u32_2 = {levels[notes + 16 + part * 2], levels[notes + 17 + part * 2]};
+        var chroma_bits = convert_lanes(f32_2, max((colors >> 8) & 255, splat2u(1)));
+        chroma_worth[index] = dot(convert_lanes(f32_2, colors >> 16) * frame.chroma_weight - chroma_bits * price, convert_lanes(f32_2, 1.0));
+        chroma_counts[index] = (colors.x & 31) | ((colors.y & 31) << 8);
+        var packed: u32 = 0;
+        for (var x: u32 = 0; x < 4; x++) { packed |= (levels[notes + block_number({x, part})] & 31) << (x * 8); }
+        counts[index] = packed;
+    }
+    workgroup_barrier();
+    if mb >= COUNT || part > 0 { return; }
+    var at = mb * BLOCK;
+    if !is_inter { blocks[at] = INTRA; return; }
+
+    var pattern: u32 = 0;
+    var total = -price * 6.0;
+    for (var i: u32 = 0; i < 4; i++) {
+        var value = luma_worth[index + i];
+        if value > 0.0 { pattern |= 1 << i; total += value; }
+    }
+    if chroma_worth[index] + chroma_worth[index + 1] + chroma_worth[index + 2] + chroma_worth[index + 3] > 0.0 { pattern |= 32; }
+    else if (levels[notes + 24] | levels[notes + 25]) != 0 { pattern |= 16; }
+    if total <= 0.0 && pattern < 16 { pattern = 0; }
+    for (var row: u32 = 0; row < 4; row++) {
+        var used = pattern >> (row / 2 * 2);
+        blocks[at + COUNTS + row] = counts[index + row] & (((used & 1) != 0 ? 0xffff : 0) | ((used & 2) != 0 ? 0xffff0000 : 0));
+    }
+    for (var plane: u32 = 0; plane < 2; plane++) {
+        blocks[at + COUNTS + 4 + plane] = (pattern & 32) != 0 ? chroma_counts[index + plane * 2] | (chroma_counts[index + plane * 2 + 1] << 16) : 0;
+    }
+
+    var place: i32_2 = {bits(i32, mb % COLUMNS), bits(i32, mb / COLUMNS)};
+    var corner = place * 2;
+    var own = unpack_vector(motion[mb * 4]);
+    var a = neighbor(corner + offset_of(-1, 0));
+    var b = neighbor(corner + offset_of(0, -1));
+    var likely = predicted(corner, a, b);
+    // Clause 8.4.1.1, what a decoder assumes for macroblocks that are skipped
+    var is_still = !a.exists || !b.exists || (a.is_inter && a.vector == splat2i(0)) || (b.is_inter && b.vector == splat2i(0));
+    var is_skipped = pattern == 0 && own == (is_still ? splat2i(0) : likely);
+    blocks[at] = pattern | (is_skipped ? SKIP : 0);
+    blocks[at + CODES] = pack_vector(own - likely);
+}

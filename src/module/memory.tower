@@ -1,0 +1,115 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Memory of the module: the host allocates byte arrays here to pass data in, and the encoder keeps its frames and
+// work areas in the same 64-byte aligned blocks.
+import tower;
+
+// Every block starts at a multiple of this many bytes.
+var BlockAlignment: usize = 64;
+
+// Test builds check the bytes of an allocation around its block, as the guard heap (test/native/guard.tower)
+// checks the zones around a plain allocation: they are filled with SlackByte and must still hold it when the block
+// is released, or the program stops with a trap. Under the address sanitizer they are also poisoned, so that the
+// first access past the end of a block (or before its start) is reported where it happens. scripts/sanitize.tower
+// switches both on.
+var MemoryCheckSlack: bool = false;
+var MemoryPoisonSlack: bool = false;
+var SlackByte: u8 = 203;
+extern fn __asan_poison_memory_region(at: u8*, size: usize): void;
+extern fn __asan_unpoison_memory_region(at: u8*, size: usize): void;
+
+// The words before a block: where its allocation starts, and in test builds also its rounded size.
+fn memory_header(): usize {
+    var words: usize = 1;
+    comptime if MemoryCheckSlack {
+        words = 2;
+    }
+    return words * sizeof(usize);
+}
+
+// The largest allocation. In wasm32, blocks of about 2 GiB or more fail on every host, however large its memory may
+// grow.
+fn memory_limit(): usize {
+    if sizeof(usize) == 4 {
+        return 2147483647;
+    }
+    return maxof(usize);
+}
+
+// Tower's alloc only promises the alignment of the
+// element type (the WebAssembly runtime returns multiples of 16 bytes), so each block is cut out of
+// a larger allocation, and the word right before the block remembers where that allocation starts:
+//
+//   [start of the allocation ... padding] [start address] [block, a multiple of 64 bytes] [padding]
+//
+// Returns a block of at least `size` bytes, or null if the size is too large or memory ran out.
+fn aligned(size: usize): u8* {
+    var limit = memory_limit();
+    var extra = BlockAlignment - 1 + memory_header();
+    if size > limit - extra - (BlockAlignment - 1) {
+        return null; // No memory can hold this.
+    }
+    var rounded = (size + BlockAlignment - 1) & ~(BlockAlignment - 1);
+    var start = alloc(u8, rounded + extra);
+    if start == null {
+        return null;
+    }
+    var block = bits(u8*, (bits(usize, start) + memory_header() + BlockAlignment - 1) & ~(BlockAlignment - 1));
+    *bits(usize*, block - sizeof(usize)) = bits(usize, start);
+    comptime if MemoryCheckSlack {
+        *bits(usize*, block - 2 * sizeof(usize)) = rounded;
+        var front = bits(usize, block) - 2 * sizeof(usize) - bits(usize, start);
+        var back = bits(usize, start) + rounded + extra - bits(usize, block) - rounded;
+        fill(start, SlackByte, front);
+        fill(block + rounded, SlackByte, back);
+        comptime if MemoryPoisonSlack {
+            __asan_poison_memory_region(start, front);
+            __asan_poison_memory_region(block + rounded, back);
+        }
+    }
+    return block;
+}
+
+// Frees a block of `aligned`. Null is ignored, and so is a block released before, as long as its memory
+// was not given out again: the start word is cleared, so that a host that frees a block twice does not break the heap.
+fn release(block: u8*): void {
+    if block == null {
+        return;
+    }
+    var start_word = bits(usize*, block - sizeof(usize));
+    var start = bits(u8*, *start_word);
+    if start == null {
+        return;
+    }
+    comptime if MemoryCheckSlack {
+        var rounded = *bits(usize*, block - 2 * sizeof(usize));
+        var extra = BlockAlignment - 1 + memory_header();
+        var front = bits(usize, block) - 2 * sizeof(usize) - bits(usize, start);
+        var back = bits(usize, start) + rounded + extra - bits(usize, block) - rounded;
+        comptime if MemoryPoisonSlack {
+            __asan_unpoison_memory_region(start, front);
+            __asan_unpoison_memory_region(block + rounded, back);
+        }
+        for (var i: usize = 0; i < front; i++) {
+            if start[i] != SlackByte {
+                trap("A write before the start of a block of src/module/memory.tower", 0);
+            }
+        }
+        for (var i: usize = 0; i < back; i++) {
+            if block[rounded + i] != SlackByte {
+                trap("A write after the end of a block of src/module/memory.tower", 0);
+            }
+        }
+    }
+    *start_word = 0;
+    free(start);
+}
+
+// General allocation for the host to pass byte arrays in. Aligned to 64 bytes.
+export fn hme_alloc(size: usize): u8* {
+    return aligned(size);
+}
+
+export fn hme_free(pointer: u8*): void {
+    release(pointer);
+}

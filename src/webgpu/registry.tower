@@ -1,0 +1,93 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The backend "webgpu" is a file of its own, dist/h264-mp4-encoder.webgpu.min.js, which registers its module
+// (build/webgpu.wasm, DEFLATE in base91) where every copy of the library of the same version finds it. It is not
+// loaded with import(), as bundlers then make a second file for everyone, and some of their formats allow only
+// one. The library's main program starts the module with its own bridge when the backend is asked for
+// (docs/architecture.md).
+import tower;
+import library.js;
+import .api.js_helpers;
+import .api.loader;
+
+struct WebGpuRegistry {
+    /** The function createWebGpuEncoder of this realm, made once. */
+    factory: JsValue;
+    /** The promise of the started module's bridge; failed while there is none. */
+    started: JsValue;
+}
+
+fn webgpu_registry_new(): WebGpuRegistry* {
+    var registry = alloc(WebGpuRegistry, 1);
+    *registry = default;
+    return registry;
+}
+
+fn webgpu_registry(): WebGpuRegistry* { return comptime(webgpu_registry_new()); }
+
+/**
+ * What the file registered, under Symbol.for(`h264-mp4-encoder ${version} webgpu.wasm`): every way to load the library
+ * has its own copy of it, but they share this. Versions do not mix. The key says "webgpu.wasm" for a module, as version
+ * 2.0.0 registered a function under "webgpu".
+ */
+fn webgpu_entry(version: JsValue): JsValue {
+    var text: Text = default;
+    defer text.dispose();
+    text.add("h264-mp4-encoder ");
+    text.add_value(version);
+    text.add(" webgpu.wasm");
+    return js_global_this().get_key(js_global("Symbol").call1("for", text.string()));
+}
+
+fn webgpu_start_failed(context: usize, error: JsValue): JsValue {
+    // Allow another attempt after a failure.
+    var registry = webgpu_registry();
+    registry.started.release();
+    registry.started = js_failed();
+    return js_undefined();
+}
+
+fn webgpu_unpacked(context: usize, bytes: JsValue): JsValue { return realm_instantiate(bytes); }
+
+fn webgpu_call(context: usize, bridge: JsValue): JsValue {
+    var arguments = js_value(convert(u32, context));
+    var values: JsValue[5] = {js_literal("hme_webgpu_create"), arguments.at(0), arguments.at(1), arguments.at(2), arguments.at(3)};
+    arguments.release();
+    return bridge.call("call", &values[0], 5);
+}
+
+fn webgpu_call_failed(context: usize, error: JsValue): JsValue {
+    js_value(convert(u32, context)).release();
+    return js_throw(error);
+}
+
+/** createWebGpuEncoder(settings, delay, onFrame, onFailure): starts the module once, then creates the encoder. */
+fn webgpu_create(context: usize, arguments: JsValue): JsValue {
+    var registry = webgpu_registry();
+    if registry.started.failed() {
+        var entry = webgpu_entry(realm_host().get("version"));
+        var unpacked = unpack(entry.get("wasm"));
+        if unpacked.failed() { return js_rejected(js_exception()); }
+        registry.started = unpacked.then(webgpu_unpacked, null, 0).keep();
+        registry.started.then(null, webgpu_start_failed, 0);
+    }
+    var kept = arguments.dup().keep();
+    return registry.started.then(webgpu_call, webgpu_call_failed, convert(usize, kept.handle));
+}
+
+/** The realm's createWebGpuEncoder, or a failed value with an error pending when the backend's file is not loaded. */
+fn webgpu_factory(): JsValue {
+    var version = realm_host().get("version");
+    var entry = webgpu_entry(version);
+    if !entry.truthy() {
+        var text: Text = default;
+        defer text.dispose();
+        text.add("The backend \"webgpu\" is a separate file. Add import \"h264-mp4-encoder/webgpu\", or a <script> with dist/h264-mp4-encoder.webgpu.min.js of version ");
+        text.add_value(version);
+        text.add(".");
+        return js_throw(text.error(JsErrorKind.Error));
+    }
+    var registry = webgpu_registry();
+    if registry.factory.failed() { registry.factory = make_function("createWebGpuEncoder", 4, webgpu_create, 0).permanent(); }
+    return registry.factory;
+}

@@ -1,0 +1,25 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Blending RGBA with black, on linear memory: a video cannot be transparent. Pure code, apart from canvas.tower so that
+// its tests run in the interpreter.
+import tower;
+
+// Nearly every frame is opaque. This finds out in half the time of testing pixel by pixel.
+fn is_opaque(pixels: u8*, length: usize): bool {
+    var words = bits(u32*, pixels);
+    var all: u32 = 0xffffffff;
+    for (var i: usize = 0; i < length / 4; i++) { all &= words[i]; }
+    return all >> 24 == 255;
+}
+
+// RGBA in place. Each channel becomes channel * alpha / 255 rounded to the nearest integer, as storing that quotient in
+// a Uint8ClampedArray does; it is never exactly halfway between two integers.
+fn blend_with_black(pixels: u8*, length: usize): void {
+    if is_opaque(pixels, length) { return; }
+    for (var at: usize = 0; at < length; at += 4) {
+        var alpha = convert(u32, pixels[at + 3]);
+        for (var channel = at; channel < at + 3; channel++) {
+            pixels[channel] = convert(u8, (convert(u32, pixels[channel]) * alpha * 2 + 255) / 510);
+        }
+    }
+}

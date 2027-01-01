@@ -1,0 +1,255 @@
+// CAVLC coding of coefficient blocks, scalar version.
+//
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md). Based on minih264, see THIRD_PARTY_LICENSES.md.
+//
+import tower;
+import .types;
+import .tables;
+import library.c_integers;
+
+// The bit writer's state in local variables while a block is coded
+struct BlockWriter {
+    cache: u32;
+    shift: i32;
+    buf: u32*;
+}
+
+// Appends the n low bits of val
+fn put_code(w: BlockWriter*, n: i32, val: i32): void {
+    w.shift -= n;
+    if w.shift < 0 {
+        w.cache |= bits(u32, val >> -w.shift);
+        w.buf[0] = swap32(w.cache);
+        w.buf += 1;
+        w.shift += 32;
+        w.cache = 0;
+    }
+    w.cache |= bits(u32, val) << w.shift;
+}
+
+// The number of values from `from` up to `to`
+fn levels_between(from: i16*, to: i16*): i32 {
+    return convert(i32, (bits(usize, to) - bits(usize, from)) / 2);
+}
+
+// Codes one block of quantized coefficients with CAVLC. quant holds a transposed 4x4 block, or 2x2 chroma DC, and the
+// reads below follow the zig-zag scan. nz_ctx[-1] and nz_ctx[1] are the coefficient counts of the neighbors (NNZ_NA
+// when missing); nz_ctx[0] receives the count of this block.
+fn vlc_encode(bs: BitStream*, quant: i16*, maxNumCoeff: i32, nz_ctx: u8*): void {
+    var nnz_context: i32;
+    var nlevels: i32;
+    var nnz: i32; // nlevels + trailing_ones
+    var trailing_ones = 0;
+    var trailing_ones_sign = 0;
+    var runs: u8[16];
+    var prun: u8* = &runs[0];
+    var levels: i16*;
+    var w: BlockWriter = {cache: bs.cache, shift: bs.shift, buf: bs.buf};
+
+    var zzquant: i16[16];
+    levels = &zzquant[0] + (maxNumCoeff == 4 ? 4 : 16);
+    // Each nonzero coefficient, last first, goes below the previous one into zzquant, doubled, and its position
+    // (counted from 1) into runs
+    if maxNumCoeff != 4 {
+        var v: i32;
+        if maxNumCoeff == 16 {
+            v = convert(i32, quant[15]) * 2; if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 16; prun += 1; }
+            v = convert(i32, quant[11]) * 2; if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 15; prun += 1; }
+            v = convert(i32, quant[14]) * 2; if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 14; prun += 1; }
+            v = convert(i32, quant[13]) * 2; if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 13; prun += 1; }
+            v = convert(i32, quant[10]) * 2; if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 12; prun += 1; }
+            v = convert(i32, quant[7]) * 2;  if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 11; prun += 1; }
+            v = convert(i32, quant[3]) * 2;  if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 10; prun += 1; }
+            v = convert(i32, quant[6]) * 2;  if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 9; prun += 1; }
+            v = convert(i32, quant[9]) * 2;  if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 8; prun += 1; }
+            v = convert(i32, quant[12]) * 2; if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 7; prun += 1; }
+            v = convert(i32, quant[8]) * 2;  if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 6; prun += 1; }
+            v = convert(i32, quant[5]) * 2;  if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 5; prun += 1; }
+            v = convert(i32, quant[2]) * 2;  if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 4; prun += 1; }
+            v = convert(i32, quant[1]) * 2;  if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 3; prun += 1; }
+            v = convert(i32, quant[4]) * 2;  if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 2; prun += 1; }
+            v = convert(i32, quant[0]) * 2;  if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 1; prun += 1; }
+        } else {
+            v = convert(i32, quant[15]) * 2; if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 15; prun += 1; }
+            v = convert(i32, quant[11]) * 2; if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 14; prun += 1; }
+            v = convert(i32, quant[14]) * 2; if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 13; prun += 1; }
+            v = convert(i32, quant[13]) * 2; if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 12; prun += 1; }
+            v = convert(i32, quant[10]) * 2; if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 11; prun += 1; }
+            v = convert(i32, quant[7]) * 2;  if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 10; prun += 1; }
+            v = convert(i32, quant[3]) * 2;  if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 9; prun += 1; }
+            v = convert(i32, quant[6]) * 2;  if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 8; prun += 1; }
+            v = convert(i32, quant[9]) * 2;  if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 7; prun += 1; }
+            v = convert(i32, quant[12]) * 2; if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 6; prun += 1; }
+            v = convert(i32, quant[8]) * 2;  if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 5; prun += 1; }
+            v = convert(i32, quant[5]) * 2;  if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 4; prun += 1; }
+            v = convert(i32, quant[2]) * 2;  if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 3; prun += 1; }
+            v = convert(i32, quant[1]) * 2;  if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 2; prun += 1; }
+            v = convert(i32, quant[4]) * 2;  if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 1; prun += 1; }
+        }
+    } else {
+        var v: i32;
+        v = convert(i32, quant[3]) * 2; if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 4; prun += 1; }
+        v = convert(i32, quant[2]) * 2; if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 3; prun += 1; }
+        v = convert(i32, quant[1]) * 2; if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 2; prun += 1; }
+        v = convert(i32, quant[0]) * 2; if v != 0 { levels -= 1; levels[0] = wrap_i16(v); prun[0] = 1; prun += 1; }
+    }
+    quant = &zzquant[0] + (maxNumCoeff == 4 ? 4 : 16);
+    nnz = levels_between(levels, quant);
+
+    if nnz != 0 {
+        var cloop = min(3, nnz);
+        levels = quant - 1;
+        // do { ... } while (--cloop);
+        for (; cloop > 0; cloop--) {
+            if bits(u32, convert(i32, levels[0]) + 2) > 4 {
+                break;
+            }
+            trailing_ones_sign = (trailing_ones_sign << 1) | (levels[0] < 0 ? 1 : 0);
+            levels -= 1;
+            trailing_ones++;
+        }
+    }
+    nlevels = nnz - trailing_ones;
+
+    nnz_context = convert(i32, nz_ctx[-1]) + convert(i32, nz_ctx[1]);
+
+    nz_ctx[0] = wrap_u8(nnz);
+    if nnz_context <= 34 {
+        nnz_context = ((nnz_context + 1) >> 1);
+    }
+    nnz_context &= 31;
+
+    // coeff_token: the number of coefficients and of trailing ones (9.2.1)
+    {
+        var off: i32 = g_coeff_token[nnz_context];
+        var n = 6;
+        var val: i32 = g_coeff_token[off + trailing_ones + 4 * nlevels];
+        if off != 230 {
+            n = (val & 15) + 1;
+            val = (val >> 4);
+        }
+        put_code(&w, n, val);
+    }
+
+    if nnz != 0 {
+        if trailing_ones != 0 {
+            put_code(&w, trailing_ones, trailing_ones_sign);
+        }
+        if nlevels != 0 {
+            var vlcnum = 1;
+            var sym_len: i32;
+            var prefix_len: i32;
+
+            var sym = convert(i32, levels[0]) - 2;
+            levels -= 1;
+            if sym < 0 {
+                sym = -3 - sym;
+            }
+            if sym >= 6 {
+                vlcnum++;
+            }
+            // The levels (9.2.2). The first level has rules of its own; it either enters the loop below with its code
+            // chosen, or is an escape.
+            var at_loop_enter = false;
+            if trailing_ones < 3 {
+                sym -= 2;
+                if nnz > 10 {
+                    sym_len = 1;
+                    prefix_len = (sym >> 1);
+                    if prefix_len >= 15 {
+                        // Escape
+                        prefix_len = 15;
+                        sym_len = 12;
+                    }
+                    sym -= prefix_len << 1;
+                    // The code is chosen: skip the choice below, whose test expects sym before the subtraction
+                    at_loop_enter = true;
+                }
+            }
+
+            if !at_loop_enter {
+                if sym < 14 {
+                    prefix_len = sym;
+                    sym = 0;
+                    sym_len = 0;
+                } else if sym < 30 {
+                    prefix_len = 14;
+                    sym_len = 4;
+                    sym -= 14;
+                } else {
+                    vlcnum = 1;
+                    // Escape
+                    prefix_len = 15;
+                    sym_len = 12;
+                    sym -= prefix_len << vlcnum;
+                    if prefix_len >= 3 && vlcnum < 6 {
+                        vlcnum++;
+                    }
+                }
+            }
+
+            loop {
+                sym |= 1 << sym_len;
+                sym_len += prefix_len + 1;
+                put_code(&w, sym_len, sym);
+                nlevels--;
+                if nlevels == 0 {
+                    break;
+                }
+                sym = convert(i32, levels[0]) - 2;
+                levels -= 1;
+                if sym < 0 {
+                    sym = -3 - sym;
+                }
+
+                sym_len = vlcnum;
+                prefix_len = sym >> vlcnum;
+                if prefix_len >= 15 {
+                    // Escape
+                    prefix_len = 15;
+                    sym_len = 12;
+                }
+                sym -= prefix_len << vlcnum;
+
+                if prefix_len >= 3 && vlcnum < 6 {
+                    vlcnum++;
+                }
+            }
+        }
+
+        if nnz < maxNumCoeff {
+            var vlc: u8* = maxNumCoeff == 4 ? &g_total_zeros_chroma_dc[0] : &g_total_zeros[0];
+            var run: u8* = &runs[0];
+            var run_prev: i32 = run[0];
+            run += 1;
+            var nzeros = run_prev - nnz;
+            var zeros_left = 2 * nzeros - 1;
+            var ctx = nnz - 1;
+            run[nnz - 1] = wrap_u8(maxNumCoeff); // terminator
+            loop {
+                var val: i32 = vlc[convert(i32, vlc[ctx]) + nzeros];
+                var n = val & 15;
+                val = (val >> 4);
+                put_code(&w, n, val);
+
+                zeros_left -= nzeros;
+                if zeros_left < 0 {
+                    break;
+                }
+
+                var t: i32 = run[0];
+                run += 1;
+                nzeros = run_prev - t - 1;
+                if nzeros < 0 {
+                    break;
+                }
+                run_prev = t;
+                vlc = &g_run_before[0];
+                ctx = zeros_left;
+            }
+        }
+    }
+    bs.cache = w.cache;
+    bs.shift = w.shift;
+    bs.buf = w.buf;
+}

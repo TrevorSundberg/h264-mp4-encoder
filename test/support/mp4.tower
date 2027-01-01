@@ -1,0 +1,314 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import library.bytes;
+import library.bytes_types;
+import library.vector;
+import library.js.values;
+
+// A small MP4 reader, so that the structure of files is checked even without
+// ffprobe. It reads a copy of the file in linear memory and answers with
+// JavaScript objects: boxes as { type, at, body, end, children } and tracks
+// whose samples' data are subarrays of the file.
+
+struct Mp4Box {
+    type: u8[5];
+    at: usize;
+    body: usize;
+    end: usize;
+    children: vector(Mp4Box*);
+}
+
+struct Mp4File {
+    data: u8*;
+    length: usize;
+    top: vector(Mp4Box*);
+}
+
+fn mp4_container(type: u8*): bool {
+    return type == "moov" || type == "trak" || type == "mdia" || type == "minf" || type == "stbl" || type == "dinf"
+        || type == "mvex" || type == "moof" || type == "traf";
+}
+
+fn mp4_u32(file: Mp4File*, at: usize): u32 {
+    if at + 4 > file.length { mp4_out_of_range(at); }
+    var d = file.data + at;
+    return (convert(u32, d[0]) << 24) | (convert(u32, d[1]) << 16) | (convert(u32, d[2]) << 8) | convert(u32, d[3]);
+}
+fn mp4_u64(file: Mp4File*, at: usize): u64 {
+    return (convert(u64, mp4_u32(file, at)) << 32) | convert(u64, mp4_u32(file, at + 4));
+}
+// Throws a RangeError for a read past the end, as a DataView does, which ends the test.
+fn mp4_out_of_range(at: usize): void {
+    js_throw(js_new1("RangeError", fmt("Offset is outside the bounds of the DataView ({})").u(at).js()));
+    js_rethrow();
+}
+
+// The boxes in bytes [from, to). Throws if sizes do not add up.
+fn mp4_boxes(file: Mp4File*, from: usize, to: usize, found: vector(Mp4Box*)*): void {
+    var at = from;
+    while at < to {
+        var size = convert(u64, mp4_u32(file, at));
+        var box = alloc(Mp4Box, 1);
+        *box = default;
+        for (var i: usize = 0; i < 4; i++) { box.type[i] = at + 4 + i < file.length ? file.data[at + 4 + i] : 0; }
+        box.at = at;
+        var body = at + 8;
+        if size == 1 {
+            size = mp4_u64(file, body);
+            body += 8;
+        }
+        var end = convert(u64, at) + size;
+        if end < convert(u64, body) || end > convert(u64, to) {
+            var type = js_string(&box.type[0], 4);
+            js_throw(js_new1("Error", fmt("Box {} at {} has a bad size of {}").j(type).u(at).u(size).js()));
+            js_rethrow();
+        }
+        box.body = body;
+        box.end = convert(usize, end);
+        if mp4_container(&box.type[0]) { mp4_boxes(file, body, box.end, &box.children); }
+        vector_push(found, box);
+        at = box.end;
+    }
+}
+
+fn mp4_read(bytes: JsValue, file: Mp4File*): void {
+    *file = default;
+    file.length = convert(usize, bytes.byte_length());
+    file.data = alloc(u8, file.length + 1);
+    bytes.read_bytes(0, file.data, file.length);
+    mp4_boxes(file, 0, file.length, &file.top);
+}
+
+fn mp4_free_boxes(list: vector(Mp4Box*)*): void {
+    foreach (var box in list) {
+        mp4_free_boxes(&box.children);
+        free(box);
+    }
+    vector_dispose(list);
+}
+fn mp4_dispose(file: Mp4File*): void {
+    mp4_free_boxes(&file.top);
+    free(file.data);
+}
+
+fn mp4_find(list: vector(Mp4Box*)*, type: u8*): Mp4Box* {
+    foreach (var box in list) {
+        if text_equal(&box.type[0], type) { return box; }
+    }
+    return null;
+}
+// The child at a path of types (null when one is missing).
+fn mp4_child(box: Mp4Box*, a: u8*): Mp4Box* {
+    if box == null { return null; }
+    return mp4_find(&box.children, a);
+}
+fn mp4_child2(box: Mp4Box*, a: u8*, b: u8*): Mp4Box* { return mp4_child(mp4_child(box, a), b); }
+fn mp4_child3(box: Mp4Box*, a: u8*, b: u8*, c: u8*): Mp4Box* { return mp4_child(mp4_child2(box, a, b), c); }
+
+fn mp4_box_object(box: Mp4Box*): JsValue {
+    var children = js_array();
+    foreach (var child in &box.children) { children.push(mp4_box_object(child)); }
+    return js_object().with("type", js_string(&box.type[0], 4)).with("at", js_usize(box.at))
+        .with("body", js_usize(box.body)).with("end", js_usize(box.end)).with("children", children);
+}
+
+// The boxes of a file (a Uint8Array) as { type, at, body, end, children }.
+fn boxes(bytes: JsValue): JsValue {
+    var file: Mp4File = default;
+    mp4_read(bytes, &file);
+    defer mp4_dispose(&file);
+    var list = js_array();
+    foreach (var box in &file.top) { list.push(mp4_box_object(box)); }
+    return list;
+}
+
+// The text of four bytes.
+fn mp4_text(file: Mp4File*, at: usize): JsValue {
+    if at + 4 > file.length { mp4_out_of_range(at); }
+    return js_string(file.data + at, 4);
+}
+
+fn mp4_sample(bytes: JsValue, offset: u64, size: u64, duration: u64, start: u64, is_key: bool): JsValue {
+    var data = bytes.call2("subarray", js_number(convert(f64, offset)), js_number(convert(f64, offset + size)));
+    return js_object().with("data", data).with("duration", js_number(convert(f64, duration)))
+        .with("start", js_number(convert(f64, start))).with("isKey", js_bool(is_key)).with("offset", js_number(convert(f64, offset)));
+}
+
+// All tracks with their samples, of both plain and fragmented files:
+// { id, kind: "vide" | "soun", codec, width, height, timescale, duration,
+//   samples: [{ data, duration, start, isKey, offset }] }
+fn read_tracks(bytes: JsValue): JsValue {
+    var file: Mp4File = default;
+    mp4_read(bytes, &file);
+    defer mp4_dispose(&file);
+    var tracks = js_array();
+    var ids: vector(u32) = default;
+    defer vector_dispose(&ids);
+    var moov = mp4_find(&file.top, "moov");
+    if moov == null {
+        js_throw(js_new1("TypeError", js_literal("Cannot read properties of undefined (reading 'children')")));
+        js_rethrow();
+    }
+    foreach (var trak in &moov.children) {
+        if !text_equal(&trak.type[0], "trak") { continue; }
+        var scope = js_scope_open();
+        var tkhd = mp4_child(trak, "tkhd");
+        var mdhd = mp4_child2(trak, "mdia", "mdhd");
+        var hdlr = mp4_child2(trak, "mdia", "hdlr");
+        var stbl = mp4_child3(trak, "mdia", "minf", "stbl");
+        var stsd = mp4_child(stbl, "stsd");
+        var stts = mp4_child(stbl, "stts");
+        var stsz = mp4_child(stbl, "stsz");
+        var stss = mp4_child(stbl, "stss");
+        var stsc = mp4_child(stbl, "stsc");
+        var co64 = mp4_child(stbl, "co64");
+        var stco = mp4_child(stbl, "stco");
+        if tkhd == null || mdhd == null || hdlr == null || stsd == null || stts == null || stsz == null || stsc == null
+            || (co64 == null && stco == null) {
+            js_throw(js_new1("TypeError", js_literal("Cannot read properties of undefined (a box of the track is missing)")));
+            js_rethrow();
+        }
+        var id = mp4_u32(&file, tkhd.body + 20);
+        vector_push(&ids, id);
+        var entry = stsd.body + 8;
+        var samples = js_array();
+        var track = js_object().with_number("id", convert(f64, id)).with("kind", mp4_text(&file, hdlr.body + 8))
+            .with("codec", mp4_text(&file, entry + 4))
+            .with_number("width", convert(f64, mp4_u32(&file, tkhd.body + 88)) / 65536.0)
+            .with_number("height", convert(f64, mp4_u32(&file, tkhd.body + 92)) / 65536.0)
+            .with_number("timescale", convert(f64, mp4_u32(&file, mdhd.body + 20)))
+            .with_number("duration", convert(f64, mp4_u64(&file, mdhd.body + 24)))
+            .with("samples", samples);
+
+        var durations: vector(u32) = default;
+        defer vector_dispose(&durations);
+        var entries = mp4_u32(&file, stts.body + 4);
+        var at = stts.body + 8;
+        for (var i: u32 = 0; i < entries; i++) {
+            for (var n = mp4_u32(&file, at); n > 0; n--) { vector_push(&durations, mp4_u32(&file, at + 4)); }
+            at += 8;
+        }
+        var count = mp4_u32(&file, stsz.body + 8);
+        var wide = co64 != null;
+        var offsets = wide ? co64.body : stco.body;
+        var runs = mp4_u32(&file, stsc.body + 4);
+        var start: u64 = 0;
+        var index: u32 = 0;
+        var disagree = false;
+        var chunks = mp4_u32(&file, offsets + 4);
+        for (var chunk: u32 = 1; chunk <= chunks; chunk++) {
+            var offset = wide ? mp4_u64(&file, offsets + convert(usize, chunk) * 8)
+                : convert(u64, mp4_u32(&file, offsets + 4 + convert(usize, chunk) * 4));
+            // The last run whose first chunk is at most this one.
+            var per_chunk: u32 = 0;
+            var found = false;
+            for (var r: u32 = 0; r < runs; r++) {
+                var first = mp4_u32(&file, stsc.body + 8 + convert(usize, r) * 12);
+                if first <= chunk {
+                    per_chunk = mp4_u32(&file, stsc.body + 12 + convert(usize, r) * 12);
+                    found = true;
+                }
+            }
+            if !found {
+                js_throw(js_new1("TypeError", js_literal("undefined is not iterable (cannot read property Symbol(Symbol.iterator))")));
+                js_rethrow();
+            }
+            for (var n: u32 = 0; n < per_chunk; n++) {
+                var size = convert(u64, mp4_u32(&file, stsz.body + 12 + convert(usize, index) * 4));
+                var has_duration = convert(usize, index) < durations.length;
+                var duration: u64 = has_duration ? convert(u64, durations.data[index]) : 0;
+                if !has_duration { disagree = true; }
+                var is_key = true;
+                if stss != null {
+                    is_key = false;
+                    var syncs = mp4_u32(&file, stss.body + 4);
+                    for (var s: u32 = 0; s < syncs; s++) {
+                        if mp4_u32(&file, stss.body + 8 + convert(usize, s) * 4) == index + 1 { is_key = true; }
+                    }
+                }
+                samples.push(mp4_sample(bytes, offset, size, duration, start, is_key));
+                offset += size;
+                start += duration;
+                index++;
+            }
+        }
+        if disagree || index != count || convert(u32, durations.length) != count {
+            js_throw(js_new1("Error", fmt("Track {}: the sample tables disagree").u(id).js()));
+            js_rethrow();
+        }
+        tracks.push(track);
+        scope.close();
+    }
+
+    foreach (var moof in &file.top) {
+        if !text_equal(&moof.type[0], "moof") { continue; }
+        foreach (var traf in &moof.children) {
+            if !text_equal(&traf.type[0], "traf") { continue; }
+            var scope = js_scope_open();
+            var tfhd = mp4_child(traf, "tfhd");
+            var tfdt = mp4_child(traf, "tfdt");
+            var trun_box = mp4_child(traf, "trun");
+            var id = mp4_u32(&file, tfhd.body + 4);
+            var track = js_undefined();
+            for (var i: usize = 0; i < ids.length; i++) {
+                if ids.data[i] == id { track = tracks.at(convert(u32, i)); break; }
+            }
+            var samples = track.get("samples");
+            var start = mp4_u64(&file, tfdt.body + 4);
+            var trun = trun_box.body;
+            var relative = bits(i32, mp4_u32(&file, trun + 8));
+            var offset = convert(u64, convert(i64, moof.at) + convert(i64, relative));
+            var count = mp4_u32(&file, trun + 4);
+            var at = trun + 12;
+            for (var i: u32 = 0; i < count; i++) {
+                var duration = convert(u64, mp4_u32(&file, at));
+                var size = convert(u64, mp4_u32(&file, at + 4));
+                var flags = mp4_u32(&file, at + 8);
+                samples.push(mp4_sample(bytes, offset, size, duration, start, (flags & 65536) == 0));
+                offset += size;
+                start += duration;
+                at += 12;
+            }
+            scope.close();
+        }
+    }
+    return tracks;
+}
+
+// The length-prefixed NAL units of a sample: [{ type, size, data }]. Type 5 is a key frame's slice, 1 any other's.
+fn nal_units(sample: JsValue): JsValue {
+    var length = convert(usize, sample.byte_length());
+    var data = alloc(u8, length + 1);
+    defer free(data);
+    sample.read_bytes(0, data, length);
+    var units = js_array();
+    var at: usize = 0;
+    while at < length {
+        if at + 4 > length { mp4_out_of_range(at); }
+        var size = (convert(usize, data[at]) << 24) | (convert(usize, data[at + 1]) << 16) | (convert(usize, data[at + 2]) << 8)
+            | convert(usize, data[at + 3]);
+        if size == 0 || at + 4 + size > length {
+            js_throw(js_new1("Error", fmt("Bad NAL unit size {}").u(size).js()));
+            js_rethrow();
+        }
+        var unit = js_object().with("type", js_int(convert(i32, data[at + 4] & 31))).with("size", js_usize(size))
+            .with("data", sample.call2("subarray", js_usize(at + 4), js_usize(at + 4 + size)));
+        units.push(unit);
+        at += 4 + size;
+    }
+    return units;
+}
+
+fn mp4_track_of_kind(bytes: JsValue, kind: u8*): JsValue {
+    var tracks = read_tracks(bytes);
+    var count = tracks.length();
+    for (var i: u32 = 0; i < count; i++) {
+        var track = tracks.at(i);
+        if track.get("kind").equals(kind) { return track; }
+    }
+    return js_undefined();
+}
+fn video_track(bytes: JsValue): JsValue { return mp4_track_of_kind(bytes, "vide"); }
+fn audio_track(bytes: JsValue): JsValue { return mp4_track_of_kind(bytes, "soun"); }

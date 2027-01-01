@@ -1,0 +1,506 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Converts pictures to I420 with WebGL2: a fragment shader serves as a compute shader, and its
+// output comes back through a buffer, so that nobody waits for the GPU.
+//
+// A converter belongs to its user: an encoder, for the page's own canvases (page_canvas.tower), or the converter worker
+// (converters.tower). Each instance waits for the GPU with a MessageChannel of its own (after_next_task).
+import tower;
+import library.js;
+import library.js.timers as timers;
+import library.bytes;
+import library.queue;
+import library.graphics.shader_module_info;
+import .api.js_helpers;
+import .api.native;
+import library.js.webgl2;
+import .generated.webgl_shader as webgl_shaders;
+import layout;
+
+// ---------------------------------------------------------------------------------------
+// The program
+// ---------------------------------------------------------------------------------------
+
+struct GlPicture {
+    width: u32;
+    height: u32;
+    // Matrix of src/module/hme.tower.
+    matrix: u32;
+    // Whether the lowest row comes first.
+    is_upside_down: bool;
+    // Whether transparent parts still have to be blended with black.
+    is_transparent: bool;
+    // Whether the texture has to be RGB and not RGBA.
+    is_rgb: bool;
+}
+
+// The value of an override as GLSL writes it: u32 as "640u", i32 as "-3", bool as true or false.
+fn glsl_add_value(text: Text*, type: ShaderOverrideType, number: i64, flag: bool): void {
+    if type == ShaderOverrideType.Bool {
+        text.add(flag ? "true" : "false");
+        return;
+    }
+    text.add_integer(number);
+    if type == ShaderOverrideType.U32 { text.add("u"); }
+}
+
+// The vertex shader: one triangle that covers everything.
+fn vertex_source(): JsValue {
+    var module = webgl_shaders.shader_cover();
+    return js_string(module.code, module.code_length);
+}
+
+// The fragment shader for `picture`: the emitted text with "#define <id> <value>" for each override after its first
+// line, "#version 300 es".
+fn fragment_source(picture: GlPicture*): JsValue {
+    var module = webgl_shaders.shader_convert_rows();
+    var code = module.code;
+    var first: usize = 0;
+    while code[first] != b'\n' { first++; }
+    first++;
+    var text: Text = default;
+    defer text.dispose();
+    if !bytes_append(&text.buffer, code, first) { text.failed = true; }
+    for (var index: usize = 0; index < module.override_count; index++) {
+        var setting = webgl_shaders.shader_convert_rows_override(index);
+        var number: i64 = 0;
+        var flag = false;
+        if setting.name == "WIDTH" { number = convert(i64, picture.width); }
+        else if setting.name == "HEIGHT" { number = convert(i64, picture.height); }
+        else if setting.name == "MATRIX" { number = convert(i64, picture.matrix); }
+        else if setting.name == "UPSIDE_DOWN" { flag = picture.is_upside_down; }
+        else if setting.name == "TRANSPARENT" { flag = picture.is_transparent; }
+        text.add("#define ");
+        text.add(setting.id);
+        text.add(" ");
+        glsl_add_value(&text, setting.type, number, flag);
+        text.add("\n");
+    }
+    if !bytes_append(&text.buffer, code + first, module.code_length - first) { text.failed = true; }
+    return text.string();
+}
+
+// ---------------------------------------------------------------------------------------
+// The converter
+// ---------------------------------------------------------------------------------------
+
+// What a conversion puts into the texture of the active unit: what the canvas shows, from its default
+// framebuffer (copyTexSubImage2D), or an image such as a VideoFrame (texSubImage2D).
+enum GlLoad: u32 { Framebuffer, Image }
+
+struct GlConverter {
+    gl: JsWebGl2;
+    picture: GlPicture;
+    columns: u32;
+    rows: u32;
+    program: JsValue;
+    vertices: JsValue;
+    framebuffer: JsValue;
+    image: JsValue;
+    output: JsValue;
+    buffers: JsValue[3];
+    slots: u32;
+    // Indices of the buffers that are free, taken from and returned to the end.
+    free: u32[3];
+    free_count: u32;
+    is_destroyed: bool;
+    // Whether whoever created it holds its reference, until destroy() or drop().
+    is_owned: bool;
+    // One for the owner, and one for each conversion on its way.
+    references: u32;
+    // What comes back from the GPU, where the rows have padding; made on first use.
+    padded: u8*;
+}
+
+// A picture on its way.
+struct GlConversion {
+    converter: GlConverter*;
+    fence: JsValue;
+    buffer: u32;
+}
+
+fn gl_converter_release(converter: GlConverter*): void {
+    converter.references--;
+    if converter.references > 0 { return; }
+    converter.gl.value.release();
+    converter.program.release();
+    converter.vertices.release();
+    converter.framebuffer.release();
+    converter.image.release();
+    converter.output.release();
+    for (var i: u32 = 0; i < converter.slots; i++) { converter.buffers[i].release(); }
+    if converter.padded != null { free(converter.padded); }
+    free(converter);
+}
+
+// Creates a converter, which changes the same state as start(). `*result` is null if the context
+// cannot do it. Failed, with the exception pending, if WebGL throws.
+fn gl_converter_create(gl: JsWebGl2, picture: GlPicture*, slots: u32, result: GlConverter**): JsValue {
+    *result = null;
+    var columns = stride_of(picture.width) / 4;
+    var rows = picture.height + chroma_rows_of(picture.height);
+    var max_size = gl.get_parameter(Gl.MaxTextureSize);
+    if max_size.failed() { return max_size; }
+    var largest = picture.width > rows ? picture.width : rows;
+    if convert(f64, largest) > max_size.number() { return js_undefined(); }
+
+    var converter = alloc(GlConverter, 1);
+    if converter == null { return out_of_memory(); }
+    *converter = default;
+    converter.gl = js_webgl2(gl.value.dup().keep());
+    converter.picture = *picture;
+    converter.columns = columns;
+    converter.rows = rows;
+    converter.slots = slots;
+    converter.references = 1;
+    converter.is_owned = true;
+    var program = gl.create_program();
+    var vertices = gl.create_vertex_array();
+    var framebuffer = gl.create_framebuffer();
+    var image = gl.create_texture();
+    var output = gl.create_texture();
+    converter.program = program.keep();
+    converter.vertices = vertices.keep();
+    converter.framebuffer = framebuffer.keep();
+    converter.image = image.keep();
+    converter.output = output.keep();
+    var created = program.ok() && vertices.ok() && framebuffer.ok() && image.ok() && output.ok();
+    for (var i: u32 = 0; i < slots && created; i++) {
+        var buffer = gl.create_buffer();
+        converter.buffers[i] = buffer.keep();
+        converter.free[i] = i;
+        created = buffer.ok();
+    }
+    converter.free_count = slots;
+    if !created { return gl_converter_abandon(converter); }
+
+    for (var stage = 0; stage < 2; stage++) {
+        var shader = gl.create_shader(stage == 0 ? Gl.VertexShader : Gl.FragmentShader);
+        var source = stage == 0 ? vertex_source() : fragment_source(picture);
+        if shader.failed() || source.failed() || !gl.shader_source(shader, source) || !gl.compile_shader(shader)
+            || !gl.attach_shader(program, shader) || !gl.delete_shader(shader) { // As soon as the program is.
+            return gl_converter_abandon(converter);
+        }
+    }
+    if !gl.link_program(program) || !gl.bind_framebuffer(Gl.Framebuffer, framebuffer) {
+        return gl_converter_abandon(converter);
+    }
+    // The output is made of integers, which are never blended or dithered.
+    for (var which = 0; which < 2; which++) {
+        var texture = which == 0 ? output : image;
+        var format = which == 0 ? Gl.Rgba8ui : picture.is_rgb ? Gl.Rgb8 : Gl.Rgba8;
+        var width = which == 0 ? columns : picture.width;
+        var height = which == 0 ? rows : picture.height;
+        if !gl.bind_texture(Gl.Texture2D, texture) || !gl.tex_storage_2d(Gl.Texture2D, 1, format, width, height)
+            || !gl.tex_parameter(Gl.Texture2D, Gl.TextureMinFilter, Gl.Nearest)
+            || !gl.tex_parameter(Gl.Texture2D, Gl.TextureMagFilter, Gl.Nearest) {
+            return gl_converter_abandon(converter);
+        }
+    }
+    var usable = gl_converter_check(converter);
+    if usable.failed() { return gl_converter_abandon(converter); }
+    if !usable.truthy() {
+        var destroyed = converter.destroy();
+        return destroyed;
+    }
+    *result = converter;
+    return js_undefined();
+}
+
+// After WebGL threw during creation: what was made is left to the garbage collector.
+fn gl_converter_abandon(converter: GlConverter*): JsValue {
+    gl_converter_release(converter);
+    return js_failed();
+}
+
+// Whether the context can do it: true, false, or failed.
+fn gl_converter_check(converter: GlConverter*): JsValue {
+    var gl = converter.gl;
+    if !gl_is_complete(gl, converter.image) { return js_pending() ? js_failed() : js_bool(false); }
+    if !gl_is_complete(gl, converter.output) { return js_pending() ? js_failed() : js_bool(false); }
+    // Every browser that was tested has this, but it could also be numbers of 32 bits.
+    var format = gl.get_parameter(Gl.ImplementationColorReadFormat);
+    if format.failed() { return format; }
+    if !format.same(gl_enum(Gl.RgbaInteger)) { return js_bool(false); }
+    var type = gl.get_parameter(Gl.ImplementationColorReadType);
+    if type.failed() { return type; }
+    if !type.same(gl_enum(Gl.UnsignedByte)) { return js_bool(false); }
+    var size = convert(usize, converter.columns) * converter.rows * 4;
+    for (var i: u32 = 0; i < converter.slots; i++) {
+        var buffer = converter.buffers[i];
+        if !gl.bind_buffer(Gl.PixelPackBuffer, buffer) || !gl.buffer_data_size(Gl.PixelPackBuffer, size, Gl.StreamRead) {
+            return js_failed();
+        }
+        var allocated = gl.get_buffer_parameter(Gl.PixelPackBuffer, Gl.BufferSize);
+        if allocated.failed() { return allocated; }
+        if !allocated.same(js_usize(size)) { return js_bool(false); }
+    }
+    return gl.get_program_parameter(converter.program, Gl.LinkStatus);
+}
+
+// Attaches the texture and tells whether the framebuffer is complete. False and pending if WebGL threw.
+fn gl_is_complete(gl: JsWebGl2, texture: JsValue): bool {
+    if !gl.framebuffer_texture(Gl.Framebuffer, Gl.ColorAttachment0, Gl.Texture2D, texture, 0) { return false; }
+    var status = gl.check_framebuffer_status(Gl.Framebuffer);
+    return status.ok() && status.same(gl_enum(Gl.FramebufferComplete));
+}
+
+// Conversions on their way fail. Failed if WebGL threw.
+fn GlConverter_destroy(converter: GlConverter*): JsValue {
+    converter.is_destroyed = true;
+    var gl = converter.gl;
+    var ok = gl.delete_program(converter.program) && gl.delete_vertex_array(converter.vertices)
+        && gl.delete_framebuffer(converter.framebuffer) && gl.delete_texture(converter.image)
+        && gl.delete_texture(converter.output);
+    for (var i: u32 = 0; i < converter.slots && ok; i++) { ok = gl.delete_buffer(converter.buffers[i]); }
+    converter.drop();
+    return ok ? js_undefined() : js_failed();
+}
+
+// Lets go of a converter without touching the context, for one whose context is lost.
+fn GlConverter_drop(converter: GlConverter*): void {
+    if !converter.is_owned { return; }
+    converter.is_owned = false;
+    gl_converter_release(converter);
+}
+
+// False once the context was lost, also if it is back: a JavaScript boolean, or failed.
+fn GlConverter_is_alive(converter: GlConverter*): JsValue {
+    if converter.is_destroyed { return js_bool(false); }
+    var lost = converter.gl.is_context_lost();
+    if lost.failed() || lost.truthy() { return lost.failed() ? lost : js_bool(false); }
+    return converter.gl.is_program(converter.program);
+}
+
+// Converts what `load` puts into the texture of the active unit, which has to be unit 0. `*result` is null if there is
+// no room. Changes that texture, the framebuffers, the viewport, the program, the vertex array and the pack buffer.
+// Failed, with the exception pending, if WebGL throws; the slot is then lost.
+fn GlConverter_start(converter: GlConverter*, load: GlLoad, source: JsValue, result: GlConversion**): JsValue {
+    *result = null;
+    if converter.free_count == 0 { return js_undefined(); }
+    converter.free_count--;
+    var buffer = converter.free[converter.free_count];
+    var gl = converter.gl;
+    var picture = &converter.picture;
+    if !gl.bind_texture(Gl.Texture2D, converter.image) { return js_failed(); }
+    var loaded = load == GlLoad.Framebuffer
+        ? gl.copy_tex_sub_image(Gl.Texture2D, 0, 0, 0, 0, 0, picture.width, picture.height)
+        : gl.tex_sub_image(Gl.Texture2D, 0, 0, 0, Gl.Rgba, Gl.UnsignedByte, source);
+    if !loaded || !gl.bind_framebuffer(Gl.Framebuffer, converter.framebuffer)
+        || !gl.viewport(0, 0, convert(i32, converter.columns), convert(i32, converter.rows))
+        || !gl.use_program(converter.program) || !gl.bind_vertex_array(converter.vertices)
+        || !gl.draw_arrays(Gl.Triangles, 0, 3) || !gl.bind_buffer(Gl.PixelPackBuffer, converter.buffers[buffer])
+        || !gl.read_pixels_to_buffer(0, 0, converter.columns, converter.rows, Gl.RgbaInteger, Gl.UnsignedByte, 0) {
+        return js_failed();
+    }
+    var fence = gl.fence_sync(Gl.SyncGpuCommandsComplete, 0);
+    if fence.failed() || !gl.flush() { return js_failed(); }
+    var conversion = alloc(GlConversion, 1);
+    if conversion == null { return out_of_memory(); }
+    conversion.converter = converter;
+    conversion.fence = fence.keep();
+    conversion.buffer = buffer;
+    converter.references++;
+    *result = conversion;
+    return js_undefined();
+}
+
+// Whether read() would not have to wait: a JavaScript boolean, or failed if the context was lost.
+fn GlConversion_is_ready(conversion: GlConversion*): JsValue {
+    var converter = conversion.converter;
+    var gl = converter.gl;
+    var status = gl_enum(Gl.WaitFailed);
+    if !converter.is_destroyed {
+        var lost = gl.is_context_lost();
+        if lost.failed() { return lost; }
+        if !lost.truthy() {
+            status = gl.client_wait_sync(conversion.fence, 0, 0);
+            if status.failed() { return status; }
+        }
+    }
+    if status.same(gl_enum(Gl.WaitFailed)) {
+        if !gl.delete_sync(conversion.fence) { return js_failed(); }
+        return js_throw_error(JsErrorKind.Error, "The WebGL context of the canvas was lost before the frame could be read");
+    }
+    return js_bool(!status.same(gl_enum(Gl.TimeoutExpired)));
+}
+
+// Writes the frame into `output` (an ArrayBuffer for an I420 frame), and makes room for another. Changes the pack
+// buffer. Failed if WebGL throws; the slot is then lost.
+fn GlConversion_read(conversion: GlConversion*, output: JsValue): JsValue {
+    var converter = conversion.converter;
+    var gl = converter.gl;
+    var picture = &converter.picture;
+    if !gl.delete_sync(conversion.fence) || !gl.bind_buffer(Gl.PixelPackBuffer, converter.buffers[conversion.buffer]) {
+        return js_failed();
+    }
+    var target = js_new1("Uint8Array", output);
+    if target.failed() { return target; }
+    var size = convert(usize, converter.columns) * converter.rows * 4;
+    if target.length() == size {
+        if !gl.get_buffer_sub_data(Gl.PixelPackBuffer, 0, target) { return js_failed(); }
+    } else {
+        // Rows of a width that is not a multiple of 8 have padding, removed in linear memory.
+        if converter.padded == null {
+            converter.padded = alloc(u8, size);
+            if converter.padded == null { return js_throw_error(JsErrorKind.Error, "Out of memory"); }
+        }
+        if !gl.get_buffer_sub_data(Gl.PixelPackBuffer, 0, js_bytes_view(converter.padded, size)) { return js_failed(); }
+        compact_rows(converter.padded, picture.width, picture.height);
+        if target.call1("set", js_bytes_view(converter.padded, frame_bytes(picture.width, picture.height))).failed() {
+            return js_failed();
+        }
+    }
+    converter.free[converter.free_count] = conversion.buffer;
+    converter.free_count++;
+    return js_undefined();
+}
+
+// Frees a conversion once it was read, or failed.
+fn GlConversion_finish(conversion: GlConversion*): void {
+    conversion.fence.release();
+    gl_converter_release(conversion.converter);
+    free(conversion);
+}
+
+// ---------------------------------------------------------------------------------------
+// Waiting without blocking
+// ---------------------------------------------------------------------------------------
+
+// One that waits for the next task: a Tower function and its context word.
+struct TaskWaiter {
+    callback: function(void, usize);
+    context: usize;
+}
+
+// The instance's MessageChannel for after_next_task (both ports kept, undefined before the first
+// wait), the handler of its first port (kept), and who waits. The handler is only set while somebody
+// waits: an entangled port with a listener stays alive in Firefox, and with it everything the listener
+// reaches, which would be this whole instance (an encoder's, dropped or deleted).
+struct TaskChannel {
+    listening: JsValue;
+    port: JsValue;
+    handler: JsValue;
+    is_listening: bool;
+    waiting: queue(TaskWaiter);
+}
+
+fn new_task_channel(): TaskChannel* {
+    var channel = alloc(TaskChannel, 1);
+    *channel = default;
+    channel.listening = js_undefined();
+    channel.port = js_undefined();
+    channel.handler = js_undefined();
+    queue_init(TaskWaiter, &channel.waiting);
+    return channel;
+}
+
+fn task_channel(): TaskChannel* { return comptime(new_task_channel()); }
+
+// Sets or removes the handler. False if that throws.
+fn task_listen(state: TaskChannel*, is_listening: bool): bool {
+    if !state.listening.set("onmessage", is_listening ? state.handler : js_null()) { return false; }
+    state.is_listening = is_listening;
+    return true;
+}
+
+fn task_message(context: usize, event: JsValue): JsValue {
+    var state = task_channel();
+    var waiter: TaskWaiter = default;
+    if queue_pop(TaskWaiter, &state.waiting, &waiter) { waiter.callback(waiter.context); }
+    // Each waiter has its message, so none is on its way once nobody waits.
+    if state.waiting.length == 0 && state.is_listening && !task_listen(state, false) { return js_failed(); }
+    return js_undefined();
+}
+
+// Runs callback(context) in a task of its own, after everything else that is due: a message to ourselves. A timer would
+// sleep for longer than this takes. Failed if the channel cannot be made or the message cannot be posted.
+fn after_next_task(callback: function(void, usize), context: usize): JsValue {
+    var state = task_channel();
+    if state.port.is_undefined() {
+        var created = js_new0("MessageChannel");
+        if created.failed() { return created; }
+        var first = created.get("port1");
+        var second = created.get("port2");
+        if first.failed() || second.failed() { return js_failed(); }
+        state.listening = first.keep();
+        state.port = second.keep();
+        state.handler = js_function(task_message, 0).keep();
+    }
+    if !state.is_listening && !task_listen(state, true) { return js_failed(); }
+    if !queue_push(TaskWaiter, &state.waiting, {callback: callback, context: context}) {
+        return js_throw_error(JsErrorKind.Error, "Out of memory");
+    }
+    if state.port.call1("postMessage", js_int(0)).failed() {
+        state.waiting.length--; // No message will come for this one.
+        return js_failed();
+    }
+    return js_undefined();
+}
+
+struct UntilReady {
+    conversion: GlConversion*;
+    resolve: JsValue;
+    reject: JsValue;
+    asked: f64;
+}
+
+// A promise that settles once the conversion can be read without waiting, rejected if the context is lost. The first
+// question is asked at once.
+fn until_ready(conversion: GlConversion*): JsValue {
+    var state = alloc(UntilReady, 1);
+    if state == null { return js_rejected(out_of_memory()); }
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var promise = js_promise(&resolve, &reject);
+    state.conversion = conversion;
+    state.resolve = resolve.keep();
+    state.reject = reject.keep();
+    state.asked = 0.0;
+    until_ready_ask(state);
+    return promise;
+}
+
+fn until_ready_end(state: UntilReady*): void {
+    state.resolve.release();
+    state.reject.release();
+    free(state);
+}
+
+fn until_ready_ask(state: UntilReady*): void {
+    loop {
+        var ready = state.conversion.is_ready();
+        if ready.failed() {
+            state.reject.invoke1(js_exception());
+            until_ready_end(state);
+            return;
+        }
+        if ready.truthy() {
+            state.resolve.invoke0();
+            until_ready_end(state);
+            return;
+        }
+        // Asking is not free, and Firefox warns of too many questions.
+        state.asked = timers.js_now();
+        if timers.js_now() - state.asked < 0.5 {
+            until_ready_wait(state);
+            return;
+        }
+    }
+}
+
+fn until_ready_wait(state: UntilReady*): void {
+    if after_next_task(until_ready_resume, bits(usize, state)).failed() {
+        state.reject.invoke1(js_exception());
+        until_ready_end(state);
+    }
+}
+
+fn until_ready_resume(context: usize): void {
+    var state = bits(UntilReady*, context);
+    if timers.js_now() - state.asked < 0.5 {
+        until_ready_wait(state);
+    } else {
+        until_ready_ask(state);
+    }
+}

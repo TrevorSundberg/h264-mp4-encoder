@@ -1,0 +1,100 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The browser benchmark should fail before starting a browser with invalid settings.
+// A browser error must settle the run even when the page itself never settles.
+import tower;
+import library.js;
+import library.js_async;
+import ..bench.browser_driver;
+import {benchmark, repeat} from ..bench.browser_page;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+
+fn options(): JsValue {
+    return js_parse('{ size: "1920x1080", speed: "5", repeats: "3", canvas: "2d" }');
+}
+
+fn check_repeats(t: Test*): void {
+    var bad = js_parse('["0", "-1", "1.5", "NaN", "Infinity", "2147483648", ""]');
+    var message = js_regex("repeats must be an integer", "");
+    for (var i: u32 = 0; i < bad.length(); i++) {
+        var text = bad.at(i);
+        assert_throws(driver_options(options().with("repeats", text)), message, text);
+        var settings = js_object().with("repeats", js_number(text.number()));
+        assert_rejects(benchmark(0, settings), message, text);
+    }
+    var once = driver_options(options().with("repeats", js_literal("1"))).must();
+    assert_equal(once.get("repeats"), js_int(1), js_undefined());
+    assert_equal(once.get("width"), js_int(1920), js_undefined());
+    assert_equal(once.get("height"), js_int(1080), js_undefined());
+    assert_equal(once.get("speed"), js_int(5), js_undefined());
+}
+
+fn check_options(t: Test*): void {
+    var sizes = js_parse('["", "16", "16x", "0x16", "16x10.5", "16x16x16", "8177x16"]');
+    for (var i: u32 = 0; i < sizes.length(); i++) {
+        assert_throws(driver_options(options().with("size", sizes.at(i))), js_regex("--size", ""), sizes.at(i));
+    }
+    var speeds = js_parse('["", "-1", "3.5", "11", "bad"]');
+    for (var i: u32 = 0; i < speeds.length(); i++) {
+        assert_throws(driver_options(options().with("speed", speeds.at(i))), js_regex("--speed", ""), speeds.at(i));
+    }
+    assert_throws(driver_options(options().with("canvas", js_literal("other"))), js_regex("--canvas", ""), js_undefined());
+}
+
+fn cannot_run(context: usize, value: JsValue): JsValue {
+    return js_throw_error(JsErrorKind.Error, "unexpected run");
+}
+
+fn progress_failure(t: Test*): void {
+    var result = repeat(1.0, js_parse('["unused"]'), cannot_run, 0, thrower("progress failed"), "Recording, ");
+    assert_rejects(result, error_message("progress failed"), js_undefined());
+}
+
+fn address(context: usize, arg: JsValue): JsValue { return js_object().with("port", js_int(1234)); }
+
+fn page_error(context: usize, args: JsValue): JsValue {
+    return args.at(1).invoke1(js_new1("Error", js_literal("page failed")));
+}
+
+fn pending(context: usize, arg: JsValue): JsValue {
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    return js_promise(&resolve, &reject);
+}
+
+fn interrupted_page(t: Test*): void {
+    var driver = driver_state();
+    driver.server = js_object().with("address", js_function(address, 0)).keep();
+    var page = js_object().with("once", js_function_arguments(page_error, 0)).with("goto", js_function(pending, 0));
+    assert_rejects(driver_page(0, page), error_message("page failed"), js_undefined());
+    driver.page.release();
+    driver.server.release();
+}
+
+fn server_close(context: usize, arg: JsValue): JsValue {
+    *bits(bool*, context) = true;
+    return js_undefined();
+}
+
+fn failed_close(t: Test*): void {
+    var closed = false;
+    var driver = driver_state();
+    driver.server = js_object().with("close", js_function(server_close, bits(usize, &closed))).keep();
+    driver.browser = js_object().with("close", thrower("browser failed")).keep();
+    assert_rejects(driver_finally(0, js_undefined()), error_message("browser failed"), js_undefined());
+    assert_ok(closed, "the server closed after browser shutdown failed");
+    driver.browser.release();
+    driver.server.release();
+}
+
+fn register(): void {
+    test("the benchmark driver and page reject invalid repeat counts", check_repeats, 0);
+    test("the benchmark driver rejects invalid size, speed and canvas settings", check_options, 0);
+    test("a synchronous progress failure rejects a benchmark run", progress_failure, 0);
+    test("an uncaught benchmark page error interrupts an unfinished run", interrupted_page, 0);
+    test("the benchmark server closes even when browser shutdown fails", failed_close, 0);
+}
+
+export fn test_main(host: u32): u32 { return run_test_file(host, register); }

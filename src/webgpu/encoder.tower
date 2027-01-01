@@ -1,0 +1,1065 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// An H.264 encoder that runs on the GPU, so that the pixels of a canvas never leave it: only the
+// compressed bits are read back. src/webgpu/shader_*.tower are the shaders, passes.tower says how to run them.
+import tower;
+import library.js;
+import library.vector;
+import library.graphics.shader_module_info;
+import .api.js_helpers;
+import .api.encoders;
+import library.c_integers;
+import library.float_math;
+import sizes;
+import passes;
+import tables;
+import headers;
+import .h264.standard;
+import rate;
+import device;
+
+// GPUBufferUsage and GPUTextureUsage
+var MAP_READ: u32 = 1;
+var COPY_SRC: u32 = 4;
+var COPY_DST: u32 = 8;
+var UNIFORM: u32 = 64;
+var STORAGE: u32 = 128;
+var INDIRECT: u32 = 256;
+
+// Binding numbers, the same in every pass (shader_common.tower).
+var FRAME: u32 = 0;
+var WAVE: u32 = 1;
+var TEXTURE: u32 = 2;
+var PICTURE: u32 = 3;
+var REFERENCE: u32 = 5;
+var TODO: u32 = 12;
+var MOVING: u32 = 13;
+var BITS: u32 = 15;
+var TABLES: u32 = 16;
+var BINDINGS: usize = 17;
+var PASSES: usize = 21;
+
+/** Arguments of indirect dispatches: no groups yet, in one row and layer. 5 for `todo`, 2 for `moving`. */
+var NOTHING: u32[20] = {0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0};
+
+/**
+ * A pass of a frame, and how it is dispatched. `numbers`: 0 once without a number, else that many times with the
+ * numbers from `first` on (bound with the dynamic offset of `wave`), all of them `repeat` times. `list`: 0 direct;
+ * 1 or 2 from the list in `moving` at byte 0 or 16, where that list exists (only where something has changed);
+ * 3 from `todo`, at 16 bytes for each number (P frames: what `pick` has listed); 4 the waves of key frames.
+ */
+struct Step {
+    pass: u8;
+    numbers: u8;
+    first: u8;
+    repeat: u8;
+    list: u8;
+}
+
+var KEY_STEP_COUNT: usize = 8;
+var KEY_STEPS: Step[8] = {
+    {pass: 3, numbers: 0, first: 0, repeat: 1, list: 0},   // shrink
+    {pass: 2, numbers: 0, first: 0, repeat: 1, list: 4},   // intra, in waves
+    {pass: 15, numbers: 0, first: 0, repeat: 1, list: 0},  // deblock
+    {pass: 16, numbers: 0, first: 0, repeat: 1, list: 0},  // pad
+    {pass: 19, numbers: 0, first: 0, repeat: 1, list: 0},  // runs
+    {pass: 17, numbers: 0, first: 0, repeat: 1, list: 0},  // measure
+    {pass: 20, numbers: 0, first: 0, repeat: 1, list: 0},  // starts
+    {pass: 18, numbers: 0, first: 0, repeat: 1, list: 0}   // write
+};
+var INTER_STEP_COUNT: usize = 21;
+var INTER_STEPS: Step[21] = {
+    {pass: 3, numbers: 0, first: 0, repeat: 1, list: 0},   // shrink
+    {pass: 4, numbers: 0, first: 0, repeat: 1, list: 0},   // still, where the macroblocks are listed
+    {pass: 5, numbers: 0, first: 0, repeat: 1, list: 2},   // coarse
+    {pass: 6, numbers: 3, first: 0, repeat: 1, list: 1},   // spread, rounds 0 to 2
+    {pass: 7, numbers: 0, first: 0, repeat: 1, list: 1},   // search
+    {pass: 9, numbers: 5, first: 0, repeat: 2, list: 0},   // settle 0 to 4, twice
+    {pass: 8, numbers: 0, first: 0, repeat: 1, list: 1},   // refine
+    {pass: 9, numbers: 5, first: 5, repeat: 1, list: 0},   // settle 5 to 9
+    {pass: 10, numbers: 0, first: 0, repeat: 1, list: 1},  // pick
+    {pass: 9, numbers: 5, first: 10, repeat: 1, list: 0},  // settle 10 to 14
+    {pass: 11, numbers: 0, first: 0, repeat: 1, list: 0},  // luma
+    {pass: 12, numbers: 0, first: 0, repeat: 1, list: 0},  // chroma
+    {pass: 13, numbers: 0, first: 0, repeat: 1, list: 0},  // decide
+    {pass: 14, numbers: 0, first: 0, repeat: 1, list: 0},  // finish
+    {pass: 2, numbers: 5, first: 0, repeat: 1, list: 3},   // intra, as `pick` has marked them
+    {pass: 15, numbers: 0, first: 0, repeat: 1, list: 0},  // deblock
+    {pass: 16, numbers: 0, first: 0, repeat: 1, list: 0},  // pad
+    {pass: 19, numbers: 0, first: 0, repeat: 1, list: 0},  // runs
+    {pass: 17, numbers: 0, first: 0, repeat: 1, list: 0},  // measure
+    {pass: 20, numbers: 0, first: 0, repeat: 1, list: 0},  // starts
+    {pass: 18, numbers: 0, first: 0, repeat: 1, list: 0}   // write
+};
+
+/// Words of the uniform buffer `frame` (160 bytes).
+var FRAME_WORDS: usize = 40;
+
+/**
+ * The uniform buffer `frame` of a frame: what the shaders need to know about it (struct Frame of
+ * shader_common.tower). `start` is the first bit of the macroblocks in `bits`, `frames` the number of frames so far.
+ */
+fn frame_uniform(qp: i32, is_key: bool, start: u32, frames: u32, out: u32*): void {
+    var chroma_qp = convert(i32, qpy2qpc[qp]);
+    out[0] = bits(u32, qp);
+    out[1] = bits(u32, chroma_qp);
+    out[2] = is_key ? 1 : 0;
+    out[3] = start;
+    out[4] = frames & 1;
+    var lambda = convert(f32, js_power(2.0, convert(f64, qp - 12) / 6.0));
+    var chroma_weight = convert(f32, js_power(2.0, convert(f64, chroma_qp - qp) / 3.0));
+    out[5] = bits(u32, lambda);
+    out[6] = bits(u32, chroma_weight);
+    out[7] = bits(u32, convert(i32, g_quant_coeff[qp % 6 * 6 + 1]));
+    var values: i32[2] = {qp, chroma_qp};
+    for (var k: usize = 0; k < 2; k++) {
+        var value = values[k];
+        var coeff = &g_quant_coeff[value % 6 * 6];
+        var shift = bits(u32, value / 6);
+        var thresholds = &g_a_tc0_b[convert(usize, value - 10)][0];
+        // Forward and backward scaling by position class: even, odd, mixed. Clause 8.5.9, and its inverse.
+        var scale = out + 8 + k * 4;
+        scale[0] = bits(u32, convert(i32, coeff[0]));
+        scale[1] = bits(u32, convert(i32, coeff[4]));
+        scale[2] = bits(u32, convert(i32, coeff[2]));
+        scale[3] = 0;
+        var unscale = out + 16 + k * 4;
+        unscale[0] = bits(u32, convert(i32, coeff[1]) << shift);
+        unscale[1] = bits(u32, convert(i32, coeff[5]) << shift);
+        unscale[2] = bits(u32, convert(i32, coeff[3]) << shift);
+        unscale[3] = 0;
+        // Table 8-16: alpha and beta, and table 8-17: tC0 by strength (all 0 below their quantizers)
+        var edge = out + 24 + k * 4;
+        edge[0] = thresholds[0];
+        edge[1] = thresholds[4];
+        edge[2] = 0;
+        edge[3] = 0;
+        var clip = out + 32 + k * 4;
+        clip[0] = 0;
+        clip[1] = thresholds[1];
+        clip[2] = thresholds[2];
+        clip[3] = thresholds[3];
+    }
+}
+
+/** The buffers of a frame that is on its way back from the GPU. */
+struct Slot {
+    bits: JsValue;
+    staging: JsValue;
+    /** Bytes that the last frame has written, which the next one must clear. */
+    used: u32;
+    /** Bind groups of the passes that use `bits`. */
+    groups: JsValue[21];
+}
+
+/** Chooses the quantizer of a frame, once it is known whether it is a key frame. */
+struct Quantizer {
+    choose: function(i32, usize, bool);
+    context: usize;
+}
+
+// A key frame dispatches one group per macroblock on each diagonal x + 2y.
+// At either end the same group count occurs twice, for an even and an odd distance
+// from that end. Use the X or Y dispatch axis to tell the two apart. The shader
+// then needs only the endpoint uniform throughout that part of the picture.
+struct KeyWave { offset_index: u32; x: u16; y: u16; }
+
+fn key_wave(columns: u32, rows: u32, number: u32, groups: u32): KeyWave {
+    var edge = min(columns, rows * 2);
+    var end = columns + rows * 2 - 3;
+    var offset_index = number;
+    var vertical = false;
+    // A single group has no choice of axis. Keep its own uniform, as for the middle waves.
+    if groups > 1 {
+        if number < edge {
+            offset_index = 0;
+            vertical = (number & 1) != 0;
+        } else if end - number < edge {
+            offset_index = end;
+            vertical = ((end - number) & 1) != 0;
+        }
+    }
+    // At most one group per macroblock row (511 at the largest accepted height).
+    return {offset_index: offset_index, x: convert(u16, vertical ? 1 : groups), y: convert(u16, vertical ? groups : 1)};
+}
+
+struct Encoder {
+    shared: SharedDevice*;
+    device: JsValue;
+    queue: JsValue;
+    /** The caller's settings object. groupOfPictures is read before every frame, as it may change. */
+    settings: JsValue;
+    width: u32;
+    height: u32;
+    sizes: Sizes;
+    listed: bool;
+    /** By binding number: `frame`, `wave`, the texture's view, the buffers, `tables` (`bits` is per slot). */
+    buffers: JsValue[17];
+    texture: JsValue;
+    pipelines: JsValue[21];
+    layouts: JsValue[21];
+    /** Bind groups of the passes that do not use `bits`. */
+    groups: JsValue[21];
+    /** Workgroups of each pass. */
+    groups_x: u32[21];
+    groups_y: u32[21];
+    /** Everything to free at the end. */
+    owned: vector(JsValue);
+    free_slots: vector(Slot*);
+    all_slots: vector(Slot*);
+    /** One dispatch per nonempty key-frame diagonal, in dependency order. */
+    waves: KeyWave*;
+    wave_count: usize;
+    /** n * 256 for every number of a run, which setBindGroup reads as dynamic offsets. */
+    offsets: JsValue;
+    parameter_sets: JsValue;
+    frame_in_group: u64;
+    key_frames: u64;
+    frames: u64;
+    /** Bytes to read back at once. If a frame is larger, the rest needs another round trip. */
+    guess: f64;
+    uniform: u32[FRAME_WORDS];
+    /** Whole macroblocks of a plane, for pictures of other sizes, and pixels of 3 bytes made 4. */
+    scratch: u8*;
+    widened: u8*;
+    chroma: u8*;
+    destroyed: bool;
+    /** Promise callbacks that still use this record: it is freed when there are none after destroy(). */
+    holds: u32;
+}
+
+fn throw_out_of_memory(): JsValue { return js_throw_error(JsErrorKind.Error, "Out of memory"); }
+
+/** commands.copyBufferToBuffer(from, 0, to, 0, size), then the commands finished and submitted. */
+fn copy_and_submit(e: Encoder*, commands: JsValue, from: JsValue, to: JsValue, size: u32): void {
+    var arguments: JsValue[5] = {from, js_int(0), to, js_int(0), js_usize(size)};
+    commands.call("copyBufferToBuffer", &arguments[0], 5);
+    var list = js_array();
+    list.push(commands.call0("finish"));
+    e.queue.call1("submit", list);
+}
+
+/** Starts to collect errors, which the GPU reports later and without an exception. */
+fn watch(device: JsValue): void {
+    device.call1("pushErrorScope", js_literal("validation"));
+    device.call1("pushErrorScope", js_literal("out-of-memory"));
+}
+
+fn errors_checked(context: usize, both: JsValue): JsValue {
+    if both.at(0).truthy() { return js_throw_error(JsErrorKind.Error, "The graphics card is out of memory"); }
+    var refused = both.at(1);
+    if refused.truthy() {
+        return js_throw(js_new1("Error", js_literal("The graphics card refused a command: ").call1("concat", refused.get("message"))));
+    }
+    return js_undefined();
+}
+
+/** Ends what watch() began: a promise that rejects if there was an error. */
+fn verify(device: JsValue): JsValue {
+    var both = js_array();
+    both.push(device.call0("popErrorScope"));
+    both.push(device.call0("popErrorScope"));
+    return js_global("Promise").call1("all", both).then(errors_checked, null, 0);
+}
+
+/** Has encoder_destroy destroy a buffer or texture. If memory runs out, it is destroyed now, and the exception pends. */
+fn own_resource(e: Encoder*, resource: JsValue): void {
+    if resource.failed() { return; }
+    var owned = resource.dup().keep();
+    if vector_push(&e.owned, owned) { return; }
+    owned.call0("destroy");
+    owned.release();
+    throw_out_of_memory();
+}
+
+fn create_buffer(e: Encoder*, label: u8*, size: u32, usage: u32): JsValue {
+    var descriptor = js_object();
+    descriptor.set_literal("label", label);
+    descriptor.set_number("size", convert(f64, (size + 3) / 4 * 4));
+    descriptor.set_number("usage", convert(f64, usage));
+    var buffer = e.device.call1("createBuffer", descriptor);
+    own_resource(e, buffer);
+    return buffer;
+}
+
+/** Frees the memory. The device stays, for other encoders. */
+fn encoder_destroy(e: Encoder*): void {
+    for (var i: usize = 0; i < e.owned.length; i++) {
+        var resource = e.owned.data[i];
+        resource.call0("destroy");
+        resource.release();
+    }
+    e.owned.length = 0;
+}
+
+/** Frees the record itself, once it was destroyed and no callback uses it any more. */
+fn encoder_release(e: Encoder*): void {
+    if !e.destroyed || e.holds != 0 { return; }
+    for (var i: usize = 0; i < BINDINGS; i++) { e.buffers[i].release(); }
+    for (var i: usize = 0; i < PASSES; i++) {
+        e.pipelines[i].release();
+        e.layouts[i].release();
+        e.groups[i].release();
+    }
+    foreach (var slot in &e.all_slots) {
+        slot.bits.release();
+        slot.staging.release();
+        for (var i: usize = 0; i < PASSES; i++) { slot.groups[i].release(); }
+        free(slot);
+    }
+    vector_dispose(&e.all_slots);
+    vector_dispose(&e.free_slots);
+    vector_dispose(&e.owned);
+    e.device.release();
+    e.queue.release();
+    e.settings.release();
+    e.texture.release();
+    e.offsets.release();
+    e.parameter_sets.release();
+    free(e.waves);
+    free(e.scratch);
+    free(e.widened);
+    free(e.chroma);
+    device_release(e.shared);
+    free(e);
+}
+
+fn encoder_unhold(e: Encoder*): void {
+    e.holds--;
+    encoder_release(e);
+}
+
+fn pass_uses(i: usize, binding: u32): bool {
+    var info = pass_module(i);
+    for (var k: usize = 0; k < info.binding_count; k++) {
+        if pass_binding(i, k).binding == binding { return true; }
+    }
+    return false;
+}
+
+fn create_group(e: Encoder*, pass: usize, bits: JsValue): JsValue {
+    var info = pass_module(pass);
+    var entries = js_array();
+    for (var k: usize = 0; k < info.binding_count; k++) {
+        var binding = pass_binding(pass, k).binding;
+        var entry = js_object();
+        entry.set_number("binding", convert(f64, binding));
+        if binding == TEXTURE {
+            entry.set("resource", e.buffers[TEXTURE]);
+        } else {
+            var resource = js_object();
+            resource.set("buffer", binding == BITS ? bits : e.buffers[binding]);
+            if binding == WAVE { resource.set_number("size", 16.0); }
+            entry.put("resource", resource);
+        }
+        entries.append(entry);
+    }
+    var descriptor = js_object();
+    descriptor.set("layout", e.layouts[pass]);
+    descriptor.set("entries", entries);
+    return e.device.call1("createBindGroup", descriptor);
+}
+
+fn create_slot(e: Encoder*): Slot* {
+    var slot = alloc(Slot, 1);
+    if slot == null { return null; }
+    *slot = default;
+    vector_push(&e.all_slots, slot);
+    slot.bits = create_buffer(e, "bits", e.sizes.buffers.bits, STORAGE | COPY_SRC | COPY_DST).keep();
+    slot.staging = create_buffer(e, "staging", e.sizes.buffers.bits, MAP_READ | COPY_DST).keep();
+    for (var i: usize = 0; i < PASSES; i++) {
+        if pass_used(i, e.width, e.height) && pass_uses(i, BITS) { slot.groups[i] = create_group(e, i, slot.bits).keep(); }
+    }
+    return slot;
+}
+
+// ----- Creating
+
+struct Creating {
+    shared: SharedDevice*;
+    programs: JsValue;
+    width: u32;
+    height: u32;
+    settings: JsValue;
+    encoder: Encoder*;
+    /** What the promise gives once the encoder is ready. */
+    ready: function(JsValue, usize, Encoder*);
+    context: usize;
+}
+
+fn creating_free(creating: Creating*): void {
+    device_release(creating.shared);
+    creating.programs.release();
+    creating.settings.release();
+    free(creating);
+}
+
+fn creating_failed(context: usize, error: JsValue): JsValue {
+    var creating = bits(Creating*, context);
+    var e = creating.encoder;
+    creating_free(creating);
+    if e != null {
+        encoder_destroy(e);
+        e.destroyed = true;
+        encoder_release(e);
+    }
+    return js_throw(error);
+}
+
+fn programs_failed(context: usize, error: JsValue): JsValue {
+    var creating = bits(Creating*, context);
+    compiled_failed(creating.shared, creating.programs);
+    return creating_failed(context, error);
+}
+
+fn encoder_verified(context: usize, value: JsValue): JsValue {
+    var creating = bits(Creating*, context);
+    var e = creating.encoder;
+    var ready = creating.ready;
+    var ready_context = creating.context;
+    var color = creating.settings.get("colorSpace");
+    var frame_rate = creating.settings.get_number("frameRate");
+    creating_free(creating);
+    var sps: u8[64];
+    var pps: u8[64];
+    var sps_length: usize = 0;
+    var pps_length: usize = 0;
+    parameter_sets(e.width, e.height, color.equals("bt601") ? 0 : 1, frame_rate, &sps[0], &sps_length, &pps[0], &pps_length);
+    var sets = js_object();
+    sets.set("sps", js_bytes(&sps[0], sps_length));
+    sets.set("pps", js_bytes(&pps[0], pps_length));
+    e.parameter_sets = sets.keep();
+    var columns = convert(f64, e.sizes.columns);
+    var rows = convert(f64, e.sizes.rows);
+    e.guess = js_min(convert(f64, e.sizes.buffers.bits), 65536.0 + columns * rows * 32.0);
+    return ready(ready_context, e);
+}
+
+fn programs_ready(context: usize, programs: JsValue): JsValue {
+    var creating = bits(Creating*, context);
+    var shared = creating.shared;
+    if !shared.lost.is_undefined() { return creating_failed(context, shared.lost.dup()); }
+    var sizes_of_picture = sizes_of(creating.width, creating.height);
+    var columns = sizes_of_picture.columns;
+    var rows = sizes_of_picture.rows;
+    var wave_count = columns + rows * 2 + 15;
+    var e = alloc(Encoder, 1);
+    var tables = alloc(u32, TABLES_MAX_WORDS);
+    var wave_data = alloc(u32, wave_count * 64);
+    defer free(tables);
+    defer free(wave_data);
+    if e != null { *e = default; }
+    if e == null || tables == null || wave_data == null {
+        free(e);
+        return creating_failed(context, js_error(JsErrorKind.Error, "Out of memory"));
+    }
+    creating.encoder = e;
+    e.waves = alloc(KeyWave, columns + rows * 2);
+    if e.waves == null {
+        return creating_failed(context, js_error(JsErrorKind.Error, "Out of memory"));
+    }
+    e.shared = shared;
+    creating.shared = null; // The encoder takes the startup hold through its last frame.
+    e.device = shared.device.dup().keep();
+    e.queue = e.device.get("queue").keep();
+    e.settings = creating.settings.dup().keep();
+    var width = creating.width;
+    var height = creating.height;
+    e.width = width;
+    e.height = height;
+    e.sizes = sizes_of_picture;
+    e.listed = pass_used(convert(usize, Pass.Still), width, height);
+    for (var i: usize = 0; i < PASSES; i++) {
+        if !pass_used(i, width, height) { continue; }
+        e.layouts[i] = programs.at(convert(u32, i * 2)).keep();
+        e.pipelines[i] = programs.at(convert(u32, i * 2 + 1)).keep();
+        var groups = pass_groups(i, width, height);
+        e.groups_x[i] = groups.x;
+        e.groups_y[i] = groups.y;
+    }
+
+    watch(e.device);
+    var sizes = bits(u32*, &e.sizes.buffers);
+    for (var binding = PICTURE; binding < BITS; binding++) {
+        var usage = STORAGE | COPY_SRC | COPY_DST | (binding == TODO || binding == MOVING ? INDIRECT : 0);
+        e.buffers[binding] = create_buffer(e, binding_buffer_name(binding), sizes[binding - PICTURE], usage).keep();
+    }
+    var table_words = create_tables(tables);
+    e.buffers[TABLES] = create_buffer(e, "tables", convert(u32, table_words * 4), STORAGE | COPY_DST).keep();
+    e.queue.call3("writeBuffer", e.buffers[TABLES], js_int(0), js_bytes_view(bits(u8*, tables), table_words * 4));
+    e.buffers[FRAME] = create_buffer(e, "frame", 160, UNIFORM | COPY_DST).keep();
+
+    // Some passes run several times, with a number from this buffer: key frames for all macroblocks
+    // with the same x + 2y, which also need their first row, `spread` for its rounds, and `settle` for its colors.
+    fill(bits(u8*, wave_data), 0, convert(usize, wave_count * 256));
+    for (var wave: u32 = 0; wave + 2 < columns + rows * 2; wave++) {
+        // first = max(0, ceil((wave - columns + 1) / 2)); in a single column, every second one is empty.
+        var first = wave + 1 > columns ? (wave + 2 - columns) / 2 : 0;
+        wave_data[wave * 64 + 1] = first;
+        var last = min(rows - 1, wave >> 1);
+        if last + 1 > first {
+            e.waves[e.wave_count] = key_wave(columns, rows, wave, last - first + 1);
+            e.wave_count++;
+        }
+    }
+    for (var wave: u32 = 0; wave < wave_count; wave++) {
+        wave_data[wave * 64] = wave;
+    }
+    e.buffers[WAVE] = create_buffer(e, "wave", wave_count * 256, UNIFORM | COPY_DST).keep();
+    e.queue.call3("writeBuffer", e.buffers[WAVE], js_int(0), js_bytes_view(bits(u8*, wave_data), convert(usize, wave_count * 256)));
+    // writeBuffer has consumed the wave uniforms. Reuse their scratch space for the dynamic offsets.
+    // A bound JavaScript method holds the array itself, so keep it independent of Wasm memory growth.
+    for (var wave: u32 = 0; wave < wave_count; wave++) { wave_data[wave] = wave * 256; }
+    e.offsets = js_typed_copy(JsArray.Uint32, wave_data, convert(usize, wave_count)).keep();
+
+    var size = js_array();
+    size.push(js_usize(width));
+    size.push(js_usize(height));
+    var descriptor = js_object();
+    descriptor.set("size", size);
+    descriptor.set_literal("format", "rgba8unorm");
+    descriptor.set_number("usage", 22.0); // TEXTURE_BINDING | COPY_DST | RENDER_ATTACHMENT
+    e.texture = e.device.call1("createTexture", descriptor).keep();
+    own_resource(e, e.texture);
+    e.buffers[TEXTURE] = e.texture.call0("createView").keep();
+    for (var i: usize = 0; i < PASSES; i++) {
+        if pass_used(i, width, height) && !pass_uses(i, BITS) { e.groups[i] = create_group(e, i, js_undefined()).keep(); }
+    }
+    if js_pending() {
+        var error = js_exception();
+        verify(e.device).then(null, ignore_callback, 0);
+        return creating_failed(context, error);
+    }
+    return verify(e.device).then(encoder_verified, creating_failed, context);
+}
+
+/**
+ * Starts an encoder: a promise of what `ready` returns once it is, or a rejected one if the video is too large
+ * for the graphics card. `settings` are the encoder's settings (colorSpace, frameRate, groupOfPictures).
+ */
+fn shader_encoder_start(shared: SharedDevice*, width: u32, height: u32, settings: JsValue,
+    ready: function(JsValue, usize, Encoder*), context: usize): JsValue {
+    var sizes = sizes_of(width, height);
+    var limits = shared.device.get("limits");
+    var room = js_min(limits.get_number("maxStorageBufferBindingSize"), limits.get_number("maxBufferSize"));
+    var largest: u32 = 0;
+    var buffers = bits(u32*, &sizes.buffers);
+    for (var i: usize = 0; i < 13; i++) { largest = max(largest, buffers[i]); }
+    if convert(f64, largest) > room || convert(f64, max(width, height)) > limits.get_number("maxTextureDimension2D") {
+        return js_rejected(size_error(width, height, " is too large for this graphics card"));
+    }
+    var color = settings.get("colorSpace");
+    var creating = alloc(Creating, 1);
+    if creating == null { return js_rejected(throw_out_of_memory()); }
+    var programs = get_programs(shared, width, height, color.equals("bt601") ? 0 : 1);
+    *creating = {shared: device_hold(shared), programs: programs.keep(), width: width, height: height,
+        settings: settings.dup().keep(), encoder: null, ready: ready, context: context};
+    var started = programs.then(programs_ready, programs_failed, bits(usize, creating));
+    if started.failed() {
+        creating_free(creating);
+        return js_rejected(js_exception());
+    }
+    return started;
+}
+
+// ----- Frames
+
+fn write_buffer(e: Encoder*, binding: u32, offset: u32, data: JsValue, from: u32, size: u32): void {
+    var arguments: JsValue[5] = {e.buffers[binding], js_usize(offset), data, js_usize(from), js_usize(size)};
+    e.queue.call("writeBuffer", &arguments[0], 5);
+}
+
+/** Writes I420 or NV12, with the last pixels repeated up to whole macroblocks. */
+fn upload(e: Encoder*, pixels: JsValue, is_interleaved: bool): bool {
+    var width = e.width;
+    var height = e.height;
+    var columns = e.sizes.columns;
+    var rows = e.sizes.rows;
+    var from: u32 = 0;
+    var to: u32 = 0;
+    for (var plane: u32 = 0; plane < 3; plane++) {
+        var half: u32 = plane != 0 ? 2 : 1;
+        var w = (width + half - 1) / half;
+        var h = (height + half - 1) / half;
+        var stride = columns * 16 / half;
+        var lines = rows * 16 / half;
+        var is_packed = plane > 0 && is_interleaved;
+        if stride == w && !is_packed {
+            write_buffer(e, PICTURE, to, pixels, from, w * h);
+            if lines > h {
+                // The last row, again and again
+                if e.scratch == null { e.scratch = alloc(u8, convert(usize, columns * rows * 256)); }
+                var rest = e.scratch;
+                if rest == null { return false; }
+                pixels.read_bytes(convert(usize, from + w * (h - 1)), rest, convert(usize, w));
+                for (var at = w; at < w * (lines - h); at += w) { copy(rest + at, rest, convert(usize, w)); }
+                write_buffer(e, PICTURE, to + w * h, js_bytes_view(rest, convert(usize, w * (lines - h))), 0, w * (lines - h));
+            }
+        } else {
+            if e.scratch == null { e.scratch = alloc(u8, convert(usize, columns * rows * 256)); }
+            var scratch = e.scratch;
+            if scratch == null { return false; }
+            if is_packed {
+                // Both colors from every second byte of the plane after the luma, read once for both
+                if e.chroma == null { e.chroma = alloc(u8, convert(usize, w * h * 2)); }
+                if e.chroma == null { return false; }
+                if plane == 1 { pixels.read_bytes(convert(usize, width * height), e.chroma, convert(usize, w * h * 2)); }
+                for (var y: u32 = 0; y < h; y++) {
+                    var source = e.chroma + y * w * 2 + plane - 1;
+                    var row = scratch + y * stride;
+                    for (var x: u32 = 0; x < w; x++) { row[x] = source[x * 2]; }
+                }
+            } else {
+                // The plane at the end of the scratch, then each row moved to its place: never over one not moved yet.
+                var tail = scratch + (stride * lines - w * h);
+                pixels.read_bytes(convert(usize, from), tail, convert(usize, w * h));
+                for (var y: u32 = 0; y < h; y++) { copy(scratch + y * stride, tail + y * w, convert(usize, w)); }
+            }
+            for (var y: u32 = 0; y < lines; y++) {
+                var row = scratch + y * stride;
+                if y >= h { copy(row, scratch + (h - 1) * stride, convert(usize, w)); }
+                fill(row + w, row[w - 1], convert(usize, stride - w));
+            }
+            write_buffer(e, PICTURE, to, js_bytes_view(scratch, convert(usize, stride * lines)), 0, stride * lines);
+        }
+        from += w * h;
+        to += stride * lines;
+    }
+    return true;
+}
+
+/** Pixels of 3 bytes, which textures do not have, in 4 (the fourth byte 0). */
+fn widen(e: Encoder*, bytes: JsValue): JsValue {
+    var count = e.width * e.height;
+    if e.widened == null { e.widened = alloc(u8, convert(usize, count * 4)); }
+    var widened = e.widened;
+    if widened == null { return throw_out_of_memory(); }
+    // The bytes at the end, then each pixel moved to its place, which never reaches one not moved yet.
+    var tail = widened + count;
+    fill(tail, 0, convert(usize, count * 3));
+    bytes.read_bytes(0, tail, convert(usize, count * 3));
+    for (var i: u32 = 0; i < count; i++) {
+        var at = tail + i * 3;
+        var red = at[0];
+        var green = at[1];
+        var blue = at[2];
+        var to = widened + i * 4;
+        to[0] = red;
+        to[1] = green;
+        to[2] = blue;
+        to[3] = 0;
+    }
+    return js_bytes_view(widened, convert(usize, count * 4));
+}
+
+fn texture_size(e: Encoder*): JsValue {
+    var size = js_array();
+    size.push(js_usize(e.width));
+    size.push(js_usize(e.height));
+    return size;
+}
+
+/**
+ * Captures the picture: returns the pass that makes YUV of it (Pass.Convert or Pass.Swapped), PASSES if none is
+ * needed, or PASSES + 1 with the exception pending.
+ */
+fn capture(e: Encoder*, picture: JsValue): usize {
+    var has_bytes = picture.has("bytes");
+    if js_pending() { return PASSES + 1; }
+    if !has_bytes {
+        // Transparent parts become darker, as if there was black behind them.
+        var source = js_object();
+        source.set("source", picture);
+        var destination = js_object();
+        destination.set("texture", e.texture);
+        destination.set_bool("premultipliedAlpha", true);
+        if e.queue.call3("copyExternalImageToTexture", source, destination, texture_size(e)).failed() { return PASSES + 1; }
+        return convert(usize, Pass.Convert);
+    }
+    var bytes = picture.get("bytes");
+    var format = picture.get("format");
+    if format.equals("i420") || format.equals("nv12") {
+        if !upload(e, bytes, format.equals("nv12")) { throw_out_of_memory(); }
+        return js_pending() ? PASSES + 1 : PASSES;
+    }
+    var is_three = format.equals("rgb") || format.equals("bgr");
+    var pixels = is_three ? widen(e, bytes) : bytes;
+    var destination = js_object();
+    destination.set("texture", e.texture);
+    var layout = js_object();
+    layout.set_number("bytesPerRow", convert(f64, e.width * 4));
+    if e.queue.call4("writeTexture", destination, pixels, layout, texture_size(e)).failed() { return PASSES + 1; }
+    return format.equals("bgra") || format.equals("bgr") ? convert(usize, Pass.Swapped) : convert(usize, Pass.Convert);
+}
+
+fn dispatch_step(e: Encoder*, compute: JsValue, slot: Slot*, step: Step*): void {
+    var pass = convert(usize, step.pass);
+    compute.call1("setPipeline", e.pipelines[pass]);
+    // Passes that use `bits` have their groups in the slot.
+    var group = e.groups[pass].failed() ? slot.groups[pass] : e.groups[pass];
+    // Keep the five-argument dynamic-offset overload. Binding the fixed arguments once per step
+    // lets each wave use the bridge's two-argument call without building a JavaScript argument list.
+    var numbered = js_undefined();
+    if step.list == 4 || step.numbers != 0 {
+        numbered = compute.get("setBindGroup").call4("bind", compute, js_int(0), group, e.offsets);
+    }
+    if step.list == 4 {
+        var dispatch = compute.get("dispatchWorkgroups").call1("bind", compute);
+        for (var r: u8 = 0; r < step.repeat; r++) {
+            var previous = ~convert(u32, 0);
+            for (var n: usize = 0; n < e.wave_count; n++) {
+                var wave = e.waves[n];
+                if previous != wave.offset_index {
+                    numbered.invoke2(js_usize(wave.offset_index), js_int(1));
+                    previous = wave.offset_index;
+                }
+                dispatch.invoke2(js_usize(convert(usize, wave.x)), js_usize(convert(usize, wave.y)));
+            }
+        }
+        return;
+    }
+    var count = max(convert(usize, step.numbers), convert(usize, 1));
+    var listed = e.listed && (step.list == 1 || step.list == 2);
+    for (var r: u8 = 0; r < step.repeat; r++) {
+        for (var n: usize = 0; n < count; n++) {
+            var number = convert(usize, step.first) + n;
+            if step.numbers == 0 {
+                compute.call2("setBindGroup", js_int(0), group);
+            } else {
+                numbered.invoke2(js_usize(number), js_int(1));
+            }
+            if listed {
+                compute.call2("dispatchWorkgroupsIndirect", e.buffers[MOVING], js_int(step.list == 2 ? 16 : 0));
+            } else if step.list == 3 {
+                compute.call2("dispatchWorkgroupsIndirect", e.buffers[TODO], js_usize(number * 16));
+            } else {
+                compute.call2("dispatchWorkgroups", js_usize(e.groups_x[pass]), js_usize(e.groups_y[pass]));
+            }
+        }
+    }
+}
+
+/** A frame on its way back. */
+struct Reading {
+    encoder: Encoder*;
+    slot: Slot*;
+    header: Bits;
+    size: u32;
+}
+
+fn reading_end(reading: Reading*): void {
+    encoder_unhold(reading.encoder);
+    free(reading);
+}
+
+fn read_failed(context: usize, error: JsValue): JsValue {
+    reading_end(bits(Reading*, context));
+    return js_throw(error);
+}
+
+fn read_mapped(context: usize, value: JsValue): JsValue {
+    var reading = bits(Reading*, context);
+    var e = reading.encoder;
+    var slot = reading.slot;
+    var bits_size = e.sizes.buffers.bits;
+    var range = slot.staging.call2("getMappedRange", js_int(0), js_usize(reading.size));
+    var words: u32[2] = {0, 0};
+    range.read_bytes(0, bits(u8*, &words[0]), 8);
+    if js_pending() { return read_failed(context, js_exception()); }
+    var length = words[0];
+    var run = words[1];
+    var header_bits = e.sizes.header_bits;
+    var used = convert(f64, header_bits / 8) + js_ceil((convert(f64, length) + 8.0) / 8.0);
+    if used > convert(f64, bits_size) { return read_failed(context, js_error(JsErrorKind.Error, "The frame is too large")); }
+    slot.used = convert(u32, js_ceil(used / 4.0) * 4.0);
+    if used > convert(f64, reading.size) {
+        slot.staging.call0("unmap");
+        reading.size = convert(u32, js_ceil(used / 8.0) * 8.0);
+        copy_and_submit(e, e.device.call0("createCommandEncoder"), slot.bits, slot.staging, reading.size);
+        var mapped = slot.staging.call3("mapAsync", js_int(1), js_int(0), js_usize(reading.size));
+        if mapped.failed() { return read_failed(context, js_exception()); }
+        return mapped.then(read_mapped, read_failed, context);
+    }
+    e.guess = js_min(convert(f64, bits_size), js_ceil(js_max(e.guess * 0.95, used * 1.5 + 4096.0) / 8.0) * 8.0);
+    var header = &reading.header;
+    var start = header.length();
+    var raw = alloc(u8, frame_raw_room(start, length));
+    if raw == null { return read_failed(context, js_error(JsErrorKind.Error, "Out of memory")); }
+    defer free(raw);
+    range.read_bytes(convert(usize, header_bits / 8), raw + (start >> 3), convert(usize, ((start & 7) + length + 7) / 8));
+    var raw_length = frame_raw(header, length, run, raw);
+    slot.staging.call0("unmap");
+    var nal = alloc(u8, nal_room(raw_length));
+    if nal == null { return read_failed(context, js_error(JsErrorKind.Error, "Out of memory")); }
+    defer free(nal);
+    var data = js_bytes(nal, nal_of(raw, raw_length, nal));
+    if js_pending() { return read_failed(context, js_exception()); }
+    reading_end(reading);
+    return data;
+}
+
+/** What the promise of a frame needs once both the bits and the errors are in. */
+struct Finishing {
+    encoder: Encoder*;
+    slot: Slot*;
+    is_key: bool;
+}
+
+fn explained(context: usize, reason: JsValue): JsValue { return js_throw(reason); }
+
+struct Explaining {
+    shared: SharedDevice*;
+    resolve: JsValue;
+    timer: JsValue;
+    listener: JsValue;
+}
+
+fn explain_heard(context: usize, reason: JsValue): JsValue {
+    var explaining = bits(Explaining*, context);
+    explaining.shared.listeners.call1("delete", explaining.listener);
+    js_global_this().call1("clearTimeout", explaining.timer);
+    explaining.resolve.invoke1(reason);
+    explaining.resolve.release();
+    explaining.timer.release();
+    explaining.listener.release();
+    device_release(explaining.shared);
+    free(explaining);
+    return js_undefined();
+}
+
+/** The reason if the device was lost, which may become known a moment after the first failure. */
+fn explain(shared: SharedDevice*, error: JsValue): JsValue {
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var promise = js_promise(&resolve, &reject);
+    if !shared.lost.is_undefined() {
+        resolve.invoke1(shared.lost);
+        return promise;
+    }
+    var explaining = alloc(Explaining, 1);
+    if explaining == null {
+        resolve.invoke1(error);
+        return promise;
+    }
+    explaining.shared = device_hold(shared);
+    explaining.resolve = resolve.keep();
+    explaining.listener = js_function(explain_heard, bits(usize, explaining)).keep();
+    explaining.timer = js_global_this().call3("setTimeout", explaining.listener, js_int(1000), error).keep();
+    if explaining.timer.failed() || shared.listeners.call1("add", explaining.listener).failed() {
+        js_exception();
+        explain_heard(bits(usize, explaining), error);
+    }
+    return promise;
+}
+
+fn frame_finished(context: usize, both: JsValue): JsValue {
+    var finishing = bits(Finishing*, context);
+    var e = finishing.encoder;
+    vector_push(&e.free_slots, finishing.slot);
+    var frame = js_object();
+    frame.set("data", both.at(0));
+    frame.set_bool("isKey", finishing.is_key);
+    free(finishing);
+    encoder_unhold(e);
+    return frame;
+}
+
+fn frame_failed(context: usize, error: JsValue): JsValue {
+    var finishing = bits(Finishing*, context);
+    var e = finishing.encoder;
+    var reason = explain(e.shared, error);
+    free(finishing);
+    encoder_unhold(e);
+    return reason.then(explained, null, 0);
+}
+
+/** Ends the errors that a frame collects when it fails before its commands: the exception is on its way. */
+fn frame_refused(e: Encoder*): JsValue {
+    if !js_pending() { throw_out_of_memory(); }
+    var error = js_exception();
+    verify(e.device).then(null, ignore_callback, 0);
+    return js_throw(error);
+}
+
+/**
+ * Captures the picture before this returns, and resolves with the compressed frame { data, isKey }: an access
+ * unit, with a length of 4 bytes before the slice. Call it again without waiting to keep the GPU busy, but not
+ * without limit: every waiting frame takes memory. If the picture cannot be captured, this fails (the exception
+ * is pending) and nothing has happened.
+ */
+fn shader_encode(e: Encoder*, picture: JsValue, quantizer: Quantizer): JsValue {
+    if !e.shared.lost.is_undefined() { return js_throw(e.shared.lost); }
+    watch(e.device);
+    var conversion = capture(e, picture);
+    if conversion > PASSES { return frame_refused(e); }
+    var group_of_pictures = u64_trunc_sat_f64(e.settings.get_number("groupOfPictures"));
+    var is_key = group_of_pictures != 0 ? e.frame_in_group % group_of_pictures == 0 : e.key_frames == 0;
+    var chosen = quantizer.choose(quantizer.context, is_key);
+    if js_pending() { return frame_refused(e); }
+    var reading = alloc(Reading, 1);
+    var finishing = alloc(Finishing, 1);
+    var slot: Slot* = null;
+    if !vector_pop(&e.free_slots, &slot) { slot = create_slot(e); }
+    if reading == null || finishing == null || slot == null || js_pending() {
+        free(reading);
+        free(finishing);
+        if slot != null { vector_push(&e.free_slots, slot); }
+        return frame_refused(e);
+    }
+    var qp = max(10, chosen - (is_key ? KEY_OFFSET : 0));
+    if is_key { e.frame_in_group = 0; }
+    *reading = default;
+    slice_header(&reading.header, is_key, qp, convert(u32, e.frame_in_group % 256), convert(u32, e.key_frames % 2));
+    if is_key { e.key_frames++; }
+    e.frame_in_group++;
+    e.frames++;
+
+    frame_uniform(qp, is_key, e.sizes.header_bits + (reading.header.length() & 7), convert(u32, e.frames & 1), &e.uniform[0]);
+    e.queue.call3("writeBuffer", e.buffers[FRAME], js_int(0), js_bytes_view(bits(u8*, &e.uniform[0]), 160));
+    e.queue.call3("writeBuffer", e.buffers[TODO], js_int(0), js_bytes_view(bits(u8*, &NOTHING[0]), 80));
+    e.queue.call3("writeBuffer", e.buffers[MOVING], js_int(0), js_bytes_view(bits(u8*, &NOTHING[0]), 32));
+
+    var commands = e.device.call0("createCommandEncoder");
+    if slot.used != 0 { commands.call3("clearBuffer", slot.bits, js_int(0), js_usize(slot.used)); }
+    var compute = commands.call0("beginComputePass");
+    if conversion < PASSES {
+        var step: Step = {pass: convert(u8, conversion), numbers: 0, first: 0, repeat: 1, list: 0};
+        dispatch_step(e, compute, slot, &step);
+    }
+    var steps = is_key ? &KEY_STEPS[0] : &INTER_STEPS[0];
+    var step_count = is_key ? KEY_STEP_COUNT : INTER_STEP_COUNT;
+    for (var i: usize = 0; i < step_count; i++) {
+        if steps[i].pass == convert(u8, Pass.Still) && !e.listed { continue; }
+        dispatch_step(e, compute, slot, &steps[i]);
+    }
+    compute.call0("end");
+    var asked = convert(u32, e.guess);
+    copy_and_submit(e, commands, slot.bits, slot.staging, asked);
+    var errors = verify(e.device);
+
+    reading.encoder = e;
+    reading.slot = slot;
+    reading.size = asked;
+    e.holds += 2;
+    var read = slot.staging.call3("mapAsync", js_int(1), js_int(0), js_usize(asked)).then(read_mapped, read_failed, bits(usize, reading));
+    *finishing = {encoder: e, slot: slot, is_key: is_key};
+    var both = js_array();
+    both.push(read);
+    both.push(errors);
+    return js_global("Promise").call1("all", both).then(frame_finished, frame_failed, bits(usize, finishing));
+}
+
+/** Marks the encoder destroyed and frees its GPU memory; the record goes once no frame needs it. */
+fn shader_encoder_destroy(e: Encoder*): void {
+    encoder_destroy(e);
+    e.destroyed = true;
+    encoder_release(e);
+}
+
+// ----- The encoder as a JavaScript object, for test/browser/shaders_test.tower
+
+fn object_encoder(context: usize): Encoder* { return bits(Encoder*, encoder_state(context_id(context))); }
+
+fn choose_by_function(context: usize, is_key: bool): i32 {
+    var chooser = *bits(JsValue*, context);
+    return to_i32(chooser.invoke1(js_bool(is_key)).number());
+}
+
+fn object_encode(context: usize, picture: JsValue, choose: JsValue, unused: JsValue): JsValue {
+    var e = object_encoder(context);
+    if e == null { return js_throw_error(JsErrorKind.Error, "The encoder was destroyed"); }
+    var chooser = choose;
+    return shader_encode(e, picture, {choose: choose_by_function, context: bits(usize, &chooser)});
+}
+
+struct Reconstructing {
+    staging: JsValue;
+    columns: u32;
+    rows: u32;
+    picture: u32;
+}
+
+fn reconstruction_mapped(context: usize, value: JsValue): JsValue {
+    var r = bits(Reconstructing*, context);
+    var padded = r.staging.call0("getMappedRange");
+    var result = alloc(u8, convert(usize, r.picture));
+    defer free(result);
+    var from: u32 = 0;
+    var to: u32 = 0;
+    var pads: u32[3] = {32, 16, 16};
+    for (var plane: usize = 0; plane < 3; plane++) {
+        var pad = pads[plane];
+        var w = r.columns * pad / 2;
+        var h = r.rows * pad / 2;
+        for (var y: u32 = 0; y < h; y++) {
+            padded.read_bytes(convert(usize, from + (y + pad) * (w + pad * 2) + pad), result + to, convert(usize, w));
+            to += w;
+        }
+        from += (w + pad * 2) * (h + pad * 2);
+    }
+    r.staging.call0("destroy");
+    r.staging.release();
+    var data = js_bytes(result, convert(usize, r.picture));
+    free(r);
+    return data;
+}
+
+fn reconstruction_failed(context: usize, error: JsValue): JsValue {
+    var r = bits(Reconstructing*, context);
+    r.staging.release();
+    free(r);
+    return js_throw(error);
+}
+
+/** What a decoder shows for the last frame, as I420 with whole macroblocks: a promise. For tests. */
+fn object_reconstruction(context: usize, unused: JsValue): JsValue {
+    var e = object_encoder(context);
+    if e == null { return js_rejected(js_error(JsErrorKind.Error, "The encoder was destroyed")); }
+    var size = e.sizes.buffers.reference;
+    var staging = create_buffer(e, "staging", size, MAP_READ | COPY_DST);
+    copy_and_submit(e, e.device.call0("createCommandEncoder"), e.buffers[REFERENCE], staging, size);
+    var mapped = staging.call1("mapAsync", js_int(1));
+    if mapped.failed() { return js_rejected(js_exception()); }
+    var r = alloc(Reconstructing, 1);
+    *r = {staging: staging.keep(), columns: e.sizes.columns, rows: e.sizes.rows, picture: e.sizes.buffers.picture};
+    return mapped.then(reconstruction_mapped, reconstruction_failed, bits(usize, r));
+}
+
+fn object_destroy(context: usize, unused: JsValue): JsValue {
+    var e = object_encoder(context);
+    if e != null {
+        encoder_close(context_id(context));
+        shader_encoder_destroy(e);
+    }
+    return js_undefined();
+}
+
+fn object_ready(context: usize, e: Encoder*): JsValue {
+    // Only this test adapter exposes the shader encoder itself to JavaScript.
+    var id = encoder_open(bits(usize, e));
+    if id == 0 {
+        shader_encoder_destroy(e);
+        return js_throw_error(JsErrorKind.Error, "Out of memory");
+    }
+    var self = encoder_context(id, 0);
+    var object = js_object();
+    if js_pending() || !object.set("parameterSets", e.parameter_sets)
+        || !object.put("encode", js_function3(object_encode, self))
+        || !object.put("reconstruction", js_function(object_reconstruction, self))
+        || !object.put("destroy", js_function(object_destroy, self)) {
+        var error = js_exception();
+        object_destroy(self, js_undefined());
+        return js_throw(error);
+    }
+    return object;
+}
+
+/**
+ * A promise of a JavaScript object with parameterSets, encode(picture, chooseQuantizer), reconstruction() and
+ * destroy(); rejects if the video is too large for the graphics card. `shared` is what the promise of open_device gave.
+ */
+fn create_shader_encoder(shared: JsValue, width: u32, height: u32, settings: JsValue): JsValue {
+    var device = shared_device_of(shared);
+    if device == null { return js_rejected(js_error(JsErrorKind.TypeError, "not a device of open_device()")); }
+    return shader_encoder_start(device, width, height, settings, object_ready, 0);
+}

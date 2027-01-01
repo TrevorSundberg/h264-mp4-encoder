@@ -1,0 +1,428 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// When createH264MP4Encoder and createH264MP4WorkerEncoder read their options: during the call, like async functions
+// that read what they need before their first await, so a caller may change or reuse the object as soon as the call
+// returns; a getter that throws rejects the promise. The worker encoder reads gpu, worker and groupOfPictures
+// (again) later, from the caller's object.
+import tower;
+import library.js;
+import library.js.node;
+import library.js_async;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.sound;
+import .support.package;
+
+// A defined setting is read once for presence and once for its value, as in the original API.
+var EarlyWorkerNames: u8*[20] = {
+    "width", "width", "height", "height", "frameRate", "kbps", "speed", "quantizationParameter",
+    "groupOfPictures", "groupOfPictures", "temporalDenoise", "desiredNaluBytes", "colorSpace", "onData",
+    "backend", "workers", "maxQueuedFrames", "groupOfPictures", "maxQueuedFrames", "wasm",
+};
+// What it reads later, while it starts its workers.
+var LateWorkerCount: usize = 3;
+var LateWorkerNames: u8*[3] = {"gpu", "worker", "groupOfPictures"};
+
+fn names(list: u8**, count: usize): JsValue {
+    var result = js_array();
+    for (var i: usize = 0; i < count; i++) { result.push(js_text(list[i])); }
+    return result;
+}
+
+// The names in `log` from `from` on, each once, in the order of their first reads.
+fn first_reads(log: JsValue, from: u32): JsValue {
+    return js_global("Array").call1("from", js_new1("Set", log.call1("slice", js_number(convert(f64, from))))).must();
+}
+
+// A call that must return a promise instead of throwing.
+fn returns_promise(value: JsValue): void {
+    if value.failed() {
+        var error = js_exception();
+        assert_fail(fmt("the call threw {}").v(error).js());
+        return;
+    }
+    assert_ok(value.instanceof("Promise"), "the call returns a promise");
+}
+
+// ---------------------------------------------------------------- fixtures: getters and a proxy
+
+// { get [name]() {...} } on `object`, enumerable and configurable as in an object literal.
+fn define_getter(object: JsValue, name: u8*, getter: JsValue): void {
+    var descriptor = js_object().with("get", getter).with("enumerable", js_bool(true)).with("configurable", js_bool(true));
+    js_global("Object").call3("defineProperty", object, js_literal(name), descriptor).must();
+}
+
+// get wasm() { log.push("wasm"); return undefined; }  (context: the log's handle)
+fn log_wasm(context: usize, unused: JsValue): JsValue {
+    js_value(convert(u32, context)).push(js_literal("wasm"));
+    return js_undefined();
+}
+
+// get ...() { throw error; }  (context: the error's handle)
+fn throw_error(context: usize, unused: JsValue): JsValue { return js_throw(js_value(convert(u32, context))); }
+
+// value => value === error  (context: the error's handle)
+fn is_error(context: usize, value: JsValue): JsValue { return js_bool(value.same(js_value(convert(u32, context)))); }
+
+// get(object, key, receiver) { if (typeof key === "string") log.push(key); return Reflect.get(object, key, receiver); }
+fn logged_get(context: usize, arguments: JsValue): JsValue {
+    var key = arguments.at(1);
+    if key.is_string() { js_value(convert(u32, context)).push(key); }
+    return js_global("Reflect").call3("get", arguments.at(0), key, arguments.at(2));
+}
+
+// ---------------------------------------------------------------- fixtures: a read that throws after the call
+
+// What an encoder with two workers reads after the call returned, in this order: worker for converting pictures on the
+// GPU, and then for each of the workers. And how many workers run at each of these reads.
+var LateReadCount: u32 = 5;
+var LateReads: u8*[5] = {"gpu", "worker", "worker", "worker", "groupOfPictures"};
+var LateReadWorkers: u32[5] = {0, 0, 0, 1, 2};
+
+// The options of such an encoder, which throw `error` at read number `fails_at` after the call returned. Their
+// worker makes real workers, which are in `running` until they are terminated. This outlives its test, as Node may
+// still deliver what a worker sent before that.
+struct LateOptions {
+    options: JsValue;
+    has_returned: bool;
+    fails_at: u32;
+    reads: JsValue;
+    error: JsValue;
+    script: JsValue;
+    started: u32;
+    running: JsValue;
+}
+
+struct LateWorker { late: LateOptions*; real: JsValue; worker: JsValue; }
+
+fn create_late_options(fails_at: u32): LateOptions* {
+    var late = alloc(LateOptions, 1);
+    late.has_returned = false;
+    late.fails_at = fails_at;
+    late.reads = js_array().keep();
+    late.error = js_new1("Error", js_literal("from the getter")).keep();
+    late.script = js_node_builtin("node:url").call1("fileURLToPath", package_resolve(js_literal("h264-mp4-encoder/worker"))).must().keep();
+    late.started = 0;
+    late.running = js_new0("Set").keep();
+    var target = js_parse('{ width: 64, height: 48, workers: 2, groupOfPictures: 5 }');
+    target.set("worker", js_function(start_worker, bits(usize, late)));
+    var handler = js_object().with("get", js_function_arguments(late_get, bits(usize, late)));
+    late.options = js_new2("Proxy", target, handler).keep();
+    return late;
+}
+
+// get(object, key, receiver) { if (hasReturned && reads.push(key) === failsAt) throw error; return Reflect.get(...); }
+fn late_get(context: usize, arguments: JsValue): JsValue {
+    var late = bits(LateOptions*, context);
+    var key = arguments.at(1);
+    if late.has_returned && key.is_string() {
+        late.reads.push(key);
+        if late.reads.length() == late.fails_at { return js_throw(late.error); }
+    }
+    return js_global("Reflect").call3("get", arguments.at(0), key, arguments.at(2));
+}
+
+// A real worker with the interface of a browser's.
+fn start_worker(context: usize, unused: JsValue): JsValue {
+    var late = bits(LateOptions*, context);
+    var self = alloc(LateWorker, 1);
+    self.late = late;
+    self.real = js_node_builtin("node:worker_threads").get("Worker").construct(&late.script, 1).must().keep();
+    self.worker = js_object().keep();
+    self.worker.set("postMessage", self.real.get("postMessage").call1("bind", self.real));
+    self.worker.set("terminate", js_function(terminate_worker, bits(usize, self)));
+    self.real.call2("on", js_literal("message"), js_function(deliver_message, bits(usize, self)));
+    late.started++;
+    late.running.call1("add", self.real);
+    return self.worker;
+}
+
+fn terminate_worker(context: usize, unused: JsValue): JsValue {
+    var self = bits(LateWorker*, context);
+    self.late.running.call1("delete", self.real);
+    self.real.call0("terminate").must();
+    return js_undefined();
+}
+
+fn deliver_message(context: usize, message: JsValue): JsValue {
+    return bits(LateWorker*, context).worker.call1("onmessage", js_object().with("data", message));
+}
+
+fn assert_running(late: LateOptions*, started: u32, running: i64, what: JsValue): void {
+    assert_equal_int(convert(i64, late.started), convert(i64, started), fmt("{}: started workers").v(what).js());
+    assert_equal_int(convert(i64, late.running.get("size").i32()), running, fmt("{}: running workers").v(what).js());
+}
+
+// ---------------------------------------------------------------- tests
+
+fn sync_reads_during_call(t: Test*): void {
+    var log = js_array();
+    var options = js_object();
+    define_getter(options, "wasm", js_function(log_wasm, convert(usize, log.handle)));
+    var pending = hme().call1("createH264MP4Encoder", options);
+    returns_promise(pending);
+    var during = log.call0("slice").must();
+    var encoder = wait(pending);
+    encoder.call0("delete").must();
+    var wasm_only = js_array();
+    wasm_only.push(js_literal("wasm"));
+    assert_deep_equal(during, wasm_only, js_literal("wasm is read during the call"));
+    assert_deep_equal(log, wasm_only, js_literal("and not again"));
+}
+
+fn sync_options_reused(t: Test*): void {
+    var options = js_object().with("wasm", js_undefined());
+    var pending = hme().call1("createH264MP4Encoder", options);
+    returns_promise(pending);
+    options.set("wasm", js_literal("file:///nowhere/h264-mp4-encoder.wasm"));
+    // Created with the embedded WebAssembly, as the options were at the call.
+    wait(pending).call0("delete").must();
+}
+
+fn sync_getter_throws(t: Test*): void {
+    var error = js_new1("Error", js_literal("from the getter"));
+    var options = js_object();
+    define_getter(options, "wasm", js_function(throw_error, convert(usize, error.handle)));
+    var pending = hme().call1("createH264MP4Encoder", options);
+    returns_promise(pending);
+    assert_rejects(pending, js_function(is_error, convert(usize, error.handle)), js_literal("the getter's error"));
+}
+
+fn worker_reads_during_call(t: Test*): void {
+    var log = js_array();
+    var target = js_parse('{ width: 64, height: 48, workers: 1, groupOfPictures: 5 }');
+    var handler = js_object().with("get", js_function_arguments(logged_get, convert(usize, log.handle)));
+    var options = js_new2("Proxy", target, handler);
+    var pending = hme().call1("createH264MP4WorkerEncoder", options);
+    returns_promise(pending);
+    var during = log.call0("slice").must();
+    var count = log.length();
+    // Changes after the call do not reach the encoder.
+    target.set_number("width", 32.0);
+    target.set_number("height", 32.0);
+    target.set_number("workers", 2.0);
+    var encoder = wait(pending);
+    var later = first_reads(log, count);
+    assert_deep_equal(during, names(&EarlyWorkerNames[0], countof(EarlyWorkerNames)), js_literal("read during the call"));
+    assert_deep_equal(later, names(&LateWorkerNames[0], LateWorkerCount), js_literal("read while the workers start"));
+    assert_equal(encoder.get("workers"), js_int(1), js_literal("workers as at the call"));
+    var frame = js_object().with("data", js_new1("Uint8Array", js_number(64.0 * 48.0 * 4.0))).with("format", js_literal("rgba"));
+    wait(encoder.call1("addFrame", frame));
+    encoder.call0("delete").must();
+}
+
+fn validation_order(t: Test*): void {
+    var log = js_array();
+    var options = js_parse('{ width: 0, height: 16 }');
+    define_getter(options, "wasm", js_function(log_wasm, convert(usize, log.handle)));
+    assert_rejects(hme().call1("createH264MP4WorkerEncoder", options), error_class("RangeError"), js_undefined());
+    assert_equal(log.get("length"), js_int(0), js_literal("invalid dimensions stop before wasm"));
+    options.set_number("width", 16.0);
+    options.set_number("speed", 11.0);
+    assert_rejects(hme().call1("createH264MP4WorkerEncoder", options), error_class("RangeError"), js_undefined());
+    assert_equal(log.get("length"), js_int(0), js_literal("invalid speed stops before wasm"));
+    options.set_number("speed", 0.0);
+    options.set_number("workers", 0.0);
+    define_getter(options, "maxQueuedFrames", js_function(log_wasm, convert(usize, log.handle)));
+    assert_rejects(hme().call1("createH264MP4WorkerEncoder", options), error_class("RangeError"), js_undefined());
+    assert_equal(log.get("length"), js_int(0), js_literal("invalid workers stop before the queue limit"));
+}
+
+fn worker_getter_throws(t: Test*): void {
+    var error = js_new1("Error", js_literal("from the getter"));
+    var options = js_parse('{ height: 48 }');
+    define_getter(options, "width", js_function(throw_error, convert(usize, error.handle)));
+    var pending = hme().call1("createH264MP4WorkerEncoder", options);
+    returns_promise(pending);
+    assert_rejects(pending, js_function(is_error, convert(usize, error.handle)), js_literal("the getter's error"));
+}
+
+fn late_read_throws(t: Test*): void {
+    for (var i: u32 = 0; i < LateReadCount; i++) {
+        var what = fmt("read {}, {}").u(convert(u64, i + 1)).s(LateReads[i]).js();
+        var late = create_late_options(i + 1);
+        var pending = hme().call1("createH264MP4WorkerEncoder", late.options);
+        returns_promise(pending);
+        late.has_returned = true;
+        var encoder = settle(pending);
+        var error = encoder.failed() ? js_exception() : js_undefined();
+        // One that opened would keep Node running.
+        if error.is_undefined() { encoder.call0("delete").must(); }
+        assert_ok_with(error.same(late.error), fmt("{}: rejects with the getter's error").v(what).js());
+        assert_deep_equal(late.reads, names(&LateReads[0], convert(usize, i + 1)), fmt("{}: and reads nothing after it").v(what).js());
+        assert_running(late, LateReadWorkers[i], 0, what);
+    }
+}
+
+// set onmessage(handler) { throw error; }  (context: the error's handle)
+fn refuse_handler(context: usize, handler: JsValue): JsValue { return js_throw(js_value(convert(u32, context))); }
+
+struct DeafWorker { worker: JsValue; terminated: u32; }
+fn deaf_worker(context: usize, unused: JsValue): JsValue { return bits(DeafWorker*, context).worker.dup(); }
+fn deaf_terminated(context: usize, unused: JsValue): JsValue {
+    bits(DeafWorker*, context).terminated++;
+    return js_undefined();
+}
+
+fn worker_without_handlers(t: Test*): void {
+    var error = js_new1("Error", js_literal("from the setter"));
+    var deaf = alloc(DeafWorker, 1);
+    deaf.terminated = 0;
+    deaf.worker = js_object().with("terminate", js_function(deaf_terminated, bits(usize, deaf))).keep();
+    var descriptor = js_object().with("set", js_function(refuse_handler, convert(usize, error.handle)));
+    js_global("Object").call3("defineProperty", deaf.worker, js_literal("onmessage"), descriptor).must();
+    var options = js_parse('{ width: 64, height: 48, workers: 1 }').with("worker", js_function(deaf_worker, bits(usize, deaf)));
+    assert_rejects(hme().call1("createH264MP4WorkerEncoder", options), js_function(is_error, convert(usize, error.handle)),
+        js_literal("the setter's error"));
+    assert_equal_int(convert(i64, deaf.terminated), 1, js_literal("calls of terminate"));
+}
+
+// new Worker(url) of a page that refuses a constructor, either the first one or while a few workers are starting.
+struct RefusedBatch { allowed: usize; started: usize; stopped: usize; error: JsValue; }
+
+fn batch_post(context: usize, message: JsValue): JsValue { return js_undefined(); }
+
+fn batch_stop(context: usize, unused: JsValue): JsValue {
+    bits(RefusedBatch*, context).stopped++;
+    return js_undefined();
+}
+
+fn refused_worker(context: usize, unused: JsValue): JsValue {
+    var batch = bits(RefusedBatch*, context);
+    if batch.started == batch.allowed { return js_throw(batch.error); }
+    batch.started++;
+    return js_object().with("postMessage", js_function(batch_post, 0)).with("terminate", js_function(batch_stop, context));
+}
+
+fn refused_script_let_go(t: Test*): void {
+    var error = js_new1("Error", js_literal("from the constructor"));
+    // As in a browser, which has a Worker of its own and no built-in modules. Asserting needs those.
+    var process = js_global("process");
+    var builtin = process.get("getBuiltinModule");
+    process.set("getBuiltinModule", js_undefined());
+    var had_worker = js_global_this().has("Worker");
+    var worker = js_global("Worker");
+    var batch = alloc(RefusedBatch, 1);
+    defer free(batch);
+    *batch = {allowed: t.context, started: 0, stopped: 0, error: error};
+    var trap = js_object().with("construct", js_function(refused_worker, bits(usize, batch)));
+    js_global_this().set("Worker", js_new2("Proxy", js_global("Object"), trap));
+    var url = js_global("URL");
+    var made = t.mock_method(url, js_literal("createObjectURL"), url.get("createObjectURL"));
+    var revoked = t.mock_method(url, js_literal("revokeObjectURL"), url.get("revokeObjectURL"));
+    var settings = js_parse('{ width: 64, height: 48 }').with("workers", js_usize(t.context + 1));
+    var pending = hme().call1("createH264MP4WorkerEncoder", settings);
+    var encoder = settle(pending);
+    var thrown = encoder.failed() ? js_exception() : js_undefined();
+    if had_worker { js_global_this().set("Worker", worker); } else { js_global_this().remove("Worker"); }
+    process.set("getBuiltinModule", builtin);
+    assert_ok_with(thrown.same(error), fmt("rejects with the constructor's error, not {}").v(thrown).js());
+    assert_equal_int(convert(i64, made.call_count()), 1, js_literal("object URLs made"));
+    assert_equal_int(convert(i64, revoked.call_count()), 1, js_literal("object URLs revoked"));
+    assert_equal_int(convert(i64, batch.started), convert(i64, t.context), js_literal("workers started"));
+    assert_equal_int(convert(i64, batch.stopped), convert(i64, t.context), js_literal("workers stopped"));
+}
+
+// Three workers finish starting out of order. Record which worker gets each frame. A real encoder keeps
+// its rate-control history per worker, so the second round must repeat exactly the same assignment.
+struct ReadyBatch { workers: JsValue; frames: JsValue; }
+
+fn ready_post(context: usize, arguments: JsValue): JsValue {
+    var batch = bits(ReadyBatch*, context);
+    var message = arguments.at(1);
+    if message.get("type").equals("frame") {
+        batch.frames.push(arguments.at(0));
+    } else if message.get("type").equals("start") && batch.workers.length() == 3 {
+        for (var i: u32 = 1; i <= 3; i++) {
+            batch.workers.at(i % 3).call1("onmessage", js_parse('{ data: { type: "ready" } }')).must();
+        }
+    }
+    return js_undefined();
+}
+
+fn ready_worker(context: usize, unused: JsValue): JsValue {
+    var batch = bits(ReadyBatch*, context);
+    var post = js_function_arguments(ready_post, context).call2("bind", js_undefined(), batch.workers.get("length"));
+    var worker = js_object().with("postMessage", post).with("terminate", js_function(batch_post, 0));
+    batch.workers.push(worker);
+    return worker;
+}
+
+fn ready_order(t: Test*): void {
+    var batch: ReadyBatch = {workers: js_array(), frames: js_array()};
+    var process = js_global("process");
+    var builtin = process.get("getBuiltinModule");
+    process.set("getBuiltinModule", js_undefined());
+    var had_worker = js_global_this().has("Worker");
+    var worker = js_global("Worker");
+    var trap = js_object().with("construct", js_function(ready_worker, bits(usize, &batch)));
+    js_global_this().set("Worker", js_new2("Proxy", js_global("Object"), trap));
+    var settings = js_parse('{ width: 64, height: 48, backend: "wasm", workers: 3, groupOfPictures: 2, maxQueuedFrames: 16 }');
+    if t.context != 0 { settings.set("worker", js_literal("custom-worker.js")); }
+    var encoder = settle(hme().call1("createH264MP4WorkerEncoder", settings));
+    if had_worker { js_global_this().set("Worker", worker); } else { js_global_this().remove("Worker"); }
+    process.set("getBuiltinModule", builtin);
+    encoder.must();
+    var frame = js_object().with("data", js_new1("Uint8Array", js_int(64 * 48 * 4))).with("format", js_literal("rgba"));
+    for (var i = 0; i < 12; i++) {
+        if i == 6 { encoder.set_number("kbps", 200.0); }
+        wait(encoder.call1("addFrame", frame));
+    }
+    encoder.call0("delete").must();
+    var wanted = t.context == 0 ? js_parse('[1,1,2,2,0,0,1,1,2,2,0,0]') : js_parse('[0,0,1,1,2,2,0,0,1,1,2,2]');
+    assert_deep_equal(batch.frames, wanted, js_literal("two rounds of three groups"));
+}
+
+fn sound_read_throws(t: Test*): void {
+    var late = create_late_options(LateReadCount + 1);
+    var pending = hme().call1("createH264MP4WorkerEncoder", late.options);
+    late.has_returned = true;
+    var encoder = wait(pending);
+    var sound = js_object().with("data", sine(48000.0, 440.0, 4800)).with("sampleRate", js_int(48000))
+        .with("numberOfChannels", js_int(1));
+    assert_rejects(encoder.call1("addAudio", sound), js_function(is_error, convert(usize, late.error.handle)), js_literal("the getter's error"));
+    assert_running(late, 2, 2, js_literal("after the getter threw"));
+    // Only that sound is missing, and the next one starts the worker.
+    wait(encoder.call1("addAudio", sound));
+    assert_running(late, 3, 3, js_literal("after the next sound"));
+    var frame = js_object().with("data", js_new1("Uint8Array", js_number(64.0 * 48.0 * 4.0))).with("format", js_literal("rgba"));
+    wait(encoder.call1("addFrame", frame));
+    assert_ok(wait(encoder.call0("finalize")).get("length").truthy(), "finalize gives a file");
+    assert_running(late, 3, 0, js_literal("after finalize"));
+    encoder.call0("delete").must();
+}
+
+fn worker_without_options(t: Test*): void {
+    var pending = hme().call0("createH264MP4WorkerEncoder");
+    returns_promise(pending);
+    assert_rejects(pending, error_named("TypeError", "Cannot read properties of undefined (reading 'width')"), js_undefined());
+}
+
+fn synchronous_suite(context: usize): void {
+    test("wasm is read during the call", sync_reads_during_call, 0);
+    test("the options object may change right after the call", sync_options_reused, 0);
+    test("a getter that throws rejects", sync_getter_throws, 0);
+}
+
+fn worker_suite(context: usize): void {
+    test("the options are read during the call, gpu and worker later", worker_reads_during_call, 0);
+    test("invalid settings stop before later getters", validation_order, 0);
+    test("a getter that throws rejects", worker_getter_throws, 0);
+    test("a getter that throws while the encoder opens rejects, and no worker stays", late_read_throws, 0);
+    test("a worker that takes no handlers rejects, and is terminated", worker_without_handlers, 0);
+    test("a refused worker rejects, and its script is let go", refused_script_let_go, 0);
+    test("a refusal in a batch stops earlier workers and revokes the shared script URL", refused_script_let_go, 2);
+    test("built-in workers keep their readiness order across a rate change", ready_order, 0);
+    test("custom workers keep their creation order across a rate change", ready_order, 1);
+    test("a worker getter that throws at the first sound rejects that sound only", sound_read_throws, 0);
+    test("no options rejects as reading width of undefined", worker_without_options, 0);
+}
+
+fn register(): void {
+    package_open();
+    describe("synchronous encoder", synchronous_suite, 0);
+    describe("worker encoder", worker_suite, 0);
+}
+
+export fn test_main(host: u32): u32 { return run_test_file(host, register); }

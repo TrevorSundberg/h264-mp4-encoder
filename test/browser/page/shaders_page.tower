@@ -1,0 +1,466 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+
+import tower;
+import library.js;
+import {wait, settle, spawn} from library.js.testing;
+import library.js_async;
+import library.bytes;
+import library.bytes_types;
+import library.js.values;
+import helpers;
+import gpu_helpers;
+import ...src.webgpu.device;
+import ...src.webgpu.encoder;
+import ...src.webgpu.index as backend;
+import ...src.api.native;
+import ...src.api.container as mp4;
+
+// Runs in the page: the shaders of the backend "webgpu" without the package around them. The WebGPU
+// encoder, its device and the container (src/webgpu/device.tower and encoder.tower,
+// src/api/native.tower and container.tower of the checkout) are compiled into this module, which
+// calls them directly.
+
+// The core for the container, compiled: the package's dist/simd.wasm. The container uses only its
+// hme_alloc, hme_free and hme_muxer_*, the same in every build.
+fn core_module(): JsValue {
+    var response = wait(js_global_this().call1("fetch", js_literal("/package/dist/simd.wasm")));
+    return wait(js_global("WebAssembly").call1("compile", wait(response.call0("arrayBuffer"))));
+}
+
+// The I420 of an opaque RGBA frame of even size, by the integer arithmetic of the library.
+fn to_i420_bytes(rgba: u8*, w: i32, h: i32): u8* {
+    var out = alloc(u8, convert(usize, w * h * 3 / 2));
+    for (var i = 0; i < w * h; i++) {
+        var at = convert(usize, i * 4);
+        var luma = convert(i32, rgba[at]) * 5983 + convert(i32, rgba[at + 1]) * 20127 + convert(i32, rgba[at + 2]) * 2032;
+        out[convert(usize, i)] = convert(u8, ((luma + (16 << 15) + (1 << 14)) >> 15) & 255);
+    }
+    var rows: i32[6] = {-3298, -11094, 14392, 14392, -13072, -1320};
+    for (var plane = 0; plane < 2; plane++) {
+        var row = &rows[plane * 3];
+        for (var y = 0; y < h; y += 2) {
+            for (var x = 0; x < w; x += 2) {
+                var sum = 0;
+                var corners: i32[4] = {(y * w + x) * 4, (y * w + x) * 4 + 4, (y * w + x) * 4 + w * 4, (y * w + x) * 4 + w * 4 + 4};
+                for (var k = 0; k < 4; k++) {
+                    var at = convert(usize, corners[k]);
+                    sum += convert(i32, rgba[at]) * row[0] + convert(i32, rgba[at + 1]) * row[1] + convert(i32, rgba[at + 2]) * row[2];
+                }
+                out[convert(usize, w * h + (plane * w * h) / 4 + ((y / 2) * w) / 2 + x / 2)] = convert(u8, ((sum + (128 << 17) + (1 << 16)) >> 17) & 255);
+            }
+        }
+    }
+    return out;
+}
+
+// Math.sin of each value in place, by JavaScript's own Math.
+fn sines_in_place(values: f64*, count: usize): void {
+    if count == 0 { return; }
+    var mapped = js_view(JsArray.Float64, values, count).call1("map", js_global("Math").get("sin")).must();
+    mapped.read_bytes(0, bits(u8*, values), count * 8);
+}
+
+// moving(w, h, i, noise): texture that moves, with noise in a corner that no prediction can guess.
+fn moving_bytes(w: i32, h: i32, i: i32, noise: f64): u8* {
+    var length = convert(usize, w * h * 3 / 2);
+    var data = alloc(u8, length);
+    fill(data, 0, length);
+    var state: i64 = convert(i64, i) * 7919 + 1;
+    var starts: i32[3] = {0, w * h, w * h + w * h / 4};
+    var widths: i32[3] = {w, w / 2, w / 2};
+    var heights: i32[3] = {h, h / 2, h / 2};
+    var scales: i32[3] = {1, 2, 2};
+    for (var p = 0; p < 3; p++) {
+        var pw = widths[p];
+        var ph = heights[p];
+        var count = convert(usize, pw * ph);
+        // Three sines per pixel outside the noise; the noise draws its numbers in raster order.
+        var angles = alloc(f64, count * 3);
+        defer free(angles);
+        var noisy = alloc(bool, count);
+        defer free(noisy);
+        for (var y = 0; y < ph; y++) {
+            for (var x = 0; x < pw; x++) {
+                var at = convert(usize, y * pw + x);
+                var px = convert(f64, x * scales[p]) + convert(f64, i) * 2.75;
+                var py = convert(f64, y * scales[p]) - convert(f64, i) * 1.25;
+                noisy[at] = convert(f64, x) < convert(f64, pw) * noise && convert(f64, y) < convert(f64, ph) * noise;
+                if noisy[at] {
+                    state = (state * 48271) % 2147483647;
+                    data[convert(usize, starts[p]) + at] = convert(u8, state & 255);
+                }
+                angles[at * 3] = px / 9.0;
+                angles[at * 3 + 1] = py / 7.0 + px / 31.0;
+                angles[at * 3 + 2] = (px * py) / 400.0;
+            }
+        }
+        sines_in_place(angles, count * 3);
+        for (var at: usize = 0; at < count; at++) {
+            if noisy[at] { continue; }
+            var value = 128.0 + 50.0 * angles[at * 3] + 40.0 * angles[at * 3 + 1] + 20.0 * angles[at * 3 + 2];
+            data[convert(usize, starts[p]) + at] = convert(u8, convert(i64, value) & 255);
+        }
+    }
+    return data;
+}
+fn moving(w: i32, h: i32, i: i32, noise: f64): JsValue {
+    var data = moving_bytes(w, h, i, noise);
+    defer free(data);
+    return js_typed_copy(JsArray.Uint8, data, convert(usize, w * h * 3 / 2));
+}
+fn moves(w: i32, h: i32, count: i32, noise: f64): JsValue {
+    var frames = js_array();
+    for (var i = 0; i < count; i++) { frames.push(moving(w, h, i, noise)); }
+    return frames;
+}
+
+// wanders(w, h, count): moves only in a square that wanders over a still picture, and not at all in every third frame.
+fn wanders(w: i32, h: i32, count: i32): JsValue {
+    var frames = js_array();
+    var length = convert(usize, w * h * 3 / 2);
+    for (var i = 0; i < count; i++) {
+        var step = i - (i % 3 == 2 ? 1 : 0);
+        var data = moving_bytes(w, h, 0, 0.2);
+        var change = moving_bytes(w, h, step + 1, 0.2);
+        for (var y = 0; y < h * 3 / 2; y++) {
+            for (var x = 0; x < w; x++) {
+                var column = x;
+                var row = y;
+                if y >= h {
+                    column = (x % (w / 2)) * 2;
+                    row = ((y - h) * 4 + (x < w / 2 ? 0 : 2)) % h;
+                }
+                if column >= step * 9 && column < step * 9 + 50 && row >= step * 5 && row < step * 5 + 50 {
+                    data[convert(usize, y * w + x)] = change[convert(usize, y * w + x)];
+                }
+            }
+        }
+        frames.push(js_typed_copy(JsArray.Uint8, data, length));
+        free(data);
+        free(change);
+    }
+    return frames;
+}
+
+// A frame of encodeGpu: an I420 Uint8Array, or (when `make` is set) what make(context, i) returns.
+var MakeSource: type = function(JsValue, usize, i32);
+struct GpuFrames { frames: JsValue; count: i32; make: MakeSource; context: usize; }
+
+fn quantizer_of(context: usize, unused: JsValue): JsValue { return js_value(convert(u32, context)); }
+
+struct GpuEncode { frames: GpuFrames*; all: JsValue; encoder: JsValue; in_flight: i32; recon: bool; mp4: bool; }
+
+fn encode_gpu_run(context: usize, unused: JsValue): JsValue {
+    var run = bits(GpuEncode*, context);
+    var encoder = run.encoder;
+    var pending = js_array();
+    var recons = js_array();
+    var quantizer = js_function(quantizer_of, convert(usize, run.all.get("quantizationParameter").handle));
+    for (var i = 0; i < run.frames.count; i++) {
+        var source = run.frames.make == null ? run.frames.frames.at(convert(u32, i)) : run.frames.make(run.frames.context, i);
+        var input = source.instanceof("Uint8Array") ? js_object().with("bytes", source).with("format", js_literal("i420")) : source;
+        pending.push(encoder.call2("encode", input, quantizer).must());
+        if convert(i32, pending.length()) >= run.in_flight { wait(pending.at(pending.length() - convert(u32, run.in_flight))); }
+        if run.recon { recons.push(wait(encoder.call0("reconstruction"))); }
+    }
+    var units = wait(js_global("Promise").call1("all", pending));
+    var sets = encoder.get("parameterSets");
+    var sps = sets.get("sps");
+    var pps = sets.get("pps");
+    if run.mp4 {
+        var native: Native = default;
+        native_open(&native, wait(native_instantiate(core_module())));
+        var container = mp4.container_create(&native, &run.all);
+        if container == null { js_rethrow(); }
+        mp4.Container_set_video(container, sps, pps).must();
+        var keys = js_array();
+        for (var u: u32 = 0; u < units.length(); u++) {
+            var unit = units.at(u);
+            mp4.Container_add_video(container, unit.get("data"), unit.get("isKey").truthy(), js_undefined()).must();
+            keys.push(unit.get("isKey"));
+        }
+        var file = mp4.Container_finish(container).must();
+        mp4.Container_destroy(container);
+        native_close(&native);
+        return js_object().with("file", file).with("keys", keys);
+    }
+    var parts = js_array();
+    var code: u8[4] = {0, 0, 0, 1};
+    var start_code = js_typed_copy(JsArray.Uint8, &code[0], 4);
+    for (var u: u32 = 0; u < units.length(); u++) {
+        var unit = units.at(u);
+        if unit.get("isKey").truthy() {
+            parts.push(start_code);
+            parts.push(sps);
+            parts.push(start_code);
+            parts.push(pps);
+        }
+        parts.push(start_code);
+        parts.push(unit.get("data").call1("subarray", js_int(4)));
+    }
+    var file = js_new1("Uint8Array", wait(js_new1("Blob", parts).must().call0("arrayBuffer"))).must();
+    return js_object().with("file", file).with("recons", recons);
+}
+
+// encodeGpu(frames, settings, { inFlight = 1, recon = false, mp4 = false }).
+fn encode_gpu(frames: GpuFrames*, settings: JsValue, in_flight: i32, recon: bool, mp4: bool): JsValue {
+    var all = js_object()
+        .with("width", js_int(320))
+        .with("height", js_int(180))
+        .with("quantizationParameter", js_int(24))
+        .with("groupOfPictures", js_int(5))
+        .with("colorSpace", js_literal("bt709"))
+        .with("frameRate", js_int(30));
+    if !settings.is_undefined() { all.assign(settings); }
+    var shared = wait(open_device());
+    var encoder = wait(create_shader_encoder(shared, all.get("width").u32(), all.get("height").u32(), all));
+    var run: GpuEncode = {frames: frames, all: all, encoder: encoder, in_flight: in_flight, recon: recon, mp4: mp4};
+    var result = settle(spawn(encode_gpu_run, bits(usize, &run)));
+    encoder.call0("destroy");
+    return result.must();
+}
+fn encode_data(frames: JsValue, settings: JsValue, in_flight: i32, recon: bool): JsValue {
+    var list: GpuFrames = {frames: frames, count: convert(i32, frames.length()), make: null, context: 0};
+    return encode_gpu(&list, settings, in_flight, recon, false);
+}
+
+fn base64_all(values: JsValue): JsValue {
+    var texts = js_array();
+    for (var i: u32 = 0; i < values.length(); i++) { texts.push(to_base64(values.at(i))); }
+    return texts;
+}
+
+fn shaders_has_gpu(context: usize, argument: JsValue): JsValue {
+    var gpu = js_global("navigator").get("gpu");
+    if gpu.is_undefined() { return js_bool(false); }
+    return js_bool(wait(gpu.call0("requestAdapter")).truthy());
+}
+
+// ffmpeg shows what the encoder expects: [w, h, qp] -> { file, recons, sources }.
+fn shaders_sized(context: usize, argument: JsValue): JsValue {
+    var w = argument.at(0).i32();
+    var h = argument.at(1).i32();
+    var frames = moves(w, h, 12, 0.2);
+    var settings = js_object().with("width", js_int(w)).with("height", js_int(h)).with("quantizationParameter", argument.at(2));
+    var result = encode_data(frames, settings, 1, true);
+    return js_object()
+        .with("file", to_base64(result.get("file")))
+        .with("recons", base64_all(result.get("recons")))
+        .with("sources", base64_all(frames));
+}
+
+// Only what changes is searched: { file, sizes, recons }.
+fn shaders_wanders(context: usize, argument: JsValue): JsValue {
+    var frames = wanders(320, 180, 12);
+    var settings = js_parse('{ width: 320, height: 180, groupOfPictures: 0 }');
+    var result = encode_data(frames, settings, 1, true);
+    var sizes = js_array();
+    var counts: i32[3] = {1, 8, 9};
+    for (var k = 0; k < 3; k++) {
+        var first = frames.call2("slice", js_int(0), js_int(counts[k]));
+        sizes.push(encode_data(first, settings, 1, false).get("file").get("length"));
+    }
+    return js_object().with("file", to_base64(result.get("file"))).with("sizes", sizes).with("recons", base64_all(result.get("recons")));
+}
+
+// Frames of noise, which need a second trip to the GPU: { file, recons }.
+fn shaders_noise(context: usize, argument: JsValue): JsValue {
+    var result = encode_data(moves(320, 180, 4, 1.0), js_parse('{ quantizationParameter: 10 }'), 1, true);
+    return js_object().with("file", to_base64(result.get("file"))).with("recons", base64_all(result.get("recons")));
+}
+
+// A canvas of one type that shows the scene: () => (paint[kind](context, i), canvas).
+struct PaintedCanvas { type: JsValue; context: JsValue; canvas: JsValue; }
+fn painted(context: usize, i: i32): JsValue {
+    var canvas = bits(PaintedCanvas*, context);
+    paint(canvas.type, canvas.context, i);
+    return canvas.canvas;
+}
+fn painted_2d(context: usize, i: i32): JsValue {
+    var canvas = bits(PaintedCanvas*, context);
+    paint_2d(canvas.context, i % scene.frames);
+    return canvas.canvas;
+}
+
+fn scene_i420(i: i32): JsValue {
+    var pixels = expected_pixels(i);
+    defer free(pixels);
+    var out = to_i420_bytes(pixels, scene.width, scene.height);
+    defer free(out);
+    return js_typed_copy(JsArray.Uint8, out, convert(usize, scene.width * scene.height * 3 / 2));
+}
+
+// Every kind of canvas gives the file of the same pixels as I420.
+fn shaders_canvases(context: usize, argument: JsValue): JsValue {
+    var references = js_array();
+    for (var i = 0; i < scene.frames; i++) { references.push(scene_i420(i)); }
+    var reference = encode_data(references, js_undefined(), 1, false);
+    var files = js_object();
+    var kinds: u8*[3] = {"2d", "webgl", "webgl2"};
+    var places: u8*[2] = {"dom", "offscreen"};
+    for (var k = 0; k < 3; k++) {
+        for (var p = 0; p < 2; p++) {
+            var canvas = create_scene_canvas(places[p]);
+            var drawing: PaintedCanvas = {type: js_text(kinds[k]), context: canvas.call1("getContext", js_text(kinds[k])).must(), canvas: canvas};
+            var list: GpuFrames = {frames: js_undefined(), count: scene.frames, make: painted, context: bits(usize, &drawing)};
+            var file = encode_gpu(&list, js_undefined(), 1, false, false).get("file");
+            files.set_key(fmt("{} {}").s(kinds[k]).s(places[p]).js(), js_bool(same(file, reference.get("file"))));
+        }
+    }
+    return files;
+}
+
+// A canvas in BT.601 gives the file of the same pixels as I420.
+fn shaders_bt601(context: usize, argument: JsValue): JsValue {
+    var canvas = create_scene_canvas("dom");
+    var drawing: PaintedCanvas = {type: js_literal("2d"), context: canvas.call1("getContext", js_literal("2d")).must(), canvas: canvas};
+    var settings = js_parse('{ colorSpace: "bt601" }');
+    var references = js_array();
+    for (var i = 0; i < 3; i++) { references.push(to_yuv(expected_rgba(i), scene.width, scene.height, "bt601")); }
+    var reference = encode_data(references, settings, 1, false);
+    var list: GpuFrames = {frames: js_undefined(), count: 3, make: painted, context: bits(usize, &drawing)};
+    return js_bool(same(encode_gpu(&list, settings, 1, false, false).get("file"), reference.get("file")));
+}
+
+// draw(background): a canvas with a semi-transparent red rectangle, on `background` or on nothing.
+fn transparent_canvas(background: u8*): JsValue {
+    var canvas = create_scene_canvas("dom");
+    var context2d = canvas.call1("getContext", js_literal("2d")).must();
+    if background != null {
+        context2d.set_key(js_literal("fillStyle"), js_text(background));
+        var all: JsValue[4] = {js_int(0), js_int(0), canvas.get("width"), canvas.get("height")};
+        context2d.call("fillRect", &all[0], 4).must();
+    }
+    context2d.set_literal("fillStyle", "rgb(255 0 0 / 0.6)");
+    var box: JsValue[4] = {js_int(20), js_int(20), js_int(100), js_int(80)};
+    context2d.call("fillRect", &box[0], 4).must();
+    return canvas;
+}
+fn shaders_transparent(context: usize, argument: JsValue): JsValue {
+    var plain = js_array();
+    plain.push(transparent_canvas(null));
+    var black = js_array();
+    black.push(transparent_canvas("black"));
+    return js_bool(same(encode_data(plain, js_undefined(), 1, false).get("file"), encode_data(black, js_undefined(), 1, false).get("file")));
+}
+
+// Frames in flight do not change the file.
+fn shaders_in_flight(context: usize, argument: JsValue): JsValue {
+    var frames = moves(scene.width, scene.height, 16, 0.2);
+    return js_bool(same(encode_data(frames, js_undefined(), 1, false).get("file"), encode_data(frames, js_undefined(), 5, false).get("file")));
+}
+
+// A frame that was already submitted may finish or be cancelled by destroy().
+fn discard_abandoned(context: usize, value: JsValue): JsValue { return js_undefined(); }
+
+// A saved add or encode function must throw before it touches a destroyed encoder.
+fn stopped_call(value: JsValue): JsValue {
+    if value.failed() { return js_exception().get("message"); }
+    if value.instanceof("Promise") { value.then(discard_abandoned, discard_abandoned, 0); }
+    return js_literal("accepted");
+}
+
+// A saved reconstruction function returns a rejected promise. A synchronous throw fails the test.
+fn stopped_reconstruction(read: JsValue): JsValue {
+    var promise = read.invoke0().must();
+    if settle(promise).failed() { return js_exception().get("message"); }
+    return js_literal("fulfilled");
+}
+
+fn shaders_saved_methods(context: usize, argument: JsValue): JsValue {
+    var settings = js_parse('{ width: 16, height: 16, frameRate: 30, groupOfPictures: 5, colorSpace: "bt709" }');
+    var picture = js_object().with("format", js_literal("i420")).with("bytes", moving(16, 16, 0, 0.2));
+    var rate = js_parse('{ kbps: 0, frameRate: 30, quantizationParameter: 24 }');
+    var choose = js_function(quantizer_of, convert(usize, rate.get("quantizationParameter").handle));
+    var result = js_object();
+
+    // The backend hides the shader encoder. Call its saved add and destroy methods directly.
+    var ignore = js_function(discard_abandoned, 0);
+    var old = wait(backend.create_webgpu_encoder(settings, 1.0, ignore, ignore));
+    var add = old.get("add");
+    var destroy = old.get("destroy");
+    add.invoke2(picture, rate).must();
+    destroy.invoke0().must();
+    destroy.invoke0().must();
+    result.set("addWhilePending", stopped_call(add.invoke2(picture, rate)));
+
+    var resolve = js_undefined();
+    var reject = js_undefined();
+    var delivered = js_promise(&resolve, &reject);
+    var fresh = wait(backend.create_webgpu_encoder(settings, 1.0, resolve, reject));
+    destroy.invoke0().must();
+    result.set("addAfterReuse", stopped_call(add.invoke2(picture, rate)));
+    fresh.call2("add", picture, rate).must();
+    var packet = settle(delivered);
+    fresh.call0("destroy").must();
+    packet.must();
+
+    // The direct shader test adapter exposes encode and reconstruction. Try both before yielding.
+    var shared = wait(open_device());
+    var first = wait(create_shader_encoder(shared, 16, 16, settings));
+    var encode = first.get("encode");
+    var read = first.get("reconstruction");
+    var close = first.get("destroy");
+    var drained = encode.invoke2(picture, choose).must().then(discard_abandoned, discard_abandoned, 0);
+    close.invoke0().must();
+    close.invoke0().must();
+    result.set("encodeWhilePending", stopped_call(encode.invoke2(picture, choose)));
+    result.set("readWhilePending", stopped_reconstruction(read));
+
+    var next = wait(create_shader_encoder(shared, 16, 16, settings));
+    close.invoke0().must();
+    result.set("encodeAfterReuse", stopped_call(encode.invoke2(picture, choose)));
+    result.set("readAfterReuse", stopped_reconstruction(read));
+    var frame = settle(next.call2("encode", picture, choose));
+    next.call0("destroy").must();
+    frame.must();
+    wait(drained);
+    result.set("replacement", js_bool(frame.get("isKey").truthy() && packet.get("isKey").truthy()
+        && frame.get("data").length() != 0 && same(frame.get("data"), packet.get("data"))));
+    return result;
+}
+
+// An MP4 of it plays, with the right colors: { file, keys, played, points }.
+fn shaders_mp4(context: usize, argument: JsValue): JsValue {
+    var points = js_parse('[[40, 20], [120, 20], [200, 20], [280, 20], [300, 160]]');
+    var canvas = create_scene_canvas("dom");
+    var drawing: PaintedCanvas = {type: js_literal("2d"), context: canvas.call1("getContext", js_literal("2d")).must(), canvas: canvas};
+    var list: GpuFrames = {frames: js_undefined(), count: 12, make: painted_2d, context: bits(usize, &drawing)};
+    var result = encode_gpu(&list, js_undefined(), 1, false, true);
+    var pixels = expected_pixels(6);
+    defer free(pixels);
+    var colors = js_array();
+    for (var k: u32 = 0; k < points.length(); k++) {
+        var at = convert(usize, (points.at(k).at(1).i32() * scene.width + points.at(k).at(0).i32()) * 4);
+        colors.push(js_array3(js_int(convert(i32, pixels[at])), js_int(convert(i32, pixels[at + 1])), js_int(convert(i32, pixels[at + 2]))));
+    }
+    var options = js_object()
+        .with("width", js_int(scene.width))
+        .with("height", js_int(scene.height))
+        .with("frames", js_int(scene.frames))
+        .with("time", js_number(6.5 / 30.0))
+        .with("points", points);
+    var file = result.get("file");
+    return js_object()
+        .with("file", to_base64(file))
+        .with("keys", result.get("keys"))
+        .with("played", play_back(file, options))
+        .with("points", colors);
+}
+
+fn shaders_add(functions: JsValue, name: u8*, body: function(JsValue, usize, JsValue)): void {
+    functions.set_key(js_text(name), js_async_function(body, 0));
+}
+
+fn shaders_page_functions(functions: JsValue): void {
+    shaders_add(functions, "shaders_has_gpu", shaders_has_gpu);
+    shaders_add(functions, "shaders_sized", shaders_sized);
+    shaders_add(functions, "shaders_wanders", shaders_wanders);
+    shaders_add(functions, "shaders_noise", shaders_noise);
+    shaders_add(functions, "shaders_canvases", shaders_canvases);
+    shaders_add(functions, "shaders_bt601", shaders_bt601);
+    shaders_add(functions, "shaders_transparent", shaders_transparent);
+    shaders_add(functions, "shaders_in_flight", shaders_in_flight);
+    shaders_add(functions, "shaders_saved_methods", shaders_saved_methods);
+    shaders_add(functions, "shaders_mp4", shaders_mp4);
+}

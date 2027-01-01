@@ -1,0 +1,29 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// measure: the bits of every unit of every macroblock, as `write` will write them.
+import tower;
+import library.float_vectors;
+import library.vector_lanes;
+import library.vector_bits;
+import library.graphics.shader_modules;
+import shader_common;
+import shader_coder;
+
+[workgroup] var lengths: u32[64];
+
+// Two macroblocks at a time, as 28 units are few for a workgroup.
+[compute(64, 1, 1)]
+fn measure(invocation: ComputeInvocation): void {
+    var id = invocation.local_index;
+    var mb = invocation.workgroup_id.x * 2 + id / 32;
+    var unit = id % 32;
+    if mb < COUNT && unit < 28 { put_unit(Measuring, mb, unit); }
+    lengths[id] = length;
+    workgroup_barrier();
+    if mb >= COUNT || unit >= 28 { return; }
+    // Where the next unit starts, and for the last one the length of the macroblock
+    var sum: u32 = 0;
+    for (var i = id - unit; i <= id; i++) { sum += lengths[i]; }
+    levels[mb * LEVELS + NOTES + unit] = sum;
+    if unit == 27 { blocks[mb * BLOCK + START] = sum; }
+}

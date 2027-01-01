@@ -1,0 +1,134 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Runs many encoders at the same time, which must give what each of them gives alone. In WebAssembly,
+// every encoder has a memory of its own. With the thread sanitizer, this shows that nothing depends on
+// that: whatever changes belongs to one encoder. Only for native compilers.
+//
+// The native sanitizer links glibc pthreads and the module units as separate objects.
+// This test calls the C ABI (hme_abi.tower) and prints "threads passed".
+import tower;
+import {text_length} from library.byte_span;
+import library.platform;
+import library.decimal_text;
+import ..src.module.hme;
+import hme_abi;
+
+var Threads: u32 = 8;
+var Jobs: u32 = 44; // Every speed with both audio codecs, twice
+var Width: u32 = 97;
+var Height: u32 = 63;
+
+// The bytes of one frame, as hme_encoder_input_size has them, which the module does not export.
+fn input_size(width: u32, height: u32, format: u32): usize {
+    var pixels = convert(usize, width) * height;
+    var chroma = convert(usize, (width + 1) / 2) * ((height + 1) / 2);
+    var bytes = pixel_bytes(format);
+    return bytes != 0 ? pixels * bytes : pixels + 2 * chroma;
+}
+
+fn hash_bytes(hash: u32, data: u8*, size: i32): u32 {
+    var h = hash;
+    for (var i: i32 = 0; i < size; i++) {
+        h = (h ^ data[convert(usize, i)]) * 16777619;
+    }
+    return h;
+}
+
+// Encodes a short video with sound. Returns a hash of all that comes out.
+fn encode(job: u32): u32 {
+    var format = job % Format.Count;
+    var codec = job & 1;
+    var video = hme_encoder_create(Width, Height, 3, job % 3 == 0 ? 1 : 0, Matrix.Bt709, 30.0, 0);
+    var audio = hme_audio_create(codec, 44100, 2, 128000);
+    var muxer = hme_muxer_create();
+    if video == null || audio == null || muxer == null || hme_audio_source(audio, 22050 + job % 2 * 22050, 2, 0) != Status.Ok {
+        return 0;
+    }
+    var hash: u32 = 2166136261;
+    hme_encoder_rate(video, job % 11, 20 + job % 20, job % 4 != 0 ? 0 : 300, 30.0, 0);
+    hme_muxer_audio(muxer, codec, hme_audio_rate(audio), hme_audio_channels(audio), hme_audio_delay(audio), hme_audio_config(audio), hme_audio_config_size(audio));
+    for (var frame: u32 = 0; frame < 6; frame++) {
+        var pixels = hme_encoder_input(video, format);
+        if pixels == null {
+            return 0;
+        }
+        var bytes = Width * Height * (pixel_bytes(format) != 0 ? pixel_bytes(format) : 1);
+        fill(pixels, 128, input_size(Width, Height, format));
+        for (var i: u32 = 0; i < bytes; i++) {
+            pixels[i] = convert(u8, (i * 3 + i / Width * 5 + frame * (7 + job)) & 0xFF);
+        }
+        var size = hme_encoder_encode(video, format);
+        hash = hash_bytes(hash, hme_encoder_output(video), size);
+        if frame == 0 {
+            hme_muxer_video(muxer, Width, Height, Matrix.Bt709, hme_encoder_sps(video), hme_encoder_sps_size(video), hme_encoder_pps(video), hme_encoder_pps_size(video));
+        }
+        hme_muxer_sample(muxer, Track.Video, bits(u32, size), 1.0 / 30.0, hme_encoder_is_key(video));
+
+        var samples: i16[2940];
+        for (var i: u32 = 0; i < 2 * 1470; i++) {
+            // The value is in range, so no truncation.
+            samples[i] = convert(i16, convert(i32, (i * (37 + job) + frame * 2940) * 211 % 20000) - 10000);
+        }
+        if hme_audio_add(audio, bits(u8*, &samples[0]), 1470, SampleFormat.S16, 0, 0) != Status.Ok ||
+            (frame == 5 && hme_audio_finish(audio) != Status.Ok) {
+            return 0;
+        }
+        for (var packet = hme_audio_encode(audio); packet > 0; packet = hme_audio_encode(audio)) {
+            hash = hash_bytes(hash, hme_audio_output(audio), packet);
+            hme_muxer_sample(muxer, Track.Audio, bits(u32, packet), convert(f64, hme_audio_duration(audio)) / convert(f64, hme_audio_rate(audio)), 1);
+        }
+    }
+    var header = hme_muxer_faststart(muxer);
+    hash = hash_bytes(hash, hme_muxer_output(muxer), header);
+    hme_encoder_destroy(video);
+    hme_audio_destroy(audio);
+    hme_muxer_destroy(muxer);
+    return hash;
+}
+
+var together: u32[44] = default; // Jobs
+
+// The first job of a thread is its number.
+fn run(argument: void*): void* {
+    var thread = convert(u32, bits(usize, argument));
+    for (var job = thread; job < Jobs; job += Threads) {
+        together[job] = encode(job);
+    }
+    return null;
+}
+
+fn write_text(text: u8*): void {
+    platform_write(1, text, text_length(text));
+}
+
+extern fn guest_exit(status: i32): void;
+
+// pthread_t is a native word in the Linux x64 sanitizer environment.
+extern fn pthread_create(thread: usize*, attributes: void*, entry: function(void*, void*), argument: void*): i32;
+extern fn pthread_join(thread: usize, result: void**): i32;
+
+// Run in parallel first so the threads race to initialize any shared state.
+// Join every thread we started even if the next creation failed.
+var threads: usize[8] = default; // Threads
+var failures: u32 = 0;
+var started: u32 = 0;
+while started < Threads {
+    if pthread_create(&threads[started], null, run, bits(void*, convert(usize, started))) != 0 {
+        failures++;
+        break;
+    }
+    started++;
+}
+for (var i: u32 = 0; i < started; i++) {
+    if pthread_join(threads[i], null) != 0 { failures++; }
+}
+for (var job: u32 = 0; job < Jobs && failures == 0; job++) {
+    failures += together[job] == 0 || together[job] != encode(job) ? 1 : 0;
+}
+if failures != 0 {
+    var digits: u8[24] = default;
+    platform_write(1, &digits[0], decimal_unsigned(&digits[0], failures));
+    write_text(" thread failures\n");
+    guest_exit(1);
+}
+write_text("threads passed\n");

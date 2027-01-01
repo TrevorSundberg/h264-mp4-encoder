@@ -1,0 +1,314 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The command line encoder, build/cli.wasm, under Node's WASI on edge cases of its numbers, paths, preopened
+// directories, pixel formats and inputs. Each case's exit status, standard error, standard output (its timings
+// masked) and the SHA-256 of every file it leaves must be the recorded ones (test/README.md, Recorded results; texts
+// over 160 characters are kept as the start of their SHA-256). Needs build/cli.wasm, which the build makes with --cli.
+// The results were recorded under the WASI of Node 26, so the cases run on Node 26 and later and are skipped, with
+// the reason, before: under Node 20.16 and 22.3 the recorded command itself gives other results in 9 cases (fps-tiny,
+// fps-denormal, trailing-slash, dotdot, empty-path, out-dir, out-missing-dir, in-dir, in-missing), as their WASI
+// treats those paths and files differently, and Node 22.3 (V8 12.4) crashes with an access violation in most runs
+// during bgr-odd, in its parallel garbage collector (not with --single-threaded-gc; the same module passes with
+// asyncify on Node 26).
+import tower;
+import library.js;
+import library.js.node;
+import library.js_async;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.package;
+
+struct CliCase {
+    name: u8*;
+    preopens: u8*; // JSON: guest directory -> "A" or "B", the two directories of inputs
+    args: u8*;     // JSON: the arguments after the program's name
+    status: i32;
+    stderr: u8*;
+    stdout: u8*;
+    files: u8*;    // what the command leaves, "A/out.mp4=<16 hex digits of its SHA-256>", in sorted order
+}
+
+var CliCases: CliCase[61] = {
+    {name: "plain", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"in.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":12,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":11231,\"kbps\":224.6}\n", files: "A/out.mp4=a182cbda9ebcb24b"},
+    {name: "frames-overflow", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--frames\",\"4294967297\",\"in.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":12,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":11231,\"kbps\":224.6}\n", files: "A/out.mp4=a182cbda9ebcb24b"},
+    {name: "frames-minus1", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--frames\",\"-1\",\"in.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":12,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":11231,\"kbps\":224.6}\n", files: "A/out.mp4=a182cbda9ebcb24b"},
+    {name: "frames-minus-big", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--frames\",\"-4294967295\",\"in.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":1,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":1417,\"kbps\":340.1}\n", files: "A/out.mp4=253a6b681e8bdf47"},
+    {name: "frames-space-plus", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--frames\",\" +3\",\"in.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":3,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":3095,\"kbps\":247.6}\n", files: "A/out.mp4=bde8ec8868750dd7"},
+    {name: "frames-3x", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--frames\",\"3x\",\"in.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":3,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":3095,\"kbps\":247.6}\n", files: "A/out.mp4=bde8ec8868750dd7"},
+    {name: "frames-hex", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--frames\",\"0x5\",\"in.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":12,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":11231,\"kbps\":224.6}\n", files: "A/out.mp4=a182cbda9ebcb24b"},
+    {name: "fps-inf", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--fps\",\"inf\",\"in.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":12,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":11231,\"kbps\":inf}\n", files: "A/out.mp4=13ce918dcbfa53e5"},
+    {name: "fps-infinity", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--fps\",\"INFINITY\",\"in.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":12,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":11231,\"kbps\":inf}\n", files: "A/out.mp4=13ce918dcbfa53e5"},
+    {name: "fps-infin", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--fps\",\"infin\",\"in.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":12,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":11231,\"kbps\":inf}\n", files: "A/out.mp4=13ce918dcbfa53e5"},
+    {name: "fps-minus-inf", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--fps\",\"-inf\",\"in.raw\",\"out.mp4\"]",
+     status: 1, stderr: "error: unsupported size (from 1 to 8176), or out of memory\n", stdout: "", files: ""},
+    {name: "fps-1e300", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--fps\",\"1e300\",\"in.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "sha256:7a84fbb3464edad2", files: "A/out.mp4=13ce918dcbfa53e5"},
+    {name: "fps-hex", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--fps\",\"0x1p-3\",\"in.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":12,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":11231,\"kbps\":0.9}\n", files: "A/out.mp4=7b875c6c0b0f1ada"},
+    {name: "fps-hex2", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--fps\",\"0x1.fffffffffffff8p4\",\"in.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":12,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":11231,\"kbps\":239.6}\n", files: "A/out.mp4=eb289f453dfca4a6"},
+    {name: "fps-tiny", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--fps\",\"1e-5\",\"in.raw\",\"out.mp4\"]",
+     status: 1, stderr: "error: mux\n", stdout: "", files: "A/out.mp4=932f7a50a207a9ae"},
+    {name: "fps-nan", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--fps\",\"nan\",\"in.raw\",\"out.mp4\"]",
+     status: 1, stderr: "error: unsupported size (from 1 to 8176), or out of memory\n", stdout: "", files: ""},
+    {name: "fps-minus-nan", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--fps\",\"-nan\",\"in.raw\",\"out.mp4\"]",
+     status: 1, stderr: "error: unsupported size (from 1 to 8176), or out of memory\n", stdout: "", files: ""},
+    {name: "fps-space", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--fps\",\"  30\",\"in.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":12,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":11231,\"kbps\":224.6}\n", files: "A/out.mp4=a182cbda9ebcb24b"},
+    {name: "fps-long", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--fps\",\"29.970000000000000639488462184\",\"in.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":12,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":11231,\"kbps\":224.4}\n", files: "A/out.mp4=cf5eef189232759d"},
+    {name: "fps-dot5", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--fps\",\".5\",\"in.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":12,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":11231,\"kbps\":3.7}\n", files: "A/out.mp4=c9f58b8fc67e372e"},
+    {name: "fps-exp", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--fps\",\"3e1x\",\"in.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":12,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":11231,\"kbps\":224.6}\n", files: "A/out.mp4=a182cbda9ebcb24b"},
+    {name: "fps-denormal", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--fps\",\"4.9e-324\",\"in.raw\",\"out.mp4\"]",
+     status: 1, stderr: "error: mux\n", stdout: "", files: "A/out.mp4=932f7a50a207a9ae"},
+    {name: "fps-huge-digits", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--fps\",\"123456789012345678901234567890123456789012345678901234567890\",\"in.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":12,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":11231,\"kbps\":924362131598436298536741176572964733573571157137871354200064.0}\n", files: "A/out.mp4=13ce918dcbfa53e5"},
+    {name: "kbps-max", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--kbps\",\"4294967295\",\"in.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":12,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":44889,\"kbps\":897.8}\n", files: "A/out.mp4=e9a046a19c2e2042"},
+    {name: "gop-max", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--gop\",\"4294967295\",\"in.raw\",\"out.mp4\"]",
+     status: 1, stderr: "error: unsupported size (from 1 to 8176), or out of memory\n", stdout: "", files: ""},
+    {name: "speed-max", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--speed\",\"4294967295\",\"in.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":12,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":12279,\"kbps\":245.6}\n", files: "A/out.mp4=c10a685f523b0bd3"},
+    {name: "qp0", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--qp\",\"0\",\"in.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":12,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":44889,\"kbps\":897.8}\n", files: "A/out.mp4=177fe61db8a157c8"},
+    {name: "dot-slash", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"./in.raw\",\"./out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":12,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":11231,\"kbps\":224.6}\n", files: "A/out.mp4=a182cbda9ebcb24b"},
+    {name: "absolute", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"/in.raw\",\"/out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":12,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":11231,\"kbps\":224.6}\n", files: "A/out.mp4=a182cbda9ebcb24b"},
+    {name: "double-slash", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"//in.raw\",\"//out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":12,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":11231,\"kbps\":224.6}\n", files: "A/out.mp4=a182cbda9ebcb24b"},
+    {name: "trailing-slash", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"in.raw/\",\"out.mp4\"]",
+     status: 1, stderr: "error: cannot open the files\n", stdout: "", files: "A/out.mp4=e3b0c44298fc1c14"},
+    {name: "sub-dotdot", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"sub/../in.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":12,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":11231,\"kbps\":224.6}\n", files: "A/out.mp4=a182cbda9ebcb24b"},
+    {name: "dotdot", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"../in.raw\",\"out.mp4\"]",
+     status: 1, stderr: "error: cannot open the files\n", stdout: "", files: "A/out.mp4=e3b0c44298fc1c14"},
+    {name: "empty-path", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"\",\"out.mp4\"]",
+     status: 1, stderr: "error: the input holds no complete frame\n", stdout: "", files: "A/out.mp4=932f7a50a207a9ae"},
+    {name: "out-dir", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"in.raw\",\"sub\"]",
+     status: 1, stderr: "error: cannot open the files\n", stdout: "", files: ""},
+    {name: "out-missing-dir", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"in.raw\",\"nosuch/out.mp4\"]",
+     status: 1, stderr: "error: cannot open the files\n", stdout: "", files: ""},
+    {name: "in-dir", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"sub\",\"out.mp4\"]",
+     status: 1, stderr: "error: the input holds no complete frame\n", stdout: "", files: "A/out.mp4=932f7a50a207a9ae"},
+    {name: "in-missing", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"missing.raw\",\"out.mp4\"]",
+     status: 1, stderr: "error: cannot open the files\n", stdout: "", files: "A/out.mp4=e3b0c44298fc1c14"},
+    {name: "two-preopens", preopens: "{\"/data\":\"B\",\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"/data/in.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":2,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":2244,\"kbps\":269.3}\n", files: "A/out.mp4=6057283f380036c3"},
+    {name: "nested-preopens", preopens: "{\"/x\":\"A\",\"/x/sub\":\"B\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"/x/sub/in.raw\",\"/x/out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":2,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":2244,\"kbps\":269.3}\n", files: "A/out.mp4=6057283f380036c3"},
+    {name: "no-preopen", preopens: "{}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"in.raw\",\"out.mp4\"]",
+     status: 1, stderr: "error: cannot open the files\n", stdout: "", files: ""},
+    {name: "loop-frames0", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--loop\",\"3\",\"--frames\",\"0\",\"part.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":15,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":14620,\"kbps\":233.9}\n", files: "A/out.mp4=0d98d98c0075f72e"},
+    {name: "loop-many", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--loop\",\"4294967295\",\"--frames\",\"17\",\"part.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":17,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":16520,\"kbps\":233.2}\n", files: "A/out.mp4=aa4346cb56679fef"},
+    {name: "loop2-part", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--loop\",\"2\",\"part.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":10,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":9662,\"kbps\":231.9}\n", files: "A/out.mp4=1745ab0c253fbade"},
+    {name: "frag-noout", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--fragmented\",\"--gop\",\"3\",\"in.raw\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":12,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":12728,\"kbps\":254.6}\n", files: ""},
+    {name: "frag", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--fragmented\",\"--gop\",\"5\",\"--loop\",\"2\",\"part.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":10,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":9632,\"kbps\":231.2}\n", files: "A/out.mp4=f92165d9c420b153"},
+    {name: "rgba-odd", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"33\",\"--height\",\"17\",\"--format\",\"rgba\",\"--bt601\",\"rgba.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":4,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":1148,\"kbps\":68.9}\n", files: "A/out.mp4=cc3e2ab80cc6875e"},
+    {name: "nv12-odd", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"33\",\"--height\",\"17\",\"--format\",\"nv12\",\"nv12.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":4,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":982,\"kbps\":58.9}\n", files: "A/out.mp4=e8b89cbd09b24724"},
+    {name: "bgr-odd", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"31\",\"--height\",\"9\",\"--format\",\"bgr\",\"--denoise\",\"bgr.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":4,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":466,\"kbps\":28.0}\n", files: "A/out.mp4=4d70d9d73e1919ef"},
+    {name: "usage-width-end", preopens: "{\".\":\"A\"}", args: "[\"in.raw\",\"--width\"]",
+     status: 2, stderr: "sha256:5e5dcb5122f3d425", stdout: "", files: ""},
+    {name: "usage-unknown", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--bogus\",\"in.raw\"]",
+     status: 2, stderr: "sha256:5e5dcb5122f3d425", stdout: "", files: ""},
+    {name: "usage-three", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"a\",\"b\",\"c\"]",
+     status: 2, stderr: "sha256:5e5dcb5122f3d425", stdout: "", files: ""},
+    {name: "usage-none", preopens: "{\".\":\"A\"}", args: "[]",
+     status: 2, stderr: "sha256:5e5dcb5122f3d425", stdout: "", files: ""},
+    {name: "usage-format-bad", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--format\",\"I420\",\"in.raw\"]",
+     status: 2, stderr: "sha256:5e5dcb5122f3d425", stdout: "", files: ""},
+    {name: "qp-word", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--qp\",\"abc\",\"in.raw\",\"out.mp4\"]",
+     status: 2, stderr: "error: --qp takes a number, not abc\n", stdout: "", files: ""},
+    {name: "frames-empty", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--frames\",\"\",\"in.raw\",\"out.mp4\"]",
+     status: 2, stderr: "error: --frames takes a number, not \n", stdout: "", files: ""},
+    {name: "fps-word", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"64\",\"--height\",\"48\",\"--fps\",\"abc\",\"in.raw\",\"out.mp4\"]",
+     status: 2, stderr: "error: --fps takes a number, not abc\n", stdout: "", files: ""},
+    {name: "size-zero", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"0\",\"--height\",\"48\",\"in.raw\",\"out.mp4\"]",
+     status: 1, stderr: "error: unsupported size (from 1 to 8176), or out of memory\n", stdout: "", files: ""},
+    {name: "size-big", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"8177\",\"--height\",\"16\",\"in.raw\",\"out.mp4\"]",
+     status: 1, stderr: "error: unsupported size (from 1 to 8176), or out of memory\n", stdout: "", files: ""},
+    {name: "wrong-size", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"63\",\"--height\",\"48\",\"in.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":12,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":14149,\"kbps\":283.0}\n", files: "A/out.mp4=8ca67663f1fbb9e6"},
+    {name: "big", preopens: "{\".\":\"A\"}", args: "[\"--width\",\"320\",\"--height\",\"240\",\"--speed\",\"3\",\"--kbps\",\"300\",\"big.raw\",\"out.mp4\"]",
+     status: 0, stderr: "", stdout: "{\"frames\":3,\"seconds\":_,\"fps\":_,\"msPerFrame\":_,\"slowestMs\":_,\"bytes\":43095,\"kbps\":3447.6}\n", files: "A/out.mp4=fcc3e392d6667e71"}
+};
+
+struct CliState {
+    module: JsValue; // build/cli.wasm, compiled once
+    inputs: JsValue; // [path, bytes] of each input file
+}
+
+var cli_state: CliState = default;
+
+// The bytes of a raw input: `frames` frames of w x h with `bytes` per pixel (0 for 4:2:0 planes), then `extra` bytes
+// of 77 (an incomplete frame).
+fn cli_input(w: u32, h: u32, frames: u32, bytes: u32, extra: u32): JsValue {
+    var size = bytes != 0 ? w * h * bytes : w * h + 2 * ((w + 1) / 2) * ((h + 1) / 2);
+    var total = convert(usize, size) * convert(usize, frames) + convert(usize, extra);
+    var data = alloc(u8, total + 1);
+    for (var f: u32 = 0; f < frames; f++) {
+        for (var i: u32 = 0; i < size; i++) {
+            data[convert(usize, f) * convert(usize, size) + convert(usize, i)] =
+                convert(u8, (i * 7 + (i / w) * 3 + f * 11 + ((i * 2654435761) >> 28)) & 255);
+        }
+    }
+    for (var e: u32 = 0; e < extra; e++) {
+        data[convert(usize, frames) * convert(usize, size) + convert(usize, e)] = 77;
+    }
+    var array = js_bytes(data, total);
+    free(data);
+    return array;
+}
+
+fn cli_add_input(inputs: JsValue, path: u8*, bytes: JsValue): void {
+    var pair = js_array();
+    pair.push(js_text(path));
+    pair.push(bytes);
+    inputs.push(pair);
+}
+
+fn cli_prepare(t: Test*): void {
+    var path = js_node_builtin("node:path");
+    var wasm = path.call3("join", repository(), js_literal("build"), js_literal("cli.wasm"));
+    assert_ok_with(js_node_builtin("node:fs").call1("existsSync", wasm).truthy(),
+        js_literal("There is no build/cli.wasm. Run the build with --cli first."));
+    cli_state.module = wait(js_global("WebAssembly").call1("compile", js_node_builtin("node:fs").call1("readFileSync", wasm).must())).permanent();
+    var inputs = js_array();
+    cli_add_input(inputs, "A/in.raw", cli_input(64, 48, 12, 0, 0));
+    cli_add_input(inputs, "A/part.raw", cli_input(64, 48, 5, 0, 1000));
+    cli_add_input(inputs, "A/sub/in.raw", cli_input(64, 48, 3, 0, 0));
+    cli_add_input(inputs, "B/in.raw", cli_input(64, 48, 2, 0, 0));
+    cli_add_input(inputs, "A/rgba.raw", cli_input(33, 17, 4, 4, 0));
+    cli_add_input(inputs, "A/nv12.raw", cli_input(33, 17, 4, 0, 0));
+    cli_add_input(inputs, "A/bgr.raw", cli_input(31, 9, 4, 3, 0));
+    cli_add_input(inputs, "A/big.raw", cli_input(320, 240, 3, 0, 0));
+    cli_state.inputs = inputs.permanent();
+}
+
+fn cli_sha256(data: JsValue): JsValue {
+    var hash = js_node_builtin("node:crypto").call1("createHash", js_literal("sha256")).call1("update", data).call1("digest", js_literal("hex"));
+    return hash.call2("slice", js_int(0), js_int(16));
+}
+
+// A text as the table keeps it: itself, or the start of its SHA-256 when it is longer than 160 characters.
+fn cli_text(text: JsValue): JsValue {
+    if text.length() <= 160 { return text; }
+    var prefix = js_literal("sha256:");
+    return prefix.call1("concat", cli_sha256(text));
+}
+
+// The files of a directory and its subdirectories, as "<prefix><relative path>" with forward slashes.
+fn cli_walk(directory: JsValue, prefix: JsValue, out: JsValue): void {
+    var fs = js_node_builtin("node:fs");
+    var path = js_node_builtin("node:path");
+    var names = fs.call1("readdirSync", directory).must();
+    for (var i: u32 = 0; i < names.length(); i++) {
+        var name = names.at(i);
+        var full = path.call2("join", directory, name);
+        var relative = prefix.call1("concat", name);
+        if fs.call1("statSync", full).call0("isDirectory").truthy() {
+            cli_walk(full, relative.call1("concat", js_literal("/")), out);
+        } else {
+            out.push(relative);
+        }
+    }
+}
+
+fn cli_case(t: Test*): void {
+    var c = &CliCases[t.context];
+    var fs = js_node_builtin("node:fs");
+    var path = js_node_builtin("node:path");
+    var json = js_global("JSON");
+    var root = fs.call1("mkdtempSync", path.call2("join", js_node_builtin("node:os").call0("tmpdir"), js_literal("hme-cli-"))).must();
+    var inputs = cli_state.inputs;
+    for (var i: u32 = 0; i < inputs.length(); i++) {
+        var file = path.call2("join", root, inputs.at(i).at(0));
+        fs.call2("mkdirSync", path.call1("dirname", file), js_parse("{ recursive: true }"));
+        fs.call2("writeFileSync", file, inputs.at(i).at(1)).must();
+    }
+    var preopens = json.call1("parse", js_text(c.preopens));
+    var mapped = js_object();
+    var guests = js_global("Object").call1("keys", preopens);
+    for (var i: u32 = 0; i < guests.length(); i++) {
+        var guest = guests.at(i);
+        mapped.set_key(guest, path.call2("join", root, preopens.get_key(guest)));
+    }
+    var arguments = js_array();
+    arguments.push(js_literal("cli.wasm"));
+    var given = json.call1("parse", js_text(c.args));
+    for (var i: u32 = 0; i < given.length(); i++) { arguments.push(given.at(i)); }
+    var out_path = path.call2("join", root, js_literal("stdout"));
+    var error_path = path.call2("join", root, js_literal("stderr"));
+    var out = fs.call2("openSync", out_path, js_literal("w")).must();
+    var error = fs.call2("openSync", error_path, js_literal("w")).must();
+    var options = js_object().with("version", js_literal("preview1")).with("args", arguments).with("env", js_object())
+        .with("preopens", mapped).with("returnOnExit", js_parse("true")).with("stdout", out).with("stderr", error);
+    var wasi = js_node_builtin("node:wasi").get("WASI").construct(&options, 1).must();
+    var instance = wait(js_global("WebAssembly").call2("instantiate", cli_state.module, wasi.call0("getImportObject")));
+    var status = wasi.call1("start", instance).must();
+    fs.call1("closeSync", out);
+    fs.call1("closeSync", error);
+    var stdout = fs.call2("readFileSync", out_path, js_literal("utf8")).must();
+    stdout = stdout.call2("replace", js_regex("\"(seconds|fps|msPerFrame|slowestMs)\":[^,}]*", "g"), js_literal("\"$1\":_"));
+    var stderr = fs.call2("readFileSync", error_path, js_literal("utf8")).must();
+    var names = js_new0("Set");
+    for (var i: u32 = 0; i < inputs.length(); i++) { names.call1("add", inputs.at(i).at(0)); }
+    var files = js_array();
+    var listing = js_array();
+    cli_walk(path.call2("join", root, js_literal("A")), js_literal("A/"), listing);
+    cli_walk(path.call2("join", root, js_literal("B")), js_literal("B/"), listing);
+    for (var i: u32 = 0; i < listing.length(); i++) {
+        var relative = listing.at(i);
+        if !names.call1("has", relative).truthy() {
+            var hash = cli_sha256(fs.call1("readFileSync", path.call2("join", root, relative)).must());
+            files.push(relative.call1("concat", js_literal("=")).call1("concat", hash));
+        }
+    }
+    fs.call2("rmSync", root, js_parse("{ recursive: true, force: true }"));
+    files.call0("sort");
+    var expected_files = js_text(c.files).call1("split", js_literal(" ")).call1("filter", js_global("Boolean")).call0("sort");
+    assert_equal(status, js_int(c.status), js_literal("exit status"));
+    assert_equal(cli_text(stderr), js_text(c.stderr), js_literal("standard error"));
+    assert_equal(cli_text(stdout), js_text(c.stdout), js_literal("standard output"));
+    assert_equal(files.call1("join", js_literal(" ")), expected_files.call1("join", js_literal(" ")), js_literal("files"));
+}
+
+// Why the cases are skipped (before Node 26: see the top), or null.
+fn cli_skipping(): u8* {
+    var version = js_global("process").get("versions").get("node").call1("split", js_literal("."));
+    if js_global("Number").invoke1(version.at(0)).number() >= 26.0 { return null; }
+    return "results of Node 26's WASI: Node 20 and 22 give 9 others, and Node 22.3 crashes";
+}
+
+fn register(): void {
+    var skipping = cli_skipping();
+    if skipping == null { before(cli_prepare, 0); }
+    for (var i: usize = 0; i < countof(CliCases); i++) {
+        test_options(CliCases[i].name, skipping, 0.0, cli_case, i);
+    }
+}
+
+export fn test_main(host: u32): u32 {
+    return run_test_file(host, register);
+}

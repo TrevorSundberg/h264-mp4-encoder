@@ -1,0 +1,77 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The shaders of the WebGL2 converter (webgl.tower), emitted as GLSL ES 3.00 by
+// `tower src/browser/webgl_shader.tower --project-root . --emit glsl-module -o src/generated/webgl_shader.tower`.
+// A fragment shader serves as a compute shader: each pixel of the output holds four bytes of the
+// frame. The color arithmetic is src/color/yuv.tower, which the CPU conversion (src/color/color.tower)
+// uses too, and the same functions run on the CPU, where the tests compare them with that conversion.
+//
+// The size, the flip, the blending and the matrix are overrides, which webgl.tower sets with #define per program.
+import tower;
+import library.float_vectors;
+import library.vector_lanes;
+import library.graphics.shader_modules;
+import .color.yuv;
+
+// ----- Vertex shader: one triangle that covers everything.
+
+[vertex] fn cover(input: VertexInput): vec(f32, 4) {
+    return {input.vertex_index == 1 ? 3.0 : -1.0, input.vertex_index == 2 ? 3.0 : -1.0, 0.0, 1.0};
+}
+
+// ----- Fragment shader
+
+// The picture, copied into the texture of unit 0.
+[texture(0, 0)] var image: Texture2D;
+
+[override] var WIDTH: i32;
+[override] var HEIGHT: i32;
+// Matrix of src/module/hme.tower.
+[override] var MATRIX: u32;
+// Whether the lowest row comes first.
+[override] var UPSIDE_DOWN: bool;
+// Whether transparent parts still have to be blended with black.
+[override] var TRANSPARENT: bool;
+
+// The color at (x, y) of the picture, from the top, in whole numbers from 0 to 255.
+// Past the end of the picture, the last column or row counts twice, where the picture has an odd size. With an even
+// size, only the padding of a row lies past the end, which is never kept, whatever it reads. As min(), ANGLE compiles
+// the program some 5 ms faster than with the case distinction.
+fn rgb(x: i32, y: i32): vec(i32, 3) {
+    var row = min(i32, y, HEIGHT - 1);
+    if UPSIDE_DOWN { row = HEIGHT - 1 - row; }
+    var color = convert_lanes(vec(i32, 4), texture_load(&image, min(i32, x, WIDTH - 1), row, 0) * 255.0 + 0.5);
+    if TRANSPARENT { return (color.rgb * color.a + 127) / 255; }
+    return color.rgb;
+}
+
+fn luma(x: i32, y: i32): i32 { return luma_of(rgb(x, y), color_rows(MATRIX).y); }
+
+// Of the 2x2 block at (x, y).
+fn chroma(x: i32, y: i32, row: vec(i32, 3)): i32 {
+    return chroma_of(rgb(x, y) + rgb(x + 1, y) + rgb(x, y + 1) + rgb(x + 1, y + 1), row);
+}
+
+// Each pixel of the output holds four bytes of the frame, laid out as stride_of says. Below the luma,
+// one row holds two rows of chroma: stride_of(WIDTH) / 8 pixels of each.
+[fragment] fn convert_rows(input: FragmentInput): vec(u32, 4) {
+    var x = convert(i32, input.position.x);
+    var y = convert(i32, input.position.y);
+    if y < HEIGHT {
+        x *= 4;
+        return {bits(u32, luma(x, y)), bits(u32, luma(x + 1, y)), bits(u32, luma(x + 2, y)), bits(u32, luma(x + 3, y))};
+    }
+    var half_stride = (WIDTH + 7) >> 3;   // stride_of(WIDTH) / 8, shifted as these are never negative
+    var chroma_rows = (HEIGHT + 1) >> 1;  // chroma_rows_of(HEIGHT)
+    y = (y - HEIGHT) * 2;
+    if x >= half_stride {
+        x -= half_stride;
+        y++;
+    }
+    var is_v = y >= chroma_rows;
+    var rows = color_rows(MATRIX);
+    var row = is_v ? rows.v : rows.u;
+    x *= 8;
+    y = (is_v ? y - chroma_rows : y) * 2;
+    return {bits(u32, chroma(x, y, row)), bits(u32, chroma(x + 2, y, row)), bits(u32, chroma(x + 4, y, row)), bits(u32, chroma(x + 6, y, row))};
+}

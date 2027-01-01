@@ -1,0 +1,85 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Linux and macOS use 64-bit POSIX interfaces with file descriptors.
+import tower;
+import library.bytes;
+import library.bytes_types;
+import library.vector;
+import library.libc;
+import system;
+import library.build_text;
+
+extern fn read(fd: i32, data: u8*, length: usize): i64;
+extern fn write(fd: i32, data: u8*, length: usize): i64;
+extern fn close(fd: i32): i32;
+extern fn rmdir(path: u8*): i32;
+extern fn unlink(path: u8*): i32;
+extern fn rename(from: u8*, to: u8*): i32;
+extern fn closedir(directory: void*): i32;
+extern fn clock_gettime(clock: i32, time: i64*): i32;
+
+extern fn posix_errno(): i32*;
+
+var Interrupted: i32 = 4;            // EINTR
+var Exists: i32 = 17;                // EEXIST
+var Missing: i32 = 2;                // ENOENT
+
+fn system_error(): i32 { return *posix_errno(); }
+
+export fn platform_file_read(file: i64, data: u8*, length: usize): i64 {
+    loop {
+        var count = read(convert(i32, file), data, length);
+        if count < 0 && system_error() == Interrupted { continue; }
+        return count;
+    }
+}
+
+export fn platform_file_write(file: i64, data: u8*, length: usize): i64 {
+    loop {
+        var count = write(convert(i32, file), data, length);
+        if count < 0 && system_error() == Interrupted { continue; }
+        return count;
+    }
+}
+
+export fn platform_file_close(file: i64): bool { return close(convert(i32, file)) == 0; }
+
+fn posix_status(status: FileStatus*, mode: u32, size: u64): void {
+    var kind = mode & 61440;
+    if kind == 32768 { status.kind = FileKind.File; }
+    else if kind == 16384 { status.kind = FileKind.Directory; }
+    else if kind == 40960 { status.kind = FileKind.Link; }
+    else { status.kind = FileKind.Other; }
+    status.size = size;
+}
+
+export fn platform_directory_remove(path: u8*): bool { return rmdir(path) == 0; }
+export fn platform_file_remove(path: u8*): bool { return unlink(path) == 0; }
+export fn platform_replace(from: u8*, to: u8*): bool { return rename(from, to) == 0; }
+
+fn posix_names(path: u8*, names: vector(u8*)*, open_directory: function(void*, u8*),
+    read_entry: function(void*, void*), name_offset: usize): bool {
+    var directory = open_directory(path);
+    if directory == null { return false; }
+    defer closedir(directory);
+    loop {
+        *posix_errno() = 0;
+        var entry = read_entry(directory);
+        if entry == null { return system_error() == 0; }
+        var name = bits(u8*, entry) + name_offset;
+        if strcmp(name, ".") == 0 || strcmp(name, "..") == 0 { continue; }
+        var copy: ByteBuffer = default;
+        if !bytes_assign_text(&copy, name, strlen(name)) || !vector_push(names, copy.data) { out_of_memory(); }
+    }
+}
+
+export fn platform_environment(name: u8*): u8* { return getenv(name); }
+
+export fn platform_milliseconds(): i64 {
+    var time: i64[2] = {0, 0};
+    var monotonic: i32 = strcmp(platform_name(), "macos") == 0 ? 6 : 1;
+    clock_gettime(monotonic, &time[0]);
+    return time[0] * 1000 + time[1] / 1000000;
+}
+
+export fn platform_standard_output(): i64 { return 1; }

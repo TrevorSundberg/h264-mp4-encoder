@@ -1,0 +1,298 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The parts of the backend "webgpu" that need no graphics card: the sizes and passes of src/webgpu/sizes.tower and
+// passes.tower, and the rate control of src/webgpu/rate.tower.
+import tower;
+import library.js;
+import library.js_async;
+import library.float_vectors;
+import library.graphics.shader_module_info;
+import library.float_math;
+import ..src.webgpu.sizes;
+import ..src.webgpu.passes;
+import ..src.webgpu.rate;
+import library.js.testing;
+import library.js.assertions;
+import library.js.values;
+import .support.package;
+
+// How a simulation's frames come out: complexity(i) is the bits of frame i at a quantizer of 26.
+enum Complexity: u8 { Constant, Sine, Switch, Pulses, Cycle }
+struct Simulation {
+    kbps: f64;
+    // A target that changes: 2000 before frame 160, 8000 after (when set).
+    kbps_switch: bool;
+    complexity: Complexity;
+    value: f64;
+    other: f64;
+    frames: u32;
+    frame_rate: f64;
+    group: u32;
+    delay: u32;
+    early: bool;
+    steps: f64;
+}
+
+fn simulation(kbps: f64, complexity: Complexity, value: f64): Simulation {
+    return {kbps: kbps, kbps_switch: false, complexity: complexity, value: value, other: 0.0, frames: 300, frame_rate: 30.0, group: 20,
+        delay: 3, early: false, steps: 6.0};
+}
+
+fn complexity_of(s: Simulation*, i: u32): f64 {
+    if s.complexity == Complexity.Constant { return s.value; }
+    if s.complexity == Complexity.Sine {
+        // 100000 * (1 + Math.sin(i * 0.8) / 4)
+        var sine = js_global("Math").call1("sin", js_number(convert(f64, i) * 0.8)).number();
+        return s.value * (1.0 + sine / 4.0);
+    }
+    if s.complexity == Complexity.Switch { return i < 150 ? s.value : s.other; }
+    // 60000 + (i % 7) * 9000
+    if s.complexity == Complexity.Cycle { return 60000.0 + convert(f64, i % 7) * 9000.0; }
+    // i % 50 < 25 ? 1000 : 1e6
+    return i % 50 < 25 ? s.value : s.other;
+}
+
+// { quantizers, sizes } of a stand-in for the encoder, whose frames take complexity(i) bits at a quantizer of 26
+// and arrive `delay` frames later.
+struct Simulated { quantizers: JsValue; sizes: f64*; frames: u32; frame_rate: f64; }
+
+fn simulate(s: Simulation): Simulated {
+    var control = rate_control_create(1920.0 * 1080.0, s.group, s.delay);
+    if control == null { assert_fail(js_literal("no memory for the rate control")); }
+    defer rate_control_free(control);
+    var quantizers = js_array();
+    var sizes = alloc(f64, convert(usize, s.frames) + 1);
+    var reported: u32 = 0;
+    var math = js_global("Math");
+    for (var i: u32 = 0; i < s.frames; i++) {
+        var is_key = s.group != 0 ? i % s.group == 0 : i == 0;
+        var kbps = s.kbps_switch ? (i < 160 ? 2000.0 : 8000.0) : s.kbps;
+        var quantizer = rate_control_next(control, is_key, kbps, s.frame_rate);
+        quantizers.push(js_int(quantizer));
+        var reduced = convert(f64, quantizer) - (is_key ? convert(f64, KEY_OFFSET) : 0.0);
+        var used = reduced > 10.0 ? reduced : 10.0;
+        // Math.round(complexity(i) * (isKey ? 6 : 1) * 2 ** ((26 - used) / steps))
+        var power = math.call2("pow", js_int(2), js_number((26.0 - used) / s.steps)).number();
+        sizes[i] = js_round(complexity_of(&s, i) * (is_key ? 6.0 : 1.0) * power);
+        while convert(i64, reported) < convert(i64, i + 1) - (s.early ? 0 : convert(i64, s.delay)) {
+            rate_control_done(control, sizes[reported]);
+            reported++;
+        }
+    }
+    return {quantizers: quantizers, sizes: sizes, frames: s.frames, frame_rate: s.frame_rate};
+}
+
+// (sizes.slice(from, to).reduce((sum, size) => sum + size, 0) / (to - from)) * frameRate / 1000
+fn rate(result: Simulated*, from: u32, to: u32): f64 {
+    var sum = 0.0;
+    for (var i = from; i < to; i++) { sum += result.sizes[i]; }
+    return (sum / convert(f64, to - from)) * result.frame_rate / 1000.0;
+}
+fn rate_all(result: Simulated*): f64 { return rate(result, 0, result.frames); }
+
+fn max_of(values: JsValue, from: u32): f64 {
+    var best = -1.0 / 0.0;
+    var count = values.length();
+    for (var i = from; i < count; i++) {
+        var value = values.at(i).number();
+        if value > best { best = value; }
+    }
+    return best;
+}
+fn min_of(values: JsValue, from: u32): f64 {
+    var best = 1.0 / 0.0;
+    var count = values.length();
+    for (var i = from; i < count; i++) {
+        var value = values.at(i).number();
+        if value < best { best = value; }
+    }
+    return best;
+}
+
+fn bitrate_met(t: Test*): void {
+    var bit_values: f64[3] = {5000.0, 50000.0, 400000.0};
+    var groups: u32[4] = {0, 5, 20, 100};
+    for (var b = 0; b < 3; b++) {
+        for (var g = 0; g < 4; g++) {
+            var s = simulation(6000.0, Complexity.Constant, bit_values[b]);
+            s.group = groups[g];
+            var result = simulate(s);
+            defer free(result.sizes);
+            var achieved = rate_all(&result);
+            var all_above = true;
+            var count = result.quantizers.length();
+            for (var i: u32 = 0; i < count; i++) {
+                if !(result.quantizers.at(i).number() > 10.0) { all_above = false; }
+            }
+            if all_above {
+                assert_ok_with(f64_abs(achieved / 6000.0 - 1.0) < 0.05,
+                    fmt("{} bits, group {}: {} kbps").n(bit_values[b]).u(groups[g]).fixed(achieved, 0).js());
+            } else {
+                assert_ok(achieved < 6300.0, "rate() < 6300");
+            }
+        }
+    }
+}
+
+fn noise_steady(t: Test*): void {
+    var steps: f64[3] = {2.0, 3.0, 4.0};
+    for (var k = 0; k < 3; k++) {
+        var s = simulation(6000.0, Complexity.Sine, 100000.0);
+        s.steps = steps[k];
+        var result = simulate(s);
+        defer free(result.sizes);
+        var achieved = rate(&result, 100, result.frames);
+        assert_ok_with(f64_abs(achieved / 6000.0 - 1.0) < 0.05, fmt("{} steps: {} kbps").n(steps[k]).fixed(achieved, 0).js());
+        var settled = result.quantizers.call1("slice", js_int(100));
+        assert_ok_with(max_of(settled, 0) - min_of(settled, 0) <= 4.0,
+            fmt("{} steps: {}").n(steps[k]).v(settled.call1("join", js_literal(" "))).js());
+    }
+}
+
+fn new_target(t: Test*): void {
+    var s = simulation(0.0, Complexity.Constant, 100000.0);
+    s.kbps_switch = true;
+    s.frames = 320;
+    var result = simulate(s);
+    defer free(result.sizes);
+    var achieved = rate(&result, 180, result.frames);
+    assert_ok_with(f64_abs(achieved / 8000.0 - 1.0) < 0.05, fmt("{} kbps").n(achieved).js());
+}
+
+fn sudden_change(t: Test*): void {
+    var simple = 20000.0;
+    var complex = 300000.0;
+    var steady_result = simulate(simulation(4000.0, Complexity.Constant, complex));
+    defer free(steady_result.sizes);
+    var steady = steady_result.quantizers.call1("at", js_int(-1)).number();
+    var s = simulation(4000.0, Complexity.Switch, simple);
+    s.other = complex;
+    s.frames = 480;
+    var result = simulate(s);
+    defer free(result.sizes);
+    var achieved = rate_all(&result);
+    assert_ok_with(f64_abs(achieved / 4000.0 - 1.0) < 0.05, fmt("{} kbps").n(achieved).js());
+    var first_second = rate(&result, 150, 180);
+    assert_ok_with(first_second < 10000.0, fmt("{} kbps in the first second").n(first_second).js());
+    var highest = max_of(result.quantizers, 0);
+    assert_ok_with(highest <= steady + 8.0, fmt("{} instead of {}").n(highest).n(steady).js());
+}
+
+fn quality_limits(t: Test*): void {
+    var kinds: Complexity[3] = {Complexity.Constant, Complexity.Constant, Complexity.Pulses};
+    var values: f64[3] = {1.0, 1e9, 1000.0};
+    for (var k = 0; k < 3; k++) {
+        var s = simulation(3000.0, kinds[k], values[k]);
+        s.other = 1000000.0;
+        var result = simulate(s);
+        defer free(result.sizes);
+        var count = result.quantizers.length();
+        for (var i: u32 = 0; i < count; i++) {
+            var quantizer = result.quantizers.at(i);
+            var value = quantizer.number();
+            var integer = js_global("Number").call1("isInteger", quantizer).truthy();
+            assert_ok(integer && value >= 10.0 && value <= 51.0, "Number.isInteger(quantizer) && quantizer >= 10 && quantizer <= 51");
+            if i > 0 { assert_ok(value - result.quantizers.at(i - 1).number() >= -3.0, "quantizer - quantizers[i - 1] >= -3"); }
+        }
+    }
+}
+
+fn early_sizes(t: Test*): void {
+    var s = simulation(5000.0, Complexity.Cycle, 0.0);
+    var early = s;
+    early.early = true;
+    var early_result = simulate(early);
+    defer free(early_result.sizes);
+    var late_result = simulate(s);
+    defer free(late_result.sizes);
+    assert_deep_equal(early_result.quantizers, late_result.quantizers, js_undefined());
+}
+
+var SizeCount: usize = 9;
+var GroupSizes: u32[18] = {1, 1, 2, 2, 8176, 2, 2, 8176, 8175, 1, 1, 8175, 3840, 2160, 7680, 4320, 4320, 7680};
+
+fn workgroups(t: Test*): void {
+    for (var s: usize = 0; s < SizeCount; s++) {
+        var width = GroupSizes[s * 2];
+        var height = GroupSizes[s * 2 + 1];
+        for (var i: usize = 0; i < pass_count(); i++) {
+            if !pass_used(i, width, height) { continue; }
+            var groups = pass_groups(i, width, height);
+            var lanes: u32[2] = {groups.x, groups.y};
+            for (var l = 0; l < 2; l++) {
+                var count = lanes[l];
+                assert_ok_with(count >= 1 && count <= 65535, fmt("{} at {}x{}: {}").s(pass_name(i)).u(width).u(height).u(count).js());
+            }
+        }
+    }
+}
+
+// sizesOf(width, height) as an object, so that a difference shows in the message.
+fn sizes_object(width: u32, height: u32): JsValue {
+    var sizes = sizes_of(width, height);
+    var b = sizes.buffers;
+    var buffers = js_object().with("picture", js_usize(b.picture)).with("recon", js_usize(b.recon)).with("reference", js_usize(b.reference))
+        .with("low", js_usize(b.low)).with("levels", js_usize(b.levels)).with("blocks", js_usize(b.blocks)).with("motion", js_usize(b.motion))
+        .with("search", js_usize(b.search)).with("costs", js_usize(b.costs)).with("todo", js_usize(b.todo)).with("moving", js_usize(b.moving))
+        .with("prints", js_usize(b.prints)).with("bits", js_usize(b.bits));
+    return js_object().with("columns", js_usize(sizes.columns)).with("rows", js_usize(sizes.rows))
+        .with("headerBits", js_usize(sizes.header_bits)).with("buffers", buffers);
+}
+
+// A pass as an object: its workgroups, the names of its buffers, and its pipeline constants (by name),
+// leaving out those named in `except` (a JS array).
+fn pass_object(i: usize, width: u32, height: u32, except: JsValue): JsValue {
+    var groups = pass_groups(i, width, height);
+    var module = pass_module(i);
+    var bindings = js_array();
+    for (var k: usize = 0; k < module.binding_count; k++) { bindings.push(js_text(binding_buffer_name(pass_binding(i, k).binding))); }
+    var values = alloc(f64, module.override_count + 1);
+    defer free(values);
+    var count = pass_constants(i, width, height, 1, values);
+    assert_equal_int(convert(i64, count), convert(i64, module.override_count), fmt("{}: every constant has a value").s(pass_name(i)).js());
+    var constants = js_object();
+    for (var k: usize = 0; k < count; k++) {
+        var name = js_text(pass_constant_name(i, k));
+        if !js_includes(except, name) { constants.set_key(name, js_number(values[k])); }
+    }
+    return js_object().with("groups", js_array2(js_usize(groups.x), js_usize(groups.y))).with("bindings", bindings).with("constants", constants);
+}
+
+var OddSizes: u32[10] = {1, 1, 17, 33, 15, 64, 64, 17, 1919, 1079};
+
+fn odd_sizes(t: Test*): void {
+    // The constants that hold the size of the picture, in the passes that read it.
+    var readers_only = js_parse('["LAST_X", "LAST_Y"]');
+    for (var s: usize = 0; s < 5; s++) {
+        var width = OddSizes[s * 2];
+        var height = OddSizes[s * 2 + 1];
+        var even_width = width + width % 2;
+        var even_height = height + height % 2;
+        assert_deep_equal(sizes_object(width, height), sizes_object(even_width, even_height), js_undefined());
+        for (var i: usize = 0; i < pass_count(); i++) {
+            if !pass_used(i, width, height) { continue; }
+            var name = pass_name(i);
+            var pass = pass_object(i, width, height, js_array());
+            var is_reader = js_includes(pass.get("bindings"), js_literal("texture"));
+            assert_equal(js_bool(is_reader), js_bool(name == "convert" || name == "swapped"), js_undefined());
+            var message = fmt("{} at {}x{}").s(name).u(width).u(height).js();
+            if !pass_used(i, even_width, even_height) { assert_fail(fmt("{}: the even size has no such pass").v(message).js()); }
+            var except = is_reader ? readers_only : js_array();
+            assert_deep_equal(pass_object(i, width, height, except), pass_object(i, even_width, even_height, except), message);
+        }
+    }
+}
+
+fn register(): void {
+    package_open();
+    test("the bitrate is met for simple and complex videos, with and without key frames", bitrate_met, 0);
+    test("noise, whose size depends far more on the quantizer, does not make the quality swing", noise_steady, 0);
+    test("a new target counts at once", new_target, 0);
+    test("a sudden change of the content is made up for, without ruining the quality", sudden_change, 0);
+    test("the quality returns slowly, and stays within the limits", quality_limits, 0);
+    test("sizes that arrive early change nothing, so the file does not depend on the speed of the GPU", early_sizes, 0);
+    test("no size up to 8K needs more workgroups than WebGPU allows", workgroups, 0);
+    test("an odd size differs from the even one only in how RGB is read", odd_sizes, 0);
+}
+
+export fn test_main(host: u32): u32 { return run_test_file(host, register); }

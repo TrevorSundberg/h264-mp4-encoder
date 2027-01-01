@@ -1,0 +1,80 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The browser app used by all bundler tests. The two factories come from
+// the bundle under test. The driver loads this module separately.
+import tower;
+import library.js;
+import library.js_await;
+import library.js.values;
+
+struct App {
+    api: JsValue;
+    canvas: JsValue;
+    context: JsValue;
+}
+
+fn draw(app: App*, i: i32): void {
+    var ctx = app.context;
+    var background: JsValue[4] = {js_int(0), js_int(0), js_int(320), js_int(180)};
+    var box: JsValue[4] = {js_int(i * 9), js_int(i * 5), js_int(60), js_int(40)};
+    ctx.set("fillStyle", js_literal("#123456"));
+    ctx.call("fillRect", &background[0], 4).must();
+    ctx.set("fillStyle", js_literal("#E43E3E"));
+    ctx.call("fillRect", &box[0], 4).must();
+}
+
+async fn encode_worker(app: App*, options: JsValue): JsValue {
+    var encoder = await app.api.get("createH264MP4WorkerEncoder").invoke1(options);
+    if encoder.failed() { return encoder; }
+    defer encoder.call0("delete");
+    for (var i: i32 = 0; i < 25; i++) {
+        draw(app, i);
+        var added = await encoder.call1("addFrame", app.canvas);
+        if added.failed() { return added; }
+    }
+    return await encoder.call0("finalize");
+}
+
+async fn run_app(api: JsValue): JsValue {
+    var canvas = js_global("document").call1("createElement", js_literal("canvas")).must();
+    canvas.set("width", js_int(320));
+    canvas.set("height", js_int(180));
+    var ctx = canvas.call2("getContext", js_literal("2d"), js_parse('{willReadFrequently: true}')).must();
+    // The caller lends its API handle only until app_main returns. The
+    // struct stays live across the first await and owns a scoped duplicate.
+    var app: App = {api: api.dup(), canvas: canvas, context: ctx};
+    var encoder = (await api.get("createH264MP4Encoder").invoke0()).must();
+    js_global("Object").call2("assign", encoder, js_parse('{width: 320, height: 180, groupOfPictures: 5}')).must();
+    encoder.call0("initialize").must();
+    for (var i: i32 = 0; i < 25; i++) {
+        draw(&app, i);
+        encoder.call1("addFrameCanvas", canvas).must();
+    }
+    var sync = encoder.call0("finalize").must();
+    encoder.call0("delete").must();
+    var options = js_parse('{width: 320, height: 180, groupOfPictures: 5, workers: 2}');
+    var parallel = (await encode_worker(&app, options)).must();
+    var same = sync.length() == parallel.length();
+    for (var i: u32 = 0; same && i < sync.length(); i++) {
+        same = sync.at(i).same(parallel.at(i));
+    }
+    var result = js_object().with("sync", sync.get("length")).with("worker", parallel.get("length")).with("same", js_bool(same));
+    var gpu = js_global("navigator").get("gpu");
+    if gpu.truthy() {
+        var adapter = (await gpu.call0("requestAdapter")).must();
+        if adapter.truthy() {
+            var gpu_options = js_parse('{width: 320, height: 180, backend: "webgpu"}');
+            var encoded = await encode_worker(&app, gpu_options);
+            if encoded.failed() {
+                result.set("shaders", js_exception().get("message"));
+            } else {
+                result.set("shaders", encoded.get("length"));
+            }
+        }
+    }
+    return result;
+}
+
+export fn app_main(api: u32): u32 {
+    return run_app(js_value(api)).handle;
+}

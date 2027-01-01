@@ -1,0 +1,380 @@
+// Motion vectors: their arithmetic, the median predictor of the standard, and the helpers about the current
+// macroblock that the stages share (search, intra and inter decisions, writing, deblocking).
+//
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md). Based on minih264, see THIRD_PARTY_LICENSES.md.
+import tower;
+import types;
+import library.c_integers;
+
+// Costs
+
+// A cost in bits times a lambda in Q4
+fn mul_lambda(x: i32, lambda: i32): i32 {
+    return x * lambda >> 4;
+}
+
+// Size of an unsigned Exp-Golomb code
+fn bitsize_ue(v: i32): i32 {
+    return 2 * (32 - convert(i32, clz32(bits(u32, v + 1)))) - 1;
+}
+
+// Size of a signed Exp-Golomb code
+fn bits_se(v: i32): i32 {
+    // The same value as bitsize_ue of the mapped code, without the mapping
+    var a = bits(u32, v < 0 ? -v : v);
+    return 63 - 2 * convert(i32, clz32(2 * a + 1));
+}
+
+// Arithmetic of motion vectors
+
+// Keeps the low 16 bits of each component
+fn point(x: i32, y: i32): Point {
+    return {x: wrap_i16(x), y: wrap_i16(y)};
+}
+
+// Hot paths move points packed: one 32-bit load or store, and a choice between two points is one select. A copy of the
+// struct is two 16-bit loads and stores.
+fn point_get(p: Point*): u32 {
+    return *bits(u32*, p);
+}
+
+fn point_set(p: Point*, value: u32): void {
+    *bits(u32*, p) = value;
+}
+
+// The components of a packed point, sign-extended
+fn point_x(packed: u32): i32 {
+    return convert(i32, bits(i16, convert(u16, packed & 0xFFFF)));
+}
+
+fn point_y(packed: u32): i32 {
+    return convert(i32, bits(i16, convert(u16, packed >> 16)));
+}
+
+// point(x, y), packed
+fn point_u32(x: i32, y: i32): u32 {
+    return (convert(u32, wrap_u16(y)) << 16) | convert(u32, wrap_u16(x));
+}
+
+// Compares the packed points: one comparison
+fn mv_equal(p0: Point, p1: Point): bool {
+    return Point_u32(p0) == Point_u32(p1);
+}
+
+// Whether a component of the two vectors differs by more than 3
+fn mv_differs3(p0: Point, p1: Point): bool {
+    return abs(convert(i32, p0.x) - p1.x) > 3 || abs(convert(i32, p0.y) - p1.y) > 3;
+}
+
+// Each component wraps at 16 bits
+fn mv_add(a: Point, b: Point): Point {
+    return {x: a.x + b.x, y: a.y + b.y};
+}
+
+fn mv_sub(a: Point, b: Point): Point {
+    return {x: a.x - b.x, y: a.y - b.y};
+}
+
+fn mv_clip(p: Point*, range: Rectangle*): void {
+    p.x = max(p.x, range.tl.x);
+    p.x = min(p.x, range.br.x);
+    p.y = max(p.y, range.tl.y);
+    p.y = min(p.y, range.br.y);
+}
+
+fn mv_in_rect(p: Point, r: Rectangle*): bool {
+    return p.y >= r.tl.y && p.y <= r.br.y && p.x >= r.tl.x && p.x <= r.br.x;
+}
+
+fn mv_round_qpel(p: Point): Point {
+    return point((convert(i32, p.x) + 1) & ~3, (convert(i32, p.y) + 1) & ~3);
+}
+
+// The current macroblock
+
+// Input luma of the current macroblock
+fn mb_input_luma(enc: Encoder*): Pixel* {
+    return enc.inp.yuv[0] + (enc.mb.x + enc.mb.y * enc.inp.stride[0]) * 16;
+}
+
+// Input chroma of the current macroblock
+fn mb_input_chroma(enc: Encoder*, uv: i32): Pixel* {
+    return enc.inp.yuv[uv] + (enc.mb.x + enc.mb.y * enc.inp.stride[uv]) * 8;
+}
+
+// The position that a vector of the current macroblock points to
+fn mb_abs_mv(enc: Encoder*, mv: Point): Point {
+    return mv_add(mv, point(enc.mb.x * 64, enc.mb.y * 64));
+}
+
+// Copies the part of a macroblock that is inside the picture, and extends it to a square of d_stride pixels.
+// w and h are at least 1.
+fn pix_copy_cropped_mb(d: Pixel*, d_stride: i32, s: Pixel*, s_stride: i32, w: i32, h: i32): void {
+    var nbottom = d_stride - h;
+    var dst = d;
+    var src = s;
+    for (var y = 0; y < h; y++) {
+        var last: Pixel = 0;
+        for (var x = 0; x < w; x++) {
+            last = src[x];
+            dst[x] = last;
+        }
+        for (var x = w; x < d_stride; x++) {
+            dst[x] = last;    // extend row
+        }
+        src += s_stride;
+        dst += d_stride;
+    }
+    var row = dst - d_stride;
+    for (var y = 0; y < nbottom; y++) {
+        copy(dst, row, convert(usize, d_stride));  // extend columns
+        dst += d_stride;
+    }
+}
+
+// Median predictor
+
+// Which neighbors of the current macroblock are available
+fn mb_avail_flag(enc: Encoder*): i32 {
+    var nmb = enc.mb.num;
+    var flag = nmb >= enc.slice.start_mb_num + enc.frame.nmbx ? AVAIL_T : 0;
+    if nmb >= enc.slice.start_mb_num + enc.frame.nmbx - 1 && enc.mb.x != enc.frame.nmbx - 1 {
+        flag += AVAIL_TR;
+    }
+    if nmb != enc.slice.start_mb_num && enc.mb.x != 0 {
+        flag += AVAIL_L;
+    }
+    if nmb > enc.slice.start_mb_num + enc.frame.nmbx && enc.mb.x != 0 {
+        flag += AVAIL_TL;
+    }
+    return flag;
+}
+
+// Median of three numbers
+fn me_median_of_3(a: i32, b: i32, c: i32): i32 {
+    return max(min(max(a, b), c), min(a, b));
+}
+
+// Saves the state of the predictor
+fn me_mv_medianpredictor_save_ctx(enc: Encoder*, ctx: Point*): void {
+    var mv_pred = enc.mv_pred;  // read once: the copies cannot change it
+    var mvtop = mv_pred + 8 + enc.mb.x * 4;
+    for (var i = 0; i < 4; i++) {
+        point_set(&ctx[3 * i], point_get(&mv_pred[i]));
+        point_set(&ctx[3 * i + 1], point_get(&mv_pred[4 + i]));
+        point_set(&ctx[3 * i + 2], point_get(&mvtop[i]));
+    }
+}
+
+// Restores the state of the predictor
+fn me_mv_medianpredictor_restore_ctx(enc: Encoder*, ctx: Point*): void {
+    var mv_pred = enc.mv_pred;  // read once, as in save_ctx
+    var mvtop = mv_pred + 8 + enc.mb.x * 4;
+    for (var i = 0; i < 4; i++) {
+        point_set(&mv_pred[i], point_get(&ctx[3 * i]));
+        point_set(&mv_pred[4 + i], point_get(&ctx[3 * i + 1]));
+        point_set(&mvtop[i], point_get(&ctx[3 * i + 2]));
+    }
+}
+
+// Puts a motion vector into the matrix of the deblocking filter, for a rectangle of 4x4 blocks.
+// x, y, w and h are in blocks, in the range [0,4].
+fn me_mv_dfmatrix_put(dfmv: Point*, x: i32, y: i32, w: i32, h: i32, mv: Point): void {
+    var packed = Point_u32(mv);
+    var row = dfmv + y * 5 + x + 5;   // 5x5 matrix without the top left cell
+    for (var j = 0; j < h; j++) {
+        for (var i = 0; i < w; i++) {
+            point_set(&row[i], packed);
+        }
+        row += 5;
+    }
+}
+
+// Records the motion vector of a rectangle of 4x4 blocks for the prediction of the next ones
+fn me_mv_medianpredictor_put(enc: Encoder*, x: i32, y: i32, w: i32, h: i32, mv: Point): void {
+    var mv_pred = enc.mv_pred;  // read once: the stores cannot change it
+    var packed = Point_u32(mv);
+    var mvtop = mv_pred + 8 + enc.mb.x * 4;
+    point_set(&mv_pred[4 + y], point_get(&mvtop[x + w - 1])); // top-left corner = top-right corner
+    for (var i = 1; i < h; i++) {
+        point_set(&mv_pred[4 + y + i], packed);     // top-left corner(s) for next row(s) = this
+    }
+    for (var i = 0; i < h; i++) {
+        point_set(&mv_pred[y + i], packed);         // left = this
+    }
+    for (var i = 0; i < w; i++) {
+        point_set(&mvtop[x + i], packed);           // top = this
+    }
+}
+
+// Predicts the vector of a partition, as defined in the standard
+fn me_mv_medianpredictor_get(enc: Encoder*, xy: Point, wh: Point): Point {
+    return point_from_u32(me_mv_medianpredictor_get_u32(enc, Point_u32(xy), Point_u32(wh)));
+}
+
+// The same with packed points: arguments, result and every choice are single 32-bit values
+fn me_mv_medianpredictor_get_u32(enc: Encoder*, xy: u32, wh: u32): u32 {
+    var x = point_x(xy) >> 2;
+    var y = point_y(xy) >> 2;
+    var w = point_x(wh) >> 2;
+    var h = point_y(wh) >> 2;
+    var mvPredType = MVPRED_MEDIAN;
+    var ret: u32 = 0;
+    var mv_pred = enc.mv_pred;
+    var mvtop = mv_pred + 8 + enc.mb.x * 4;
+    var flag = enc.mb.avail;
+    var na = bits(u32, MV_NA);
+
+    var a = point_get(&mv_pred[y]);
+    var b = point_get(&mvtop[x]);
+    var c = point_get(&mvtop[x + w]);
+    var d = point_get(&mv_pred[4 + y]);
+
+    if x == 0 {
+        if (flag & AVAIL_L) == 0 {
+            a = na;
+        }
+        if (flag & AVAIL_TL) == 0 {
+            d = na;
+        }
+    }
+    if y == 0 {
+        if (flag & AVAIL_T) == 0 {
+            b = na;
+            if x + w < 4 {
+                c = na;
+            }
+            if x > 0 {
+                d = na;
+            }
+        }
+        if (flag & AVAIL_TL) == 0 && x == 0 {
+            d = na;
+        }
+        if (flag & AVAIL_TR) == 0 && x + w == 4 {
+            c = na;
+        }
+    }
+
+    if x + w == 4 && ((flag & AVAIL_TR) == 0 || y != 0) {
+        c = d;
+    }
+
+    if a != na && b == na && c == na {
+        mvPredType = MVPRED_L;
+    } else if a == na && b != na && c == na {
+        mvPredType = MVPRED_U;
+    } else if a == na && b == na && c != na {
+        mvPredType = MVPRED_UR;
+    }
+
+    // Directional predictions
+    if w == 2 && h == 4 {
+        if x == 0 {
+            if a != na {
+                mvPredType = MVPRED_L;
+            }
+        } else {
+            if c != na {
+                mvPredType = MVPRED_UR;
+            }
+        }
+    } else if w == 4 && h == 2 {
+        if y == 0 {
+            if b != na {
+                mvPredType = MVPRED_U;
+            }
+        } else {
+            if a != na {
+                mvPredType = MVPRED_L;
+            }
+        }
+    }
+
+    if mvPredType == MVPRED_L {
+        if a != na {
+            ret = a;
+        }
+    } else if mvPredType == MVPRED_U {
+        if b != na {
+            ret = b;
+        }
+    } else if mvPredType == MVPRED_UR {
+        if c != na {
+            ret = c;
+        }
+    } else {
+        // MVPRED_MEDIAN
+        if !(b != na || c != na) {
+            if a != na {
+                ret = a;
+            }
+        } else {
+            if a == na {
+                a = ret;
+            }
+            if b == na {
+                b = ret;
+            }
+            if c == na {
+                c = ret;
+            }
+            ret = point_u32(me_median_of_3(point_x(a), point_x(b), point_x(c)), me_median_of_3(point_y(a), point_y(b), point_y(c)));
+        }
+    }
+    return ret;
+}
+
+// Predicts the vector of a skipped macroblock
+fn me_mv_medianpredictor_get_skip(enc: Encoder*): Point {
+    var pred_16x16: u32;
+    var mv_pred = enc.mv_pred;
+    var mvtop = mv_pred + 8 + enc.mb.x * 4;
+    var na = bits(u32, MV_NA);
+    var left = point_get(&mv_pred[0]);
+    var top = point_get(&mvtop[0]);
+    var top_right = point_get(&mvtop[4]);
+    if (enc.mb.avail & (AVAIL_L | AVAIL_T | AVAIL_TR)) == (AVAIL_L | AVAIL_T | AVAIL_TR) &&
+        left != na && top != na && top_right != na {
+        // The usual case
+        pred_16x16 = point_u32(me_median_of_3(point_x(left), point_x(top), point_x(top_right)),
+            me_median_of_3(point_y(left), point_y(top), point_y(top_right)));
+    } else {
+        pred_16x16 = me_mv_medianpredictor_get_u32(enc, 0, point_u32(16, 16));
+    }
+    var skip_pred: u32 = 0;
+    if (~enc.mb.avail & (AVAIL_L | AVAIL_T)) == 0 {
+        if left != 0 && top != 0 {
+            skip_pred = pred_16x16;
+        }
+    }
+    point_set(&enc.mb.mv_skip_pred, skip_pred);
+    return point_from_u32(pred_16x16);
+}
+
+// Collects start vectors for the motion search from the neighbors
+fn me_mv_medianpredictor_get_cand(enc: Encoder*, mv: Point*): i32 {
+    var mv_pred = enc.mv_pred;  // read once: the stores to mv cannot change it
+    var mvtop = mv_pred + 8 + enc.mb.x * 4;
+    var flag = enc.mb.avail;
+    var na = bits(u32, MV_NA);
+    var left = point_get(&mv_pred[0]);
+    var top = point_get(&mvtop[0]);
+    var top_right = point_get(&mvtop[4]);
+    var n = 0;
+    point_set(&mv[n], 0);
+    n++;
+    if (flag & AVAIL_L) != 0 && left != na {
+        point_set(&mv[n], left);
+        n++;
+    }
+    if (flag & AVAIL_T) != 0 && top != na {
+        point_set(&mv[n], top);
+        n++;
+    }
+    if (flag & AVAIL_TR) != 0 && top_right != na {
+        point_set(&mv[n], top_right);
+        n++;
+    }
+    return n;
+}

@@ -1,0 +1,9 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The build tool on Linux x86-64 and AArch64: main.tower with the Linux platform layer. scripts/build.mjs compiles this file.
+import tower;
+import library.libc;
+import main;
+import system_linux;
+
+exit(build_main());

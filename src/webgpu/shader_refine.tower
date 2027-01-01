@@ -1,0 +1,170 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// refine: interpolates around the best vector, and tries the quarter pixels near it, with offsets like
+// those of `search`.
+import tower;
+import library.float_vectors;
+import library.vector_lanes;
+import library.vector_bits;
+import library.graphics.shader_modules;
+import shader_common;
+import shader_motion_common;
+
+[workgroup] var results: u32[64];
+[workgroup] var best: u32;
+[workgroup] var refine_source: u32_4[16];
+// 28x23 pixels from (-5, -3) on. After them, what lies half a pixel right, down, and both, for
+// 20x18 pixels from (-1, -1) on.
+[workgroup] var planes: u32[431];
+// First the sums across, before they are rounded, for the half pixels to the right and for both.
+// Then 18 rows of 16 pixels each, for the ten ways to start one of these planes that the vectors need:
+// at -1, 0 and 1, half a pixel later at -1 and 0, and the same again for half a pixel down.
+[workgroup] var refine_rows: u32_4[180];
+[workgroup] var middle_place: u32;
+struct Copies { copies: u32_2[10]; }
+fn plane_copies(): Copies { return {copies: {{15, 0}, {15, 8}, {15, 16}, {161, 0}, {161, 8}, {251, 0}, {251, 8}, {251, 16}, {341, 0}, {341, 8}}}; }
+var COPIES: Copies = comptime(plane_copies());
+fn refine_places(): Places16 {
+    return {places: {{-1, -1}, {0, -1}, {1, -1}, {-1, 0}, {1, 0}, {-1, 1}, {0, 1}, {1, 1}, {-2, -1}, {-1, -2}, {1, -2}, {2, -1}, {-2, 1}, {-1, 2}, {1, 2}, {2, 1}}};
+}
+var REFINE_NEAR: Places16 = comptime(refine_places());
+
+// The differences of a row, for four blocks at once. Every number holds two of them: one plus
+// 65536 times the other, which stays true through sums and differences.
+struct Row { even: i32_4; odd: i32_4; }
+fn row_of(y: u32, first: u32_2): Row {
+    var a = refine_rows[first.x + y];
+    var b = refine_rows[first.y + y];
+    var mean = (a | b) - (((a ^ b) >> 1) & 0x7f7f7f7f);
+    var s = refine_source[y];
+    return {even: bits_lanes(i32_4, (s & 0x00ff00ff) - (mean & 0x00ff00ff)), odd: bits_lanes(i32_4, ((s >> 8) & 0x00ff00ff) - ((mean >> 8) & 0x00ff00ff))};
+}
+// The last step of the transform gives a + b and a - b for every pair. So the sum of its absolute
+// values is twice the larger of |a| and |b|, and that of its squares twice a * a + b * b.
+struct Tally { most: f32_4; squares: f32_4; }
+fn tally(t: Tally*, even: i32_4, odd: i32_4): void {
+    var v = even + odd;
+    var w = even - odd;
+    var a = convert_lanes(f32_4, (v << 16) >> 16);
+    var b = convert_lanes(f32_4, (v + 32768) >> 16);
+    var c = convert_lanes(f32_4, (w << 16) >> 16);
+    var d = convert_lanes(f32_4, (w + 32768) >> 16);
+    t.most = t.most + (max(abs(a), abs(b)) + max(abs(c), abs(d)));
+    t.squares = t.squares + (a * a + b * b + c * c + d * d);
+}
+
+fn across(i: u32): i32_4 { return bits_lanes(i32_4, refine_rows[i]); }
+fn vector_near(p: i32_2): i32_2 {
+    var q = bits_lanes(u32_2, clamp(p, splat2i(0), bits_lanes(i32_2, size()) - 1));
+    return unpack_vector(search[COUNT * 2 + q.y * COLUMNS + q.x]);
+}
+/// Adds the cost of four blocks next to each other.
+fn refine_examine(place: u32_2, y: u32): void {
+    // A pixel is the mean of two samples, which are the same one at even positions. Of a sample are
+    // needed its plane, and its distance from the first whole pixel.
+    var offset = place + 1;
+    var fraction = offset % 4;
+    var start = offset / 4;
+    var odd = equal_lanes(fraction % 2, splat2u(1));
+    var next = select_lanes(splat2u(0), splat2u(1), equal_lanes(fraction, splat2u(3)));
+    var half = fraction / 2;
+    var a: u32_4 = {half.x, half.y, 0, 0};
+    var b = a;
+    if odd.x && odd.y { a = {1, 0, 0, next.y}; b = {0, 1, next.x, 0}; }
+    else if odd.x { a = {0, half.y, next.x, 0}; b = {1, half.y, 0, 0}; }
+    else if odd.y { a = {half.x, 0, 0, next.y}; b = {half.x, 1, 0, 0}; }
+    // The first of the copies of a plane, the one of this column, and its row
+    var planes_of: u32_2 = {a.x * 3 + a.y * 5, b.x * 3 + b.y * 5};
+    var columns: u32_2 = {a.z, b.z};
+    var lines: u32_2 = {a.w, b.w};
+    var copy = planes_of + start.x + columns;
+    var first_row = copy * 18 + start.y + lines;
+
+    var p = row_of(y, first_row);
+    var q = row_of(y + 1, first_row);
+    var r = row_of(y + 2, first_row);
+    var s = row_of(y + 3, first_row);
+    var t: Tally = default;
+    tally(&t, p.even + q.even + r.even + s.even, p.odd + q.odd + r.odd + s.odd);
+    tally(&t, p.even + q.even - r.even - s.even, p.odd + q.odd - r.odd - s.odd);
+    tally(&t, p.even - q.even - r.even + s.even, p.odd - q.odd - r.odd + s.odd);
+    tally(&t, p.even - q.even + r.even - s.even, p.odd - q.odd + r.odd - s.odd);
+    // What it costs to code the difference, or to leave it, whichever is less (8 * 0.5 * lambda)
+    var sum = min(t.squares / (4.0 * frame.lambda), t.most + 2.0 * frame.lambda);
+    atomic_add(&results[place.y * 8 + place.x], convert(u32, (sum.x + sum.y + sum.z + sum.w) * 8.0) + 1);
+}
+
+[compute(64, 1, 1)]
+fn refine(invocation: ComputeInvocation): void {
+    var id = invocation.local_index;
+    var group = group_of(invocation.workgroup_id, MOVING, COLUMNS);
+    var mb = group.y * COLUMNS + group.x;
+    var center = unpack_vector(search[COUNT * 2 + mb]) >> 2;
+    if id < 16 {
+        var at = (group.y * 16 + id) * LUMA + group.x * 4;
+        refine_source[id] = {picture[at], picture[at + 1], picture[at + 2], picture[at + 3]};
+    }
+    var margin: i32_2 = {5, 3};
+    var corner = bits_lanes(u32_2, bits_lanes(i32_2, group) * 16 + center + PAD - margin);
+    var skew = corner.x % 4 * 8;
+    for (var i = id; i < 161; i += 64) {
+        var at = (corner.y + i / 7) * REF_LUMA + corner.x / 4 + i % 7;
+        if skew == 0 { planes[i] = reference[at]; }
+        else { planes[i] = (reference[at] >> skew) | (reference[at + 1] << (32 - skew)); }
+    }
+    workgroup_barrier();
+    for (var i = id; i < 115; i += 64) {
+        var at = i / 5 * 7 + i % 5;
+        refine_rows[i] = bits_lanes(u32_4, tap_across(unpack(planes[at]).zw, unpack(planes[at + 1]), unpack(planes[at + 2]).xyz));
+    }
+    workgroup_barrier();
+    for (var i = id; i < 90; i += 64) {
+        var at = i / 5 * 7 + i % 5 + 1;
+        var down = tap(unpack(planes[at]), unpack(planes[at + 7]), unpack(planes[at + 14]), unpack(planes[at + 21]), unpack(planes[at + 28]), unpack(planes[at + 35]));
+        planes[161 + i] = pack((across(i + 10) + 16) >> 5);
+        planes[251 + i] = pack((down + 16) >> 5);
+        planes[341 + i] = pack((tap(across(i), across(i + 5), across(i + 10), across(i + 15), across(i + 20), across(i + 25)) + 512) >> 10);
+    }
+    workgroup_barrier();
+
+    for (var i = id; i < 180; i += 64) {
+        var copy = COPIES.copies[i / 18];
+        var at = copy.x + i % 18 * (i < 54 ? 7 : 5);
+        var last: u32_3 = {planes[at + 1], planes[at + 2], planes[at + 3]};
+        // In two steps, as a shift by 32 bits is one by 0.
+        refine_rows[i] = (prepend_lane(planes[at], last) >> copy.y) | ((append_lane(last, planes[at + 4]) << 8) << (24 - copy.y));
+    }
+    workgroup_barrier();
+
+    // Half pixels first, where the vector counts too, and then the quarter pixels around the best one.
+    // Four invocations share a vector.
+    var half_block: u32_2 = {id % 4, id / 4 % 4};
+    refine_examine(half_block * 2 + 1, id / 16 * 4);
+    if id == 0 { atomic_store(&best, 0xffffffff); }
+    workgroup_barrier();
+    if id < 16 {
+        var block: u32_2 = {id % 4, id / 4};
+        var place = block * 2 + 1;
+        var p = bits_lanes(i32_2, group);
+        var left: i32_2 = {-1, 0};
+        var up: i32_2 = {0, -1};
+        var corner_vector: i32_2 = {1, -1};
+        var guess = median(vector_near(p + left), vector_near(p + up), vector_near(p + corner_vector));
+        // 8 * 0.8 * lambda
+        var cost = convert(f32, atomic_load(&results[place.y * 8 + place.x])) + 6.4 * frame.lambda * vector_bits(center * 4 + bits_lanes(i32_2, place) - 3 - guess);
+        atomic_min(&best, (convert(u32, cost) << 4) | id);
+    }
+    workgroup_barrier();
+    if id == 0 { middle_place = atomic_load(&best) & 15; }
+    var half_place = workgroup_uniform_load(&middle_place);
+    var chosen: u32_2 = {half_place % 4, half_place / 4};
+    var place = bits_lanes(i32_2, chosen) * 2 + 1 + REFINE_NEAR.places[id % 16];
+    if all(greater_equal_lanes(place, splat2i(0))) && all(less_lanes(place, splat2i(8))) { refine_examine(bits_lanes(u32_2, place), id / 16 * 4); }
+    workgroup_barrier();
+    if id < 32 {
+        var pair: u32_2 = {atomic_load(&results[id * 2]), atomic_load(&results[id * 2 + 1])};
+        var cost = select_lanes(min(pair / 8, splat2u(65535)), splat2u(65535), equal_lanes(pair, splat2u(0)));
+        costs[mb * 32 + id] = cost.x | (cost.y << 16);
+    }
+    if id == 0 { search[COUNT + mb] = pack_vector(center * 4); }
+}

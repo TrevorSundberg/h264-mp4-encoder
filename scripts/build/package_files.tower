@@ -1,0 +1,294 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Assembling the package: the worker script, the entry points, copies, checks and the size table.
+import tower;
+import library.bytes;
+import library.bytes_types;
+import library.vector;
+import library.libc;
+import library.json;
+import library.json_types;
+import system;
+import library.build_text;
+import library.javascript_package;
+import library.packed_module;
+import package_contents;
+import library.browser_output;
+import benchmark_page;
+
+// The value of "version" in package.json.
+fn package_version(out: ByteBuffer*): void {
+    var json: ByteBuffer = default;
+    defer bytes_dispose(&json);
+    file_read_or_fail("package.json", &json);
+    var document: JsonDocument = default;
+    defer json_dispose(&document);
+    if !json_read(&document, json.data, json.length) { fail("package.json is not valid JSON", null); }
+    var version: JsonText = default;
+    if !json_get(json_member(json_root(&document), "version"), &version) { fail("package.json has no version, or it is not a string", null); }
+    text_clear(out);
+    text_add_bytes(out, version.data, version.length);
+}
+
+fn banner(out: ByteBuffer*, version: u8*): void {
+    text_add(out, "/*! h264-mp4-encoder ");
+    text_add(out, version);
+    text_add(out, " | MIT License | https://github.com/TrevorSundberg/h264-mp4-encoder | Contains code listed in THIRD_PARTY_LICENSES.md there */\n");
+}
+
+fn write_adapter(path: u8*, source: u8*): void {
+    parent_make_or_fail(path);
+    file_write_or_fail(path, source, strlen(source));
+}
+
+// The glue reads this exact script through tower --embed-text.
+fn prepare_worker(library: u8*, worker: ByteBuffer*): void {
+    // Only the section names and the converters' time limit belong to the encoder.
+    var source: ByteBuffer = default;
+    defer bytes_dispose(&source);
+    js_worker_adapter(&source, "hme.bridge", "hme.memory", "converters_configure", WorkerPatience);
+    write_adapter(WorkerTemplate, source.data);
+    js_program(file_read, library, WorkerTemplate, JsFormat.Script, null, true, worker);
+    if text_count(worker.data, worker.length, WorkerPatience) != 1 {
+        fail("the worker script must contain 60*1920*1080 exactly once (test/browser/page/gpu_page.tower edits it): ", WorkerTemplate);
+    }
+    parent_make_or_fail(WorkerInput);
+    file_write_or_fail(WorkerInput, worker.data, worker.length);
+}
+
+fn embedded_literal(path: u8*, compress: bool, out: ByteBuffer*): void {
+    var data: ByteBuffer = default;
+    defer bytes_dispose(&data);
+    file_read_or_fail(path, &data);
+    js_embedded_literal(&data, compress, out);
+}
+
+// These images were already linked with the rest of the package. Use the same
+// writer as tower --target browser without compiling each program twice.
+fn write_program(library: u8*, output: ScriptOutput*): void {
+    var path: ByteBuffer = default;
+    defer bytes_dispose(&path);
+    var bridge: ByteBuffer = default;
+    defer bytes_dispose(&bridge);
+    var awaits: ByteBuffer = default;
+    defer bytes_dispose(&awaits);
+    var wasm: ByteBuffer = default;
+    defer bytes_dispose(&wasm);
+    var script: ByteBuffer = default;
+    defer bytes_dispose(&script);
+    path_join(&path, library, "bridge.mjs");
+    file_read_or_fail(path.data, &bridge);
+    path_join(&path, library, "await.mjs");
+    file_read_or_fail(path.data, &awaits);
+    file_read_or_fail(output.program, &wasm);
+    var module = output.format == JsFormat.Module;
+    if !browser_output(&script, module ? "esm" : "js", output.entry, wasm.data, wasm.length, &bridge, &awaits, null) {
+        fail("could not emit a browser program for ", output.program);
+    }
+    if module { text_add(&script, "\nawait load();\n"); }
+    if output.es2019 { js_check_es2019(script.data, script.length, output.output); }
+    parent_make_or_fail(output.output);
+    if output.minify {
+        var compact: ByteBuffer = default;
+        defer bytes_dispose(&compact);
+        js_minify(script.data, script.length, output.program, &compact);
+        text_add_byte(&compact, b'\n');
+        file_write_or_fail(output.output, compact.data, compact.length);
+    } else {
+        file_write_or_fail(output.output, script.data, script.length);
+    }
+}
+
+// The packed runtime starts asynchronously. Capture caller-owned inputs before it yields.
+// The host only stops reading at invalid options. Tower reports the actual validation error.
+fn write_factories(adapter: ByteBuffer*): void {
+    var keys: u8*[2] = {"wasm", "input"};
+    var factories: JsPackedFactory[2] = {
+        {name: "openSync", entry: "hme_create_encoder", keys: &keys[0], count: countof(keys), ..default},
+        {name: "openWorker", entry: "hme_create_worker_encoder", keys: &keys[0], count: countof(keys), ..default}
+    };
+    js_packed_entry(adapter, "h264-mp4-encoder", "hme_realm_start", "hme.memory", &factories[0], countof(factories));
+    write_adapter("build/templates/packed.js", adapter.data);
+
+    text_set(adapter, "import { openSync, openWorker } from \"./packed.js\";\n");
+    text_add(adapter, "function capture(input) {\n");
+    text_add(adapter, "  const w = input.wasm = input.options.wasm;\n");
+    text_add(adapter, "  if (w && typeof w !== 'string' && !(w instanceof WebAssembly.Module) && !(w instanceof URL)) {\n");
+    text_add(adapter, "    if (typeof Response !== 'undefined' && w instanceof Response) { if (w.ok) input.reading = w.arrayBuffer(); }\n");
+    text_add(adapter, "    else input.compiling = WebAssembly.compile(w);\n  }\n");
+    // Observe rejection even if starting the packed runtime fails first.
+    text_add(adapter, "  const pending = input.compiling || input.reading;\n");
+    text_add(adapter, "  if (pending) pending.catch(() => {});\n");
+    text_add(adapter, "  return {wasm: w, input};\n}\n");
+    text_add(adapter, "const createH264MP4Encoder = async (options = {}) => openSync(capture({__proto__:null, options}));\n");
+    text_add(adapter, "const createH264MP4WorkerEncoder = async options => {\n");
+    text_add(adapter, "  const v = {__proto__:null, options};\n");
+    text_add(adapter, "  for (const k of ['width','height','frameRate','kbps','speed','quantizationParameter','groupOfPictures','temporalDenoise','desiredNaluBytes','colorSpace','onData'])\n");
+    text_add(adapter, "    if (options[k] !== undefined) v[k] = options[k];\n");
+    text_add(adapter, "  const valid = (k, lo = 0, hi = 2147483647) => !(k in v) || (Number.isInteger(v[k]) && v[k] >= lo && v[k] <= hi);\n");
+    text_add(adapter, "  if (!v.width || !v.height || !valid('width',1,8176) || !valid('height',1,8176) ||\n");
+    text_add(adapter, "      ('frameRate' in v && (v.frameRate == null || (typeof v.frameRate !== 'object' && !(v.frameRate > 0 && v.frameRate < Infinity)))) ||\n");
+    text_add(adapter, "      !valid('kbps') || !valid('speed',0,10) || !valid('quantizationParameter',10,51) ||\n");
+    text_add(adapter, "      !valid('groupOfPictures') || !valid('desiredNaluBytes') ||\n");
+    text_add(adapter, "      ('colorSpace' in v && v.colorSpace !== 'bt601' && v.colorSpace !== 'bt709')) return openWorker({input:v});\n");
+    text_add(adapter, "  v.backend = options.backend;\n");
+    text_add(adapter, "  if ((v.backend != null && !['wasm','webgpu','webcodecs','auto'].includes(v.backend)) ||\n");
+    text_add(adapter, "      (v.backend === 'webcodecs' && typeof VideoEncoder === 'undefined') ||\n");
+    text_add(adapter, "      (v.backend === 'webgpu' && (typeof navigator === 'undefined' || !navigator.gpu))) return openWorker({input:v});\n");
+    text_add(adapter, "  const n = v.workers = options.workers;\n");
+    text_add(adapter, "  if (n != null && (!Number.isInteger(n) || n < 1)) { v.invalid = options.workers; return openWorker({input:v}); }\n");
+    text_add(adapter, "  if (options.maxQueuedFrames !== undefined && !(options.maxQueuedFrames >= 0)) {\n");
+    text_add(adapter, "    v.invalidQueue = true; v.maxQueuedFrames = options.maxQueuedFrames; return openWorker({input:v});\n  }\n");
+    text_add(adapter, "  v.defaultGroup = options.groupOfPictures === undefined;\n");
+    text_add(adapter, "  v.maxQueuedFrames = options.maxQueuedFrames;\n");
+    text_add(adapter, "  return openWorker(capture(v));\n};\n");
+    text_add(adapter, "const api = { createH264MP4Encoder, createH264MP4WorkerEncoder };\n");
+    text_add(adapter, "export { createH264MP4Encoder, createH264MP4WorkerEncoder, api as default };\n");
+    write_adapter("build/templates/entry.js", adapter.data);
+}
+
+fn make_scripts(library: u8*, version: u8*, worker: ByteBuffer*): void {
+    write_benchmark_page();
+    // The versioned key keeps old cached WebGPU scripts from registering a function as a module.
+    var adapter: ByteBuffer = default;
+    defer bytes_dispose(&adapter);
+    write_factories(&adapter);
+    js_register_wasm(&adapter, "h264-mp4-encoder ", "$build_version", " webgpu.wasm", "H264_MP4_ENCODER_WEBGPU", "$build_webgpu");
+    write_adapter("build/templates/webgpu.js", adapter.data);
+    text_set(&adapter, "// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)\n\n");
+    js_commonjs_alias(&adapter, "../../dist/index.js");
+    write_adapter("build/templates/embuild-node.js", adapter.data);
+    var p: Placeholders = default;
+    defer placeholders_dispose(&p);
+    var value: ByteBuffer = default;
+    defer bytes_dispose(&value);
+    text_clear(&value);
+    js_string_literal(&value, version, strlen(version));
+    placeholders_set(&p, "$build_version", &value);
+    embedded_literal("build/decoder.wasm", false, &value);
+    placeholders_set(&p, "$build_decoder", &value);
+    embedded_literal("build/simd.wasm", true, &value);
+    placeholders_set(&p, "$build_wasm", &value);
+    embedded_literal("build/glue.wasm", true, &value);
+    placeholders_set(&p, "$build_glue", &value);
+    embedded_literal("build/webgpu.wasm", true, &value);
+    placeholders_set(&p, "$build_webgpu", &value);
+    var slim: Placeholders = default;
+    defer placeholders_dispose(&slim);
+    for (var i: usize = 0; i < p.names.length; i++) {
+        if text_equal(p.names.data[i], "$build_wasm") {
+            // The exact expression that Vite, webpack, Rollup and Parcel take as an asset.
+            js_asset_url(&value, "./simd.wasm");
+            placeholders_set(&slim, p.names.data[i], &value);
+        } else {
+            placeholders_set(&slim, p.names.data[i], p.values.data[i]);
+        }
+    }
+
+    var outputs: ScriptOutput[8];
+    script_outputs(&outputs);
+    var program: ByteBuffer = default;
+    defer bytes_dispose(&program);
+    var file: ByteBuffer = default;
+    defer bytes_dispose(&file);
+    for (var i: usize = 0; i < ScriptOutputCount; i++) {
+        var output = &outputs[i];
+        if output.program != null {
+            write_program(library, output);
+            continue;
+        }
+        var shared = output.slim ? &slim : &p;
+        js_program(file_read, library, output.template, output.format, output.global_name, output.minify, &program);
+        text_clear(&file);
+        if output.banner { banner(&file, version); }
+        js_substitute(program.data, program.length, output.template, &shared.names, &shared.values, &file);
+        if output.format == JsFormat.CommonJs {
+            // Keep the original package's read-only named exports.
+            text_add(&file, "for (const [key, value] of Object.entries(module.exports)) Object.defineProperty(module.exports, key, { get() { return value; }, configurable: false });\n");
+        }
+        if output.es2019 { js_check_es2019(file.data, file.length, output.output); }
+        parent_make_or_fail(output.output);
+        file_write_or_fail(output.output, file.data, file.length);
+    }
+    text_clear(&file);
+    banner(&file, version);
+    text_add_buffer(&file, worker);
+    file_write_or_fail(WorkerOutput, file.data, file.length);
+}
+
+fn copy_files(): void {
+    var rows: u8*[20];
+    copies(&rows);
+    for (var i: usize = 0; i < CopyCount; i++) {
+        parent_make_or_fail(rows[2 * i + 1]);
+        file_copy_or_fail(rows[2 * i], rows[2 * i + 1]);
+    }
+}
+
+// The bundler tests tell apps that import "h264-mp4-encoder/webgpu" by this text.
+var WebgpuMarker: u8* = "H264_MP4_ENCODER_WEBGPU";
+
+fn check_marker(path: u8*, wanted: bool): void {
+    var data: ByteBuffer = default;
+    defer bytes_dispose(&data);
+    file_read_or_fail(path, &data);
+    if (text_find(&data, 0, WebgpuMarker) < data.length) != wanted {
+        fail(wanted ? "H264_MP4_ENCODER_WEBGPU is missing from " : "H264_MP4_ENCODER_WEBGPU must not be in ", path);
+    }
+}
+
+fn check_markers(worker: ByteBuffer*): void {
+    check_marker("dist/h264-mp4-encoder.webgpu.min.js", true);
+    var others: u8*[8] = {"dist/index.mjs", "dist/index.js", "dist/slim.mjs", "dist/h264-mp4-encoder.min.js", "dist/worker.js",
+        "embuild/dist/h264-mp4-encoder.web.js", "embuild/dist/h264-mp4-encoder.node.js", "embuild/dist/h264-mp4-encoder.d.ts"};
+    for (var i: usize = 0; i < 8; i++) { check_marker(others[i], false); }
+    if text_find(worker, 0, WebgpuMarker) < worker.length { fail("H264_MP4_ENCODER_WEBGPU must not be in the worker script", null); }
+}
+
+fn clean(): void {
+    var rows: u8*[4];
+    clean_directories(&rows);
+    for (var i: usize = 0; i < CleanCount; i++) {
+        tree_remove_or_fail(rows[i]);
+        directory_make_or_fail(rows[i]);
+    }
+}
+
+// One line per file: bytes, then gzip bytes at the best compression.
+fn size_lines(directory: u8*, report: ByteBuffer*): void {
+    var names: vector(u8*) = default;
+    defer names_dispose(&names);
+    if !directory_list(directory, &names) { return; }
+    var path: ByteBuffer = default;
+    defer bytes_dispose(&path);
+    var data: ByteBuffer = default;
+    defer bytes_dispose(&data);
+    var packed: ByteBuffer = default;
+    defer bytes_dispose(&packed);
+    foreach (var name in &names) {
+        path_join(&path, directory, name);
+        if !file_exists(path.data) { continue; }
+        file_read_or_fail(path.data, &data);
+        compress_best(data.data, data.length, &packed);
+        var start = report.length;
+        text_add(report, path.data);
+        text_pad_to(report, start, 44);
+        text_add_padded(report, data.length, 9);
+        text_add_padded(report, packed.length, 9);
+        text_add(report, "\n");
+    }
+}
+
+fn size_report(native: bool): void {
+    var report: ByteBuffer = default;
+    defer bytes_dispose(&report);
+    text_add(&report, "file");
+    text_pad_to(&report, 0, 44);
+    text_add(&report, "    bytes     gzip\n");
+    size_lines("build", &report);
+    if !native {
+        size_lines("dist", &report);
+        size_lines("embuild/dist", &report);
+    }
+    say(report.data);
+}

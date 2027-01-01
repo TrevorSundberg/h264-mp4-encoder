@@ -1,0 +1,40 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+import tower;
+import library.testing;
+import library.js.testing;
+import memory;
+
+// Blocks are aligned, writable to their rounded end, and independent of each other.
+fn separate_blocks_test(t: Test*): void {
+    var blocks: u8*[40];
+    for (var i: usize = 0; i < countof(blocks); i++) {
+        var size = i * i * 37 + i;
+        blocks[i] = hme_alloc(size);
+        assert(blocks[i] != null, "a small block");
+        assert((bits(usize, blocks[i]) & 63) == 0, "64-byte alignment");
+        fill(blocks[i], convert(u8, i), (size + 63) & ~convert(usize, 63));
+    }
+    for (var i: usize = 0; i < countof(blocks); i++) {
+        var size = i * i * 37 + i;
+        for (var at: usize = 0; at < size; at++) {
+            assert(blocks[i][at] == convert(u8, i), "no block overlaps another");
+        }
+        hme_free(blocks[i]);
+    }
+}
+
+// Sizes that cannot be rounded up to whole lines are refused before anything is allocated.
+fn refused_sizes_test(t: Test*): void {
+    assert(hme_alloc(maxof(usize)) == null);
+    assert(hme_alloc(maxof(usize) - 62) == null);
+    assert(aligned(maxof(usize) - 63) == null, "rounds up, but leaves no room to align");
+    var empty = hme_alloc(0);
+    assert(empty != null && (bits(usize, empty) & 63) == 0, "an empty block is a unique block");
+    hme_free(empty);
+    hme_free(null);
+}
+
+fn register(context: usize): void {
+    test("blocks are aligned and do not overlap", separate_blocks_test, 0);
+    test("sizes that are too large, zero and null", refused_sizes_test, 0);
+}

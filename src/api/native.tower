@@ -1,0 +1,234 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// An instance of the core module (simd.wasm or scalar.wasm), driven through its exports, plus pixel formats, frame
+// sizes and the conversion of the byte arrays that callers pass. Loading modules is in loader.tower.
+//
+// Pointers into the core's memory are plain numbers (u32). Bytes enter and leave that memory through views of it, with
+// one copy each way.
+import tower;
+import library.js;
+import js_helpers;
+import .module.hme;
+
+// The exports (src/module) and the memory of one instance of the core.
+struct Native {
+    // Kept.
+    exports: JsValue;
+    // Kept: exports.memory, whose buffer changes when the memory grows.
+    memory: JsValue;
+    // Kept: a Uint8Array over all of that memory, or failed until needed. When the memory grows, its buffer is
+    // detached, every use of this view throws a TypeError, and the view is made again.
+    bytes: JsValue;
+    // Calls of exports that failed (the core trapped): such an instance is never used again (spare_core.tower).
+    failures: u32;
+}
+
+// Every encoder has an instance of its own, so dropping the encoder releases all of its memory. Returns a
+// promise of the instance's exports, for native_open.
+fn native_instantiate(module: JsValue): JsValue {
+    // WebAssembly.instantiate of a Module resolves to the Instance.
+    var instance = js_global("WebAssembly").call1("instantiate", module);
+    if instance.failed() { return js_rejected(js_exception()); }
+    return instance.then(native_instance_ready, null, 0);
+}
+
+fn native_instance_ready(context: usize, instance: JsValue): JsValue {
+    var exports = instance.get("exports");
+    if exports.call0("_initialize").failed() { return js_failed(); }
+    return exports;
+}
+
+// Fills in a Native from the exports that native_instantiate resolved to.
+fn native_open(native: Native*, exports: JsValue): void {
+    native.exports = exports.dup().keep();
+    native.memory = exports.get("memory").keep();
+    native.bytes = js_failed();
+    native.failures = 0;
+}
+
+// Lets go of the instance, so its memory can be collected.
+fn native_close(native: Native*): void {
+    native.exports.release();
+    native.memory.release();
+    native.bytes.release();
+    *native = default;
+}
+
+fn Native_is_open(native: Native*): bool { return native.exports.ok(); }
+
+// A call of an export, as a JavaScript number. NaN with the exception pending if the core trapped.
+fn Native_call(native: Native*, name: u8*, arguments: JsValue*, count: usize): f64 {
+    var result = native.exports.call_number(name, arguments, count);
+    if result != result && js_pending() { native.failures++; }
+    return result;
+}
+
+// Counts a failed call of an export.
+fn Native_checked(native: Native*, result: JsValue): JsValue {
+    if result.failed() { native.failures++; }
+    return result;
+}
+
+// Calls with up to two arguments, without an argument array: the result as a JavaScript value (a small
+// integer needs no slot). Failed if the core trapped.
+fn Native_call0(native: Native*, name: u8*): JsValue { return native.checked(native.exports.call0(name)); }
+fn Native_call1(native: Native*, name: u8*, a: u32): JsValue { return native.checked(native.exports.call1(name, js_u32(a))); }
+fn Native_call2(native: Native*, name: u8*, a: u32, b: u32): JsValue {
+    return native.checked(native.exports.call2(name, js_u32(a), js_u32(b)));
+}
+
+// A u32 result (pointer or size) from those: wasm returns its i32 bits. 0 if the call failed.
+fn native_u32(result: JsValue): u32 {
+    if result.failed() { return 0; }
+    return js_to_uint32(result.number());
+}
+
+// An i32 result (a size or a negative Status). 0 if the call failed (the exception stays pending).
+fn native_i32(result: JsValue): i32 {
+    if result.failed() { return 0; }
+    return js_to_int32(result.number());
+}
+
+// A call with an argument array: the result as a JavaScript value, failed if the core trapped.
+fn Native_invoke(native: Native*, name: u8*, arguments: JsValue*, count: usize): JsValue {
+    return native.checked(native.exports.call(name, arguments, count));
+}
+
+// The same for an export that returns a pointer or another u32: wasm returns its i32 bits.
+fn Native_pointer(native: Native*, name: u8*, arguments: JsValue*, count: usize): u32 {
+    return js_to_uint32(native.call(name, arguments, count));
+}
+
+fn Native_status(native: Native*, name: u8*, arguments: JsValue*, count: usize): i32 {
+    return js_to_int32(native.call(name, arguments, count));
+}
+
+// The Uint8Array over all of the core's memory, made again if `stale` (it threw after the memory grew).
+fn Native_memory_bytes(native: Native*, stale: bool): JsValue {
+    if stale || native.bytes.failed() {
+        native.bytes.release();
+        native.bytes = js_new1("Uint8Array", native.memory.get("buffer")).keep();
+    }
+    return native.bytes;
+}
+
+// `bytes[name](a, b)` on the view of the core's memory, once more with a new view if the memory grew since the
+// last use. Another failure stays pending.
+fn Native_memory_call(native: Native*, name: u8*, a: JsValue, b: JsValue): JsValue {
+    var result = native.memory_bytes(false).call2(name, a, b);
+    if result.ok() || !native.bytes.ok() { return result; }
+    js_exception();
+    return native.memory_bytes(true).call2(name, a, b);
+}
+
+// The same with a result that comes back kept (release it).
+fn Native_memory_call_kept(native: Native*, name: u8*, a: JsValue, b: JsValue): JsValue {
+    var result = native.memory_bytes(false).call2_kept(name, a, b);
+    if result.ok() || !native.bytes.ok() { return result; }
+    js_exception();
+    return native.memory_bytes(true).call2_kept(name, a, b);
+}
+
+// A view of `size` bytes at `pointer`, valid until the next call that may allocate.
+fn Native_view(native: Native*, pointer: u32, size: usize): JsValue {
+    var start = convert(usize, pointer);
+    return native.memory_call("subarray", js_usize(start), js_usize(start + size));
+}
+
+// A copy of `size` bytes at `pointer`, as a new Uint8Array.
+fn Native_copy(native: Native*, pointer: u32, size: usize): JsValue {
+    var start = convert(usize, pointer);
+    return native.memory_call("slice", js_usize(start), js_usize(start + size));
+}
+
+// The same, kept (release it): for a copy that is stored.
+fn Native_copy_kept(native: Native*, pointer: u32, size: usize): JsValue {
+    var start = convert(usize, pointer);
+    return native.memory_call_kept("slice", js_usize(start), js_usize(start + size));
+}
+
+// Require a complete input. Bound the destination too: a shared source can grow between the check and set().
+fn Native_write(native: Native*, pointer: u32, bytes: JsValue, size: usize): bool {
+    if bytes.failed() { return false; }
+    if bytes.byte_length() != size {
+        js_throw_error(JsErrorKind.RangeError, "Invalid input size");
+        return false;
+    }
+    return native.view(pointer, size).call1("set", bytes).ok();
+}
+
+// Copies bytes of this instance's memory to `pointer` in the core's memory.
+fn Native_write_local(native: Native*, pointer: u32, data: u8*, size: usize): bool {
+    return native.write(pointer, js_bytes_view(data, size), size);
+}
+
+// Copies bytes of the core's memory into this instance's memory.
+fn Native_read_local(native: Native*, pointer: u32, data: u8*, size: usize): bool {
+    var view = native.view(pointer, size);
+    if view.failed() { return false; }
+    view.read_bytes(0, data, size);
+    return true;
+}
+
+fn Native_alloc(native: Native*, size: usize): u32 {
+    var arguments: JsValue[1] = {js_usize(size)};
+    return native.pointer("hme_alloc", &arguments[0], 1);
+}
+
+// False with the exception pending if the core trapped.
+fn Native_free(native: Native*, pointer: u32): bool { return native.call1("hme_free", pointer).ok(); }
+
+// A JavaScript number for a u32 argument.
+fn js_u32(value: u32): JsValue { return js_usize(convert(usize, value)); }
+
+// The pixel formats that callers name, in the order of Format in hme.tower.
+fn format_name(format: u32): u8* {
+    match format {
+        0 => { return "rgba"; }
+        1 => { return "bgra"; }
+        2 => { return "i420"; }
+        3 => { return "nv12"; }
+        4 => { return "rgb"; }
+        5 => { return "bgr"; }
+        _ => { return null; }
+    }
+}
+
+// The index of a pixel format's name, or -1 for anything but those strings.
+fn format_index(format: JsValue): i32 {
+    if !format.is_string() { return -1; }
+    for (var i: u32 = 0; i < Format.Count; i++) {
+        if format.equals(format_name(i)) { return convert(i32, i); }
+    }
+    return -1;
+}
+
+// The bytes of a frame. The chroma planes of an odd size have a column or row for the last pixels, too.
+fn frame_size(width: u32, height: u32, format: u32): usize {
+    var bytes = pixel_bytes(format);
+    var area = convert(usize, width) * convert(usize, height);
+    if bytes != 0 { return area * convert(usize, bytes); }
+    var half_width = convert(usize, (width + 1) / 2);
+    var half_height = convert(usize, (height + 1) / 2);
+    return area + 2 * half_width * half_height;
+}
+
+// The bytes of a typed array, DataView or Buffer as a Uint8Array over the same memory, or else `new Uint8Array(value)`,
+// which takes an ArrayBuffer, a SharedArrayBuffer, an array of numbers or a length.
+fn to_bytes(value: JsValue): JsValue {
+    if js_global("ArrayBuffer").call1("isView", value).truthy() {
+        var buffer = value.get("buffer");
+        if buffer.failed() { return buffer; }
+        var offset = value.get("byteOffset");
+        if offset.failed() { return offset; }
+        var length = value.get("byteLength");
+        if length.failed() { return length; }
+        return js_new3("Uint8Array", buffer, offset, length);
+    }
+    return js_new1("Uint8Array", value);
+}
+
+// Throws new Error("Out of memory"): returns the failed value that an entry returns.
+fn out_of_memory(): JsValue {
+    return js_throw_error(JsErrorKind.Error, "Out of memory");
+}

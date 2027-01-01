@@ -1,0 +1,370 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// The MP4 muxer's results, call for call, against recorded hashes of what it must return and write.
+// A case is a sequence of calls with valid and hostile arguments: tracks
+// configured in order or at any time, video and AAC or Opus audio (with OpusHead and channel mappings), samples of
+// every size and duration (zero, negative, NaN, 1e300, past the 32-bit fields), fast-start files, seekable files
+// with patched mdat sizes, fragmented files, and refused calls. Further cases build files of more than 4 GiB
+// (co64 chunk offsets), audio that starts late (edit lists), Opus roll groups (sgpd/sbgp) and refused fragments
+// of more than 2 GiB. Each case's hash covers every return value and every header byte, so any difference shows.
+// It prints "muxer hashes passed", or each case that differs and what the heap for tests found (guard.tower), and
+// "N muxer hash failures".
+//
+// The expected values come from the earlier implementation of the muxer (test/README.md, Recorded results).
+import tower;
+import library.platform;
+import library.decimal_text;
+import ..src.mp4.muxer;
+import guard;
+
+extern fn guest_exit(status: i32): void;
+
+var PrintTable: bool = false;   // true prints the hashes instead of checking them
+
+fn write_unsigned(value: u64): void {
+    var digits: u8[24] = default;
+    platform_write(1, &digits[0], decimal_unsigned(&digits[0], value));
+}
+
+// xorshift64*: the same numbers on every target.
+struct MuxRandom { state: u64; }
+
+fn mux_random(seed: u64): MuxRandom { return {state: seed * 11400714819323198485 + 2685821657736338717}; }
+
+fn MuxRandom_next(r: MuxRandom*): u32 {
+    r.state ^= r.state >> 12;
+    r.state ^= r.state << 25;
+    r.state ^= r.state >> 27;
+    return convert(u32, (r.state * 2685821657736338717) >> 32);
+}
+
+fn MuxRandom_below(r: MuxRandom*, count: u32): u32 { return r.next() % count; }
+fn MuxRandom_chance(r: MuxRandom*, percent: u32): bool { return r.below(100) < percent; }
+fn MuxRandom_unit(r: MuxRandom*): f64 { return convert(f64, r.next() >> 5) * (1.0 / 134217728.0); }
+fn MuxRandom_fill(r: MuxRandom*, bytes: u8*, count: usize): void {
+    for (var i: usize = 0; i < count; i++) { bytes[i] = convert(u8, r.next() & 255); }
+}
+
+// FNV-1a over everything a case returns and writes.
+struct MuxHash { value: u64; }
+
+fn MuxHash_byte(h: MuxHash*, byte: u8): void {
+    h.value = (h.value ^ convert(u64, byte)) * 1099511628211;
+}
+
+fn MuxHash_word(h: MuxHash*, word: u64): void {
+    for (var i: u64 = 0; i < 8; i++) { h.byte(convert(u8, (word >> (8 * i)) & 255)); }
+}
+
+fn MuxHash_status(h: MuxHash*, status: i32): void { h.word(bits(u64, convert(i64, status))); }
+
+// A header call: its result, and its bytes when it returns a size.
+fn MuxHash_header(h: MuxHash*, m: Muxer*, size: i32): void {
+    h.status(size);
+    if size > 0 {
+        var bytes = hme_muxer_output(m);
+        for (var i: i32 = 0; i < size; i++) { h.byte(bytes[i]); }
+    }
+}
+
+// A size of a parameter set or configuration: mostly valid, sometimes at or beyond the limits.
+fn mux_config_size(r: MuxRandom*, least: u32, most: u32): u32 {
+    var kind = r.below(10);
+    if kind == 0 { return r.below(least + 1); }
+    if kind == 1 { return most + r.below(3); }
+    if kind == 2 { return most; }
+    if kind == 3 { return least; }
+    return least + r.below(most - least + 1);
+}
+
+fn mux_dimension(r: MuxRandom*): u32 {
+    var kind = r.below(12);
+    if kind == 0 { return 0; }
+    if kind == 1 { return 1 + r.below(3); }
+    if kind == 2 { return 65535 - r.below(2); }
+    if kind == 3 { return 65536 + r.below(3); }
+    if kind == 4 { return r.next(); }
+    return 1 + r.below(4096);
+}
+
+fn mux_video(m: Muxer*, r: MuxRandom*, h: MuxHash*): void {
+    var sps: u8[300] = default;
+    var pps: u8[300] = default;
+    r.fill(&sps[0], 300);
+    r.fill(&pps[0], 300);
+    var profiles: u8[6] = {66, 77, 88, 100, 110, 244};
+    if r.chance(80) { sps[1] = profiles[r.below(6)]; }
+    var width = mux_dimension(r);
+    var height = mux_dimension(r);
+    var matrix = r.chance(90) ? r.below(2) : r.next();
+    var sps_size = mux_config_size(r, 4, 256);
+    var pps_size = mux_config_size(r, 1, 256);
+    h.status(hme_muxer_video(m, width, height, matrix, &sps[0], sps_size, &pps[0], pps_size));
+}
+
+fn mux_audio(m: Muxer*, r: MuxRandom*, h: MuxHash*): void {
+    var config: u8[300] = default;
+    r.fill(&config[0], 300);
+    var codec = r.chance(95) ? r.below(2) : 2 + r.below(1000);
+    var rates: u32[12] = {0, 1, 8000, 11025, 22050, 44100, 48000, 96000, 65535, 65536, 262140, 262141};
+    var sample_rate = r.chance(85) ? rates[r.below(12)] : r.next() % 400000;
+    var channel_counts: u32[8] = {0, 1, 2, 6, 8, 255, 256, 3};
+    var channels = r.chance(80) ? channel_counts[r.below(8)] : r.next() % 300;
+    var delay = r.chance(50) ? 1024 + r.below(2) * 1088 : r.next();
+    var size: u32 = 0;
+    if codec == 1 && r.chance(85) {
+        // An OpusHead: magic, version, channels, pre-skip, rate, gain and the mapping family.
+        var magic: u8* = "OpusHead";
+        for (var i: usize = 0; i < 8; i++) { config[i] = magic[i]; }
+        if r.chance(5) { config[r.below(8)] = 42; }
+        config[8] = 1;
+        config[9] = r.chance(90) ? convert(u8, 1 + r.below(8)) : convert(u8, r.next() & 255);
+        config[18] = r.chance(70) ? 0 : convert(u8, r.chance(90) ? 1 : r.next() & 255);
+        size = config[18] == 0 ? 19 : 21 + convert(u32, config[9]);
+        if r.chance(15) { size = size + r.below(5) - 2; }
+        if r.chance(5) { size = mux_config_size(r, 0, 290); }
+    } else {
+        size = mux_config_size(r, 2, 100);
+    }
+    h.status(hme_muxer_audio(m, codec, sample_rate, channels, delay, &config[0], size));
+}
+
+fn mux_duration(r: MuxRandom*): f64 {
+    var kind = r.below(20);
+    if kind == 0 { return 0.0; }
+    if kind == 1 { return 1e-9; }
+    if kind == 2 { return r.unit() * 2.0; }
+    if kind == 3 { return r.unit() * 1e6; }
+    if kind == 4 { return 1e6; }
+    if kind == 5 { return -1.0 / 30.0; }
+    if kind == 6 { return bits(f64, 9221120237041090560); } // NaN
+    if kind == 7 { return 1e300; }
+    if kind == 8 { return 47000.0 + r.unit() * 2000.0; } // around the end of the 32-bit field at 90 kHz
+    if kind == 9 { return 1.0 / 23.976; }
+    if kind == 10 { return 1.0 / 29.97; }
+    if kind == 11 { return 1024.0 / 44100.0; }
+    if kind == 12 { return 960.0 / 48000.0; }
+    if kind == 13 { return 1024.0 / 48000.0; }
+    if kind == 14 { return 0.5 + r.unit(); }
+    return 1.0 / 30.0;
+}
+
+fn mux_sample(m: Muxer*, r: MuxRandom*, h: MuxHash*, track: u32): void {
+    var kind = r.below(20);
+    var size = r.below(200000);
+    if kind == 0 { size = 2147483647 - r.below(1000); }
+    if kind == 1 { size = 2147483648 + r.below(1000); }
+    if kind == 2 { size = r.next(); }
+    var seconds = r.chance(80) ? (track == 0 ? 1.0 / 30.0 : 1024.0 / 44100.0) : mux_duration(r);
+    var is_key: u32 = r.chance(70) ? (r.chance(20) ? 1 : 0) : r.next();
+    h.status(hme_muxer_sample(m, track, size, seconds, is_key));
+}
+
+// A random sequence of every call, finished in every way.
+fn mux_random_case(seed: u64): u64 {
+    var r = mux_random(seed);
+    var h: MuxHash = {value: 14695981039346656037};
+    var m = hme_muxer_create();
+    if r.chance(70) {
+        mux_video(m, &r, &h);
+        if r.chance(70) { mux_audio(m, &r, &h); }
+    }
+    var steps = 1 + r.below(r.chance(10) ? 2000 : 200);
+    for (var step: u32 = 1; step <= steps; step++) {
+        var choice = r.below(1000);
+        if choice < 8 {
+            mux_video(m, &r, &h);
+        } else if choice < 16 {
+            mux_audio(m, &r, &h);
+        } else if choice < 940 {
+            var track: u32 = r.chance(60) ? 0 : 1;
+            if r.chance(3) { track = 2 + r.below(5); }
+            mux_sample(m, &r, &h, track);
+        } else if choice < 955 {
+            h.header(m, hme_muxer_faststart(m));
+        } else if choice < 962 {
+            h.header(m, hme_muxer_begin(m));
+        } else if choice < 975 {
+            h.header(m, hme_muxer_end(m));
+            h.word(hme_muxer_mdat_size(m));
+        } else if choice < 985 {
+            h.header(m, hme_muxer_init_segment(m));
+        } else {
+            h.header(m, hme_muxer_fragment(m));
+        }
+    }
+    h.header(m, hme_muxer_faststart(m));
+    h.header(m, hme_muxer_end(m));
+    h.word(hme_muxer_mdat_size(m));
+    h.header(m, hme_muxer_init_segment(m));
+    h.header(m, hme_muxer_fragment(m));
+    hme_muxer_destroy(m);
+    return h.value;
+}
+
+// A valid H.264 SPS (High, level 3.1) and PPS, and the AudioSpecificConfig of AAC-LC at 48 kHz in stereo.
+var MuxSps: u8[12] = {103, 100, 0, 31, 172, 217, 64, 80, 5, 187, 1, 16};
+var MuxPps: u8[4] = {104, 235, 227, 203};
+var MuxAac: u8[2] = {17, 144};
+
+fn mux_opus_head(channels: u8, family: u8, out: u8*): u32 {
+    var magic: u8* = "OpusHead";
+    for (var i: usize = 0; i < 8; i++) { out[i] = magic[i]; }
+    out[8] = 1;
+    out[9] = channels;
+    out[10] = 56; out[11] = 1;               // pre-skip 312
+    out[12] = 128; out[13] = 187; out[14] = 0; out[15] = 0; // 48000
+    out[16] = 0; out[17] = 0;                // gain
+    out[18] = family;
+    if family == 0 { return 19; }
+    out[19] = channels > 1 ? channels - 1 : 1; // streams
+    out[20] = channels > 1 ? 1 : 0;            // coupled
+    for (var c: u8 = 0; c < channels; c++) { out[21 + convert(usize, c)] = c; }
+    return 21 + convert(u32, channels);
+}
+
+// The stories: files that the random cases reach only rarely.
+fn mux_story(story: u32): u64 {
+    var h: MuxHash = {value: 14695981039346656037};
+    var m = hme_muxer_create();
+    var head: u8[40] = default;
+    if story == 0 {
+        // More than 4 GiB of media in a fast-start file and in a seekable one: co64 offsets.
+        h.status(hme_muxer_video(m, 1920, 1080, 1, &MuxSps[0], 12, &MuxPps[0], 4));
+        h.status(hme_muxer_audio(m, 0, 48000, 2, 1024, &MuxAac[0], 2));
+        for (var i: u32 = 0; i < 40; i++) {
+            h.status(hme_muxer_sample(m, 0, 150000000 + i, 1.0 / 30.0, i % 10 == 0 ? 1 : 0));
+            h.status(hme_muxer_sample(m, 1, 600, 1024.0 / 48000.0, 1));
+        }
+        h.header(m, hme_muxer_faststart(m));
+        h.header(m, hme_muxer_begin(m));
+        h.header(m, hme_muxer_end(m));
+        h.word(hme_muxer_mdat_size(m));
+    } else if story == 1 {
+        // Audio that starts later than the video (an edit list), AAC with two delays.
+        h.status(hme_muxer_video(m, 640, 360, 0, &MuxSps[0], 12, &MuxPps[0], 4));
+        h.status(hme_muxer_audio(m, 0, 44100, 1, 2112, &MuxAac[0], 2));
+        for (var i: u32 = 0; i < 90; i++) {
+            h.status(hme_muxer_sample(m, 0, 3000 + i * 7, 1.0 / 29.97, i % 30 == 0 ? 1 : 0));
+            h.status(hme_muxer_sample(m, 1, 300 + i, 1024.0 / 44100.0, 1));
+        }
+        h.header(m, hme_muxer_faststart(m));
+    } else if story == 2 {
+        // Opus in stereo and in 6 channels with a mapping: roll groups (sgpd, sbgp), fragmented and fast-start.
+        var size = mux_opus_head(2, 0, &head[0]);
+        h.status(hme_muxer_video(m, 1280, 720, 1, &MuxSps[0], 12, &MuxPps[0], 4));
+        h.status(hme_muxer_audio(m, 1, 48000, 2, 312, &head[0], size));
+        h.header(m, hme_muxer_init_segment(m));
+        for (var i: u32 = 0; i < 120; i++) {
+            h.status(hme_muxer_sample(m, 0, 5000 + i, 1.0 / 30.0, i % 60 == 0 ? 1 : 0));
+            h.status(hme_muxer_sample(m, 1, 200 + i, 960.0 / 48000.0, 1));
+            if i % 30 == 29 { h.header(m, hme_muxer_fragment(m)); }
+        }
+        hme_muxer_destroy(m);
+        m = hme_muxer_create();
+        size = mux_opus_head(6, 1, &head[0]);
+        h.status(hme_muxer_audio(m, 1, 48000, 6, 312, &head[0], size));
+        for (var i: u32 = 0; i < 50; i++) { h.status(hme_muxer_sample(m, 1, 400 + i, 960.0 / 48000.0, 1)); }
+        h.header(m, hme_muxer_faststart(m));
+    } else if story == 3 {
+        // A fragment of more than 2 GiB is refused, and the next one still works.
+        h.status(hme_muxer_video(m, 64, 48, 0, &MuxSps[0], 12, &MuxPps[0], 4));
+        h.header(m, hme_muxer_init_segment(m));
+        for (var i: u32 = 0; i < 3; i++) { h.status(hme_muxer_sample(m, 0, 1000000000, 1.0 / 30.0, 1)); }
+        h.header(m, hme_muxer_fragment(m));
+        h.status(hme_muxer_sample(m, 0, 1000, 1.0 / 30.0, 1));
+        h.header(m, hme_muxer_fragment(m));
+    } else {
+        // Refused calls on an empty muxer and with impossible arguments.
+        h.header(m, hme_muxer_faststart(m));
+        h.header(m, hme_muxer_fragment(m));
+        h.status(hme_muxer_sample(m, 0, 100, 1.0 / 30.0, 1));
+        h.status(hme_muxer_sample(m, 7, 100, 1.0 / 30.0, 1));
+        h.status(hme_muxer_video(m, 0, 0, 0, &MuxSps[0], 3, &MuxPps[0], 4));
+        h.status(hme_muxer_video(m, 65536, 48, 0, &MuxSps[0], 12, &MuxPps[0], 4));
+        h.status(hme_muxer_audio(m, 9, 48000, 2, 0, &MuxAac[0], 2));
+        h.status(hme_muxer_audio(m, 0, 0, 2, 0, &MuxAac[0], 2));
+        h.header(m, hme_muxer_init_segment(m));
+        h.word(hme_muxer_mdat_size(m));
+    }
+    hme_muxer_destroy(m);
+    return h.value;
+}
+
+var RandomCases: u32 = 240;
+var Stories: u32 = 5;
+
+var Expected: u64[245] = {
+    17340576580656686794, 8739736681347729448, 7373828755711073002, 9628143563815725317, 7708344086194551521,
+    2083568646842568876, 14790046734328984609, 15828477235357280807, 10777319793495474941, 12036979628650847208,
+    9331007923331761053, 5822229471842846813, 16628922011730054807, 435202200489269408, 16151541250361107931,
+    5289726632395720314, 17983044401776921177, 1844650318609637381, 4345568647918097094, 7254500379701171469,
+    15007136277323662253, 1278279258272868530, 2841415743294557890, 5450745669511500159, 17835965943154490877,
+    9435238326800574438, 7432909832628187916, 430320504860320531, 12483659570213830519, 1277997933215067185,
+    16622643260679808240, 8706101610101896671, 17133789958407789131, 7954077176783011735, 2092515343006252221,
+    11955849206004987171, 5430390589268893272, 3813868516636248159, 10650560976642108461, 15910428923926402410,
+    14973884532696180374, 4407576119942014713, 3454571141917604928, 4677559264638641663, 5292681269153417245,
+    5123823125570371481, 9659580047817810011, 12204919700317747440, 10171413666330130479, 529821329034332965,
+    6615040223332110710, 4759430730233942345, 1109228517747505289, 6042423761148938989, 3241583217478585857,
+    15260528906612763295, 796415588643127219, 15748833785397580031, 5265823967044514410, 8624602154171481608,
+    7009222943843952679, 5091850662579047255, 17457050036697454566, 81870226313335386, 17867421231081742337,
+    11548965732860844218, 13904903678177086897, 4451158779498963365, 15992598989003043074, 17683185933118823553,
+    2623481528011961918, 5490789961748596545, 11439991870517778563, 16443386999860254558, 15293841842779817053,
+    7372439125454270619, 7865846980386716676, 13753740214173560733, 6397659183462366961, 17733469113446860089,
+    13803176600073501545, 1206490532575378571, 4693729266933055263, 6137250448750976251, 2228919340785099095,
+    15199126982824397050, 17311883130061596189, 2395982734769886402, 6637665937770470467, 6324594931912127345,
+    16942705946675978265, 17463005569988317384, 6234558032617245824, 12825283678150490796, 17880245176948614934,
+    15473013042804220513, 6772505383878257115, 2476875174419550542, 7846277018446876640, 4563637815145480394,
+    8933047445116319542, 14275752290901614463, 11148213879431319485, 11984737608124976475, 17572273086947065546,
+    13762120554903564555, 15228472521567050592, 6822774798908386055, 7786551203990665868, 6324391464555522947,
+    3946415731226974712, 18308962716017557568, 14116195887621116473, 8487318142419569647, 4469980944852789611,
+    257755400444739835, 11445235691386360419, 1346361118560561141, 15849753006621015345, 9309190086055455882,
+    1979452860289323718, 10427072422020909607, 2701158694810602275, 4295955219486575619, 14676942782801974592,
+    6600960568362316249, 14200443544963743671, 16793420383032690935, 536530353376178991, 3500502926682876442,
+    4940907559104441999, 6799548472103672677, 1443085370327009680, 14676253765928734336, 8556045091165726250,
+    980567726993215019, 17392456367247458353, 7228367936075739366, 11339534789238644806, 7450187243304589756,
+    2315699207396018161, 4450876818678384840, 13716788709773172092, 11795957241296378225, 12885808910412069762,
+    77927365921635647, 3990534123078632531, 14309375296776783727, 8642869080519042908, 16973117862620613086,
+    10938390137805921561, 5657785305269999214, 13430647286743890253, 6792208979838129347, 6290933259400043556,
+    517962297945570899, 3916456926826323903, 3641676296742946930, 16243709576443261832, 14167854721133138500,
+    6934327242485436370, 18262456943091402669, 7950857085095456515, 635759738700704554, 16446866124613871876,
+    1827288611337263755, 12305881401320338587, 8381052307884034947, 12125606148366400328, 16936164015164419273,
+    12445834695038772625, 354003573330594841, 2869588792223379719, 8778791094381643687, 16535056665537510818,
+    15024738804008650654, 10980362009579391329, 15502212599304851169, 8317685750002304143, 11187903823139630947,
+    15451853172430148356, 18139187190086559750, 11036570566213181813, 5821794431408059230, 4340425224187368574,
+    18345609012971064657, 12088543054707515497, 5578122103177882261, 1952738692575867402, 16456408453294325744,
+    790426488251010519, 104536552038856098, 10977619699310324750, 4990823612644165334, 8348127446236955119,
+    17468788136105481955, 2905866487332226072, 3577678286019340125, 5286496618752745413, 12289475826624020597,
+    8354205637556013865, 6814164775814384580, 15765090417877729150, 18316659522328616669, 7848800698826211145,
+    16104417024584479593, 10208140410739147941, 3611214670349283400, 16374140648613848575, 2571455647559369775,
+    3406130212882772060, 261177679200595623, 18070080909993584899, 16300543206521123725, 7648759053117442419,
+    15073146971033502935, 970847059379502333, 5342612134168146092, 17818444511026286116, 17315990951983243610,
+    17991152534179020372, 9738770777308603616, 6230479450393063208, 9067334537429288962, 11434531346596383309,
+    13111604750522383460, 11443888989574467771, 8831271349272339186, 13677615123334525135, 3759921859786479466,
+    11439042439057396828, 9170374983956243462, 10044558464689884061, 16265580682361888885, 14798964481613635213,
+    17259112654465801832, 111645944671218365, 18205900889014584606, 829800301033985005, 1745142133001342457,
+    15459041043047595833, 4756636868915188141, 13482906222692720731, 9616129354280997941, 4804255587587719511
+};
+
+for (var c: u32 = 0; c < RandomCases + Stories; c++) {
+    var value = c < RandomCases ? mux_random_case(convert(u64, c) + 1) : mux_story(c - RandomCases);
+    if PrintTable {
+        write_unsigned(value);
+        write_text(c + 1 < RandomCases + Stories ? ",\n" : "\n");
+    } else if value != Expected[c] {
+        write_text("case ");
+        write_unsigned(convert(u64, c));
+        write_text(" differs\n");
+        failures += 1;
+    }
+}
+if !PrintTable {
+    check("leak", live == 0, convert(i64, live));
+    if failures == 0 {
+        write_text("muxer hashes passed\n");
+    } else {
+        write_unsigned(convert(u64, failures));
+        write_text(" muxer hash failures\n");
+        guest_exit(1);
+    }
+}

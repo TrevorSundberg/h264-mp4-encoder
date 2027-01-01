@@ -1,0 +1,735 @@
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md)
+//
+// Compiling Tower programs to WebAssembly modules.
+//
+// Three routes, chosen with H264_WASM_PIPELINE (default "lto" with wasi-sdk 35):
+//   object  Tower writes the program's wasm object itself, with the wasm features of wasi-sdk 35 (and simd128
+//           for the SIMD flavor), static addresses and no imports from the host (failed checks become
+//           `unreachable`); clang compiles Tower's runtime IR beside it (allocator, memcpy, ...) and wasm-ld
+//           links the two.
+//   ir      Tower writes optimized LLVM IR with the same features. clang compiles it, then uses the
+//           same link step as the object route.
+//   lto     as ir, but clang -O2 -flto writes bitcode and wasm-ld optimizes the units together; meant for wasi-sdk
+//           35's clang and wasm-ld (CLANG, WASM_LD). sdk.tower supplies these tools by default.
+// These modules have no C library. --no-builtins prevents later optimization
+// from introducing calls such as strlen and wcslen for their string loops.
+import tower;
+import library.bytes;
+import library.bytes_types;
+import library.vector;
+import library.libc;
+import system;
+import library.build_text;
+import library.wasm_package;
+import sdk;
+import release;
+
+// Reactor: a library module (--library) linked by wasm-ld; Command: a WASI program; Program: a program linked by
+// tower itself (its module initializers run in tower_main), as the Tower tests are built.
+enum WasmKind: u8 { Reactor, Command, Program }
+
+// Which imports a finished module may have.
+enum ImportPolicy: u8 {
+    None,       // runs with an empty import object
+    Bridge,     // only the JavaScript bridge's "env"."jsb_*" functions (library/js.tower)
+    Wasi,       // only "wasi_snapshot_preview1" functions
+    Program     // the bridge's functions and Tower's host functions (tower.trap, tower.print)
+}
+
+enum WasmPipeline: u8 { Object, Ir, Lto }
+
+struct WasmTarget {
+    name: u8*;          // also the directory of its intermediate files, build/wasm/<name>
+    output: u8*;
+    entry: u8*;         // the Tower program, or several separated by spaces: each is compiled on its own (a "unit")
+                        // and the objects are linked together
+    // More units, separated by spaces, that call the JavaScript bridge from a module that must stay import-free (the
+    // core, which carries the worker's program): compiled as the glue is (--optimize size, without C's object rule),
+    // their "env"."jsb_*" imports become slots of the function table that the module's connector fills
+    // (wasm_connect_bridge in library.wasm_package, Tower library/js/worker.mjs). Null: none.
+    bridge_units: u8*;
+    // The module imports its memory ("env"."memory", linked with --import-memory) instead of making one: the glue,
+    // which starts in the memory of the decoder that unpacked it, so that the page keeps one memory
+    // (Tower library/js/packed.mjs). Its initial pages go into the custom section hme.memory (wasm_note_memory_import).
+    memory_import: bool;
+    worker_script: u8*;  // optional source for import embedded.worker
+    kind: WasmKind;
+    simd: bool;
+    names: bool;        // keep the name section, so that profilers can name functions
+    stack: u32;
+    imports: ImportPolicy;
+    cli: bool;          // built only with --cli (the command line and the test modules)
+    size: bool;         // tower --optimize size: every function minsize (as clang -Oz), unless it asks for speed
+    link: u8*;          // more wasm-ld options, separated by spaces, or null
+    exports: u8*;       // the exports to keep, separated by spaces, or null for all
+    objects: bool;      // C's object rule for addresses (tower --address-semantics object): offsets fold into loads
+    browser_entry: u8*; // self-contained browser module with this exported entry, or null for a separate Wasm file
+    asyncify: bool;     // a test program that also gets <output>.asyncify.wasm, for Node without JSPI (wasm_asyncify)
+}
+
+struct Toolchain {
+    tools: WasmTools;
+    release: TowerRelease;
+    clang: u8*;
+    linker: u8*;
+    pipeline: WasmPipeline;
+    jobs: i32;
+    names: bool;                // keep every module's name section (--names)
+    slp_off: bool;              // --slp-vectorization off (see slp_arguments)
+}
+
+// The wasm features of wasi-sdk 35's clang, as clang and tower spell them.
+var ClangFeatures: u8* = "-mbulk-memory -mnontrapping-fptoint -msign-ext -mmutable-globals -mmultivalue -mreference-types -mextended-const";
+var TowerFeatures: u8* = "+bulk-memory,+nontrapping-fptoint,+sign-ext,+mutable-globals,+multivalue,+reference-types,+extended-const";
+
+// Only the parent may install the SDK for the build workers.
+fn toolchain_open(t: Toolchain*, probe: bool): void {
+    release_open(&t.release);
+    var windows = system_is_windows();
+    t.clang = environment("CLANG", windows ? "clang" : "clang-19");
+    t.linker = environment("WASM_LD", windows ? "wasm-ld" : "wasm-ld-19");
+    t.slp_off = !text_equal(environment("H264_SLP", "off"), "on");
+    var pipeline = environment("H264_WASM_PIPELINE", null);
+    if environment("CLANG", null) == null && environment("WASM_LD", null) == null {
+        sdk_open(&t.tools, probe);
+        t.clang = t.tools.clang.data;
+        t.linker = t.tools.linker.data;
+        if pipeline == null { pipeline = "lto"; }
+    }
+    if pipeline == null || text_equal(pipeline, "object") {
+        t.pipeline = WasmPipeline.Object;
+    }
+    else if text_equal(pipeline, "ir") { t.pipeline = WasmPipeline.Ir; }
+    else if text_equal(pipeline, "lto") { t.pipeline = WasmPipeline.Lto; }
+    else { fail("H264_WASM_PIPELINE must be object, ir or lto, not ", pipeline); }
+}
+
+fn toolchain_describe(t: Toolchain*, out: ByteBuffer*): void {
+    text_add(out, "Tower ");
+    text_add(out, t.release.driver ?? t.release.executable);
+    if t.pipeline == WasmPipeline.Object { text_add(out, ", route object"); }
+    else {
+        text_add(out, t.pipeline == WasmPipeline.Lto ? ", route lto (Tower IR + " : ", route ir (Tower IR + ");
+        text_add(out, t.clang);
+        text_add(out, ")");
+    }
+    text_add(out, ", small aggregates in registers");
+    text_add(out, t.slp_off ? ", no SLP vectorization in tower" : "");
+    text_add(out, "\n");
+}
+
+fn toolchain_close(t: Toolchain*): void {
+    sdk_close(&t.tools);
+}
+
+// Arguments of a command: copies, freed by arguments_dispose. The list ends with a null for execvp.
+struct Arguments { items: vector(u8*); }
+
+fn arguments_add(a: Arguments*, text: u8*): void {
+    if !vector_push(&a.items, text_copy(text)) { out_of_memory(); }
+}
+
+// Splits on spaces.
+fn arguments_add_words(a: Arguments*, words: u8*): void {
+    var length = strlen(words);
+    var start: usize = 0;
+    for (var at: usize = 0; at <= length; at++) {
+        if at < length && words[at] != b' ' { continue; }
+        if at > start {
+            if !vector_push(&a.items, text_copy_bytes(words + start, at - start)) { out_of_memory(); }
+        }
+        start = at + 1;
+    }
+}
+
+fn arguments_end(a: Arguments*): u8** {
+    if !vector_push(&a.items, null) { out_of_memory(); }
+    return a.items.data;
+}
+
+fn arguments_dispose(a: Arguments*): void {
+    foreach (var item in &a.items) { if item != null { free(item); } }
+    vector_dispose(&a.items);
+}
+
+// Writes "$ command" to the log.
+fn log_command(a: Arguments*, log: i64): void {
+    var line: ByteBuffer = default;
+    defer bytes_dispose(&line);
+    text_add(&line, "$");
+    foreach (var item in &a.items) {
+        if item == null { continue; }
+        text_add(&line, " ");
+        text_add(&line, item);
+    }
+    text_add(&line, "\n");
+    write_all(log, line.data, line.length);
+}
+
+// Runs a command with its output going to `log`, after writing the command line there. False when it fails.
+fn run_logged(a: Arguments*, log: i64): bool {
+    log_command(a, log);
+    // This process is the build worker. Its stdout and stderr already point to the log.
+    var status = process_run(arguments_end(a), null);
+    if status != 0 {
+        var line: ByteBuffer = default;
+        defer bytes_dispose(&line);
+        text_add(&line, "exit status ");
+        text_add_signed(&line, status);
+        text_add(&line, "\n");
+        write_all(log, line.data, line.length);
+    }
+    return status == 0;
+}
+
+fn compiler_arguments(t: Toolchain*, a: Arguments*, source: u8*): void {
+    arguments_add(a, t.release.executable);
+    if t.release.driver != null { arguments_add(a, t.release.driver); }
+    arguments_add(a, source);
+    arguments_add(a, "--project-root");
+    arguments_add(a, ".");
+}
+
+// Passing small aggregates in registers reduces the glue size by a fifth.
+fn abi_arguments(a: Arguments*): void {
+    arguments_add(a, "--small-aggregates");
+    arguments_add(a, "registers");
+}
+
+// Keep the established two-stage optimization settings with the portable LLVM 20 compiler.
+// The LTO step in wasi-sdk 35 does SLP vectorization. H264_SLP=on also enables it in Tower.
+fn slp_arguments(t: Toolchain*, a: Arguments*): void {
+    if !t.slp_off { return; }
+    arguments_add(a, "--slp-vectorization");
+    arguments_add(a, "off");
+}
+
+// --target-features for tower: wasi-sdk 35's set, plus simd128 for the SIMD flavor.
+fn feature_arguments(target: WasmTarget*, a: Arguments*): void {
+    var features: ByteBuffer = default;
+    defer bytes_dispose(&features);
+    text_add(&features, TowerFeatures);
+    if target.simd { text_add(&features, ",+simd128"); }
+    arguments_add(a, "--target-features");
+    arguments_add(a, features.data);
+}
+
+// Names that an object leaves undefined and that start with `prefix`, one per line (the import section of a
+// relocatable wasm object lists them).
+fn collect_object_imports(object: u8*, prefix: u8*, names: ByteBuffer*): void {
+    var data: ByteBuffer = default;
+    defer bytes_dispose(&data);
+    file_read_or_fail(object, &data);
+    var imports: ByteBuffer = default;
+    defer bytes_dispose(&imports);
+    if !wasm_list_imports(data.data, data.length, &imports) { fail("cannot read the imports of ", object); }
+    var at: usize = 0;
+    while at < imports.length {
+        var end = bytes_find(imports.data, imports.length, at, "\n", 1);
+        // "module.name kind"
+        var dot = bytes_find(imports.data, end, at, ".", 1);
+        var space = bytes_find(imports.data, end, dot, " ", 1);
+        if dot < end && space < end && space > dot + 1 {
+            var name = imports.data + dot + 1;
+            var length = space - dot - 1;
+            if length >= strlen(prefix) && memcmp(name, prefix, strlen(prefix)) == 0 {
+                text_add_bytes(names, name, length);
+                text_add_byte(names, b'\n');
+            }
+        }
+        at = end + 1;
+    }
+}
+
+// Compiles one target. Runs in a child process of its own; everything it prints goes to `log`.
+fn wasm_compile(t: Toolchain*, target: WasmTarget*, log: i64): bool {
+    var directory: ByteBuffer = default;
+    defer bytes_dispose(&directory);
+    path_join(&directory, "build/wasm", target.name);
+    tree_remove_or_fail(directory.data);
+    directory_make_or_fail(directory.data);
+    var file: ByteBuffer = default;
+    defer bytes_dispose(&file);
+    // Bridge units follow the regular units. All flavors read the same files.
+    var sources: Arguments = default;
+    defer arguments_dispose(&sources);
+    arguments_add_words(&sources, target.entry);
+    var regular = sources.items.length;
+    if target.bridge_units != null { arguments_add_words(&sources, target.bridge_units); }
+    var units = sources.items;
+    if target.kind == WasmKind.Program { return wasm_compile_program(t, target, &units, log); }
+    var reactor = target.kind == WasmKind.Reactor;
+    var triple = reactor ? "wasm32-unknown-unknown" : "wasm32-wasip1";
+    var object_route = t.pipeline == WasmPipeline.Object;
+    var lto = t.pipeline == WasmPipeline.Lto;
+    var target_flag: ByteBuffer = default;
+    defer bytes_dispose(&target_flag);
+    text_set(&target_flag, "--target=");
+    text_add(&target_flag, triple);
+
+    // 1. Each unit: a wasm object from tower, or tower's optimized IR compiled by clang.
+    var objects: vector(u8*) = default;
+    defer names_dispose(&objects);
+    var object: ByteBuffer = default;
+    defer bytes_dispose(&object);
+    var ir: ByteBuffer = default;
+    defer bytes_dispose(&ir);
+    for (var i: usize = 0; i < units.length; i++) {
+        text_set(&object, directory.data);
+        text_add(&object, "/unit");
+        text_add_unsigned(&object, i);
+        text_set(&ir, object.data);
+        text_add(&object, ".o");
+        text_add(&ir, ".ll");
+        if !vector_push(&objects, text_copy(object.data)) { out_of_memory(); }
+        var bridge_unit = i >= regular;
+        {
+            var a: Arguments = default;
+            defer arguments_dispose(&a);
+            compiler_arguments(t, &a, units.data[i]);
+            if target.worker_script != null {
+                text_set(&file, "worker=");
+                text_add(&file, target.worker_script);
+                arguments_add(&a, "--embed-text");
+                arguments_add(&a, file.data);
+            }
+            arguments_add(&a, "--no-builtins");
+            if reactor { arguments_add(&a, "--library"); }
+            arguments_add(&a, "--target");
+            arguments_add(&a, triple);
+            feature_arguments(target, &a);
+            if reactor { arguments_add(&a, "--no-tower-imports"); }
+            if target.size || bridge_unit {
+                arguments_add(&a, "--optimize");
+                arguments_add(&a, "size");
+            }
+            if target.objects && !bridge_unit {
+                arguments_add(&a, "--address-semantics");
+                arguments_add(&a, "object");
+            }
+            abi_arguments(&a);
+            slp_arguments(t, &a);
+            if object_route {
+                arguments_add(&a, "--relocation-model");
+                arguments_add(&a, "static");
+                arguments_add(&a, "--emit");
+                arguments_add(&a, "object");
+                arguments_add(&a, "-o");
+                arguments_add(&a, object.data);
+            } else {
+                arguments_add(&a, "--emit");
+                arguments_add(&a, "llvm-optimized");
+                arguments_add(&a, "-o");
+                arguments_add(&a, ir.data);
+            }
+            if !run_logged(&a, log) { return false; }
+        }
+        if !object_route {
+            var a: Arguments = default;
+            defer arguments_dispose(&a);
+            arguments_add(&a, t.clang);
+            arguments_add(&a, target_flag.data);
+            arguments_add(&a, "-O2");
+            if lto { arguments_add(&a, "-flto"); }
+            arguments_add_words(&a, ClangFeatures);
+            if target.simd { arguments_add(&a, "-msimd128"); }
+            arguments_add(&a, "-Wno-override-module");
+            arguments_add(&a, "-c");
+            arguments_add(&a, ir.data);
+            arguments_add(&a, "-o");
+            arguments_add(&a, object.data);
+            if !run_logged(&a, log) { return false; }
+        }
+    }
+
+    // 2. Tower's runtime (allocator, memcpy/memmove/memset, strict float helpers), as tower compiles it.
+    var runtime_ll: ByteBuffer = default;
+    defer bytes_dispose(&runtime_ll);
+    path_join(&runtime_ll, t.release.sdk, reactor ? "runtime-wasm32.ll" : "runtime-wasip1.ll");
+    var runtime_o: ByteBuffer = default;
+    defer bytes_dispose(&runtime_o);
+    path_join(&runtime_o, directory.data, "runtime.o");
+    {
+        var a: Arguments = default;
+        defer arguments_dispose(&a);
+        arguments_add(&a, t.clang);
+        arguments_add(&a, target_flag.data);
+        arguments_add(&a, "-O2");
+        arguments_add_words(&a, ClangFeatures);
+        if target.simd { arguments_add(&a, "-msimd128"); }
+        arguments_add(&a, "-ffreestanding");
+        arguments_add(&a, "-fno-builtin");
+        arguments_add(&a, "-mllvm");
+        arguments_add(&a, "-disable-loop-idiom-all");
+        arguments_add(&a, "-Wno-override-module");
+        arguments_add(&a, "-c");
+        arguments_add(&a, runtime_ll.data);
+        arguments_add(&a, "-o");
+        arguments_add(&a, runtime_o.data);
+        if !run_logged(&a, log) { return false; }
+    }
+
+    // 3. Functions that may stay undefined and become imports.
+    var undefined: ByteBuffer = default;
+    defer bytes_dispose(&undefined);
+    var exports: vector(u8*) = default;
+    defer names_dispose(&exports);
+
+    for (var u: usize = 0; u < objects.length; u++) {
+        var unit = objects.data[u];
+        var calls_bridge = target.imports == ImportPolicy.Bridge || u >= regular;
+        if lto {
+            // Bitcode: the declarations of the unit's IR (unitN.ll beside unitN.o).
+            var source: ByteBuffer = default;
+            defer bytes_dispose(&source);
+            text_add_bytes(&source, unit, strlen(unit) - 2);
+            text_add(&source, ".ll");
+            var text: ByteBuffer = default;
+            defer bytes_dispose(&text);
+            file_read_or_fail(source.data, &text);
+
+            if calls_bridge { wasm_ir_declarations(&text, "@jsb_", &undefined); }
+            wasm_ir_exports(&text, target.exports, &exports);
+            continue;
+        }
+
+        if calls_bridge { collect_object_imports(unit, "jsb_", &undefined); }
+    }
+    var allowed: ByteBuffer = default;
+    defer bytes_dispose(&allowed);
+    path_join(&allowed, directory.data, "imports.txt");
+    file_write_or_fail(allowed.data, undefined.data, undefined.length);
+
+    // 4. Link.
+    var linked: ByteBuffer = default;
+    defer bytes_dispose(&linked);
+    path_join(&linked, directory.data, "linked.wasm");
+    {
+        var a: Arguments = default;
+        defer arguments_dispose(&a);
+        arguments_add(&a, t.linker);
+        arguments_add(&a, "--no-entry");
+        if target.memory_import { arguments_add(&a, "--import-memory"); }
+        arguments_add(&a, "--export-memory");
+        arguments_add(&a, "--stack-first");
+        arguments_add(&a, "-z");
+        text_set(&file, "stack-size=");
+        text_add_unsigned(&file, target.stack);
+        arguments_add(&a, file.data);
+        arguments_add(&a, "-O2");
+        if lto {
+            arguments_add(&a, "--lto-O2");
+            // LTO compiles inside wasm-ld: the features that clang got as -m options, for every function (clang
+            // does not write them into the functions of an IR input).
+            text_set(&file, "-mattr=");
+            text_add(&file, TowerFeatures);
+            if target.simd { text_add(&file, ",+simd128"); }
+            arguments_add(&a, "-mllvm");
+            arguments_add(&a, file.data);
+            foreach (var name in &exports) {
+                text_set(&file, "--export=");
+                text_add(&file, name);
+                arguments_add(&a, file.data);
+            }
+        }
+        arguments_add(&a, target.names || t.names ? "--strip-debug" : "--strip-all");
+        // Remove padding from linked Wasm operands in browser libraries, including
+        // the core and decoder. Keep code offsets stable in builds with debug names.
+        if reactor && !target.names && !t.names {
+            arguments_add(&a, "--compress-relocations");
+        }
+        if !reactor { arguments_add(&a, "--export=_start"); }
+        if target.link != null { arguments_add_words(&a, target.link); }
+        text_set(&file, "--allow-undefined-file=");
+        text_add(&file, allowed.data);
+        arguments_add(&a, file.data);
+        foreach (var unit in &objects) { arguments_add(&a, unit); }
+        arguments_add(&a, runtime_o.data);
+        arguments_add(&a, "-o");
+        arguments_add(&a, linked.data);
+        if !run_logged(&a, log) { return false; }
+    }
+    return wasm_finish(target, linked.data, log);
+}
+
+// Checks the imports and writes the output.
+fn wasm_finish(target: WasmTarget*, linked: u8*, log: i64): bool {
+    var module: ByteBuffer = default;
+    defer bytes_dispose(&module);
+    if !file_read(linked, &module) { return false; }
+    if target.bridge_units != null && wasm_connect_bridge(&module, "hme.bridge") < 0 {
+        var message = "build: the bridge units' imports cannot be connected (wasm_connect_bridge)\n";
+        write_all(log, message, strlen(message));
+        return false;
+    }
+    if target.memory_import && wasm_note_memory_import(&module, "hme.memory") < 0 {
+        var message = "build: the module does not import a memory without maximum as env.memory\n";
+        write_all(log, message, strlen(message));
+        return false;
+    }
+    var imports: ByteBuffer = default;
+    defer bytes_dispose(&imports);
+    if !wasm_list_imports(module.data, module.length, &imports) { return false; }
+    var ok = true;
+    var at: usize = 0;
+    while at < imports.length {
+        var end = bytes_find(imports.data, imports.length, at, "\n", 1);
+        var line = imports.data + at;
+        var allowed = false;
+        if target.imports == ImportPolicy.Wasi { allowed = text_starts(line, "wasi_snapshot_preview1."); }
+        if target.imports == ImportPolicy.Bridge { allowed = text_starts(line, "env.jsb_"); }
+        if target.memory_import && text_starts(line, "env.memory memory\n") { allowed = true; }
+        if target.imports == ImportPolicy.Program { allowed = text_starts(line, "env.jsb_") || text_starts(line, "tower."); }
+        if !allowed {
+            var message = "build: import not allowed: ";
+            write_all(log, message, strlen(message));
+            write_all(log, line, end - at + 1);
+            ok = false;
+        }
+        at = end + 1;
+    }
+    if !ok { return false; }
+    if target.exports != null && wasm_keep_exports(&module, target.exports) < 0 { return false; }
+    parent_make_or_fail(target.output);
+    return file_write(target.output, module.data, module.length);
+}
+
+// Compiles the targets in parallel, `jobs` at a time, each in a child process that logs to
+// build/wasm/<name>.log; the logs are shown as the targets finish. Ends the build when one fails. A child is this
+// program again with `--compile <name>` (main.tower), as Windows has no fork.
+fn wasm_compile_all(t: Toolchain*, targets: WasmTarget*, count: usize): void {
+    var self: ByteBuffer = default;
+    defer bytes_dispose(&self);
+    if !platform_self(&self) { fail("cannot find the file of this program", null); }
+    var active: BuildJobs = default;
+    var starts: vector(i64) = default;
+    defer vector_dispose(&starts);
+    for (var i: usize = 0; i < count; i++) {
+        if !vector_push(&starts, 0) { out_of_memory(); }
+    }
+    directory_make_or_fail("build/wasm");
+    var next: usize = 0;
+    var failed = false;
+    var line: ByteBuffer = default;
+    defer bytes_dispose(&line);
+    toolchain_describe(t, &line);
+    say(line.data);
+    var log_path: ByteBuffer = default;
+    defer bytes_dispose(&log_path);
+    while active.count > 0 || (next < count && !failed) {
+        while next < count && active.count < convert(usize, t.jobs) && !failed {
+            var target = &targets[next];
+            text_set(&log_path, "build/wasm/");
+            text_add(&log_path, target.name);
+            text_add(&log_path, ".log");
+            starts.data[next] = milliseconds();
+            var args: u8*[5] = {self.data, "--compile", target.name, t.names ? "--names" : null, null};
+            job_start(&active, next, &args[0], log_path.data, false);
+            next++;
+        }
+        if active.count == 0 { break; }
+        var i: usize = 0;
+        var status = job_wait(&active, &i);
+        {
+            var target = &targets[i];
+            text_set(&log_path, "build/wasm/");
+            text_add(&log_path, target.name);
+            text_add(&log_path, ".log");
+            text_clear(&line);
+            text_add(&line, target.output);
+            text_add(&line, status == 0 ? " compiled in " : " FAILED after ");
+            text_add_signed(&line, milliseconds() - starts.data[i]);
+            text_add(&line, " ms\n");
+            say(line.data);
+            var output: ByteBuffer = default;
+            defer bytes_dispose(&output);
+            var have_log = file_read(log_path.data, &output);
+            if status != 0 {
+                failed = true;
+                if have_log { complain(output.data); }
+            }
+        }
+    }
+    if failed { fail("compiling to WebAssembly failed (logs in build/wasm)", null); }
+}
+
+// The log of the generator that writes `output`: build/wasm/generated/<name of output>.log.
+fn generator_log(path: ByteBuffer*, output: u8*): void {
+    text_set(path, "build/wasm/generated/");
+    text_add(path, path_name(output));
+    text_add(path, ".log");
+}
+
+// Emits the generated modules (`rows`: source, language, output, as made by generators), t.jobs at a time: runs
+// `tower SOURCE --emit LANGUAGE -o OUTPUT` for each input.
+fn generate_sources(t: Toolchain*, rows: vector(u8*)*): void {
+    var count = rows.length / 3;
+    // Check every input before starting jobs. An old generated module may still be on disk.
+    for (var i: usize = 0; i < count; i++) {
+        var source = rows.data[3 * i];
+        if !file_exists(source) { fail("missing shader source ", source); }
+    }
+    var active: BuildJobs = default;
+    var starts: vector(i64) = default;
+    defer vector_dispose(&starts);
+    directory_make_or_fail("build/wasm");
+    directory_make_or_fail("build/wasm/generated");
+    var line: ByteBuffer = default;
+    defer bytes_dispose(&line);
+    var log_path: ByteBuffer = default;
+    defer bytes_dispose(&log_path);
+    var next: usize = 0;
+    var failed = false;
+    while active.count > 0 || (next < count && !failed) {
+        while next < count && active.count < convert(usize, t.jobs) && !failed {
+            var i = next;
+            next++;
+            if !vector_push(&starts, milliseconds()) { out_of_memory(); }
+            var source = rows.data[3 * i];
+            var output = rows.data[3 * i + 2];
+            parent_make_or_fail(output);
+            generator_log(&log_path, output);
+            var log = log_open(log_path.data);
+            if log < 0 { fail("cannot write ", log_path.data); }
+            var a: Arguments = default;
+            compiler_arguments(t, &a, source);
+            arguments_add(&a, "--emit");
+            arguments_add_words(&a, rows.data[3 * i + 1]);
+            arguments_add(&a, "-o");
+            arguments_add(&a, output);
+            log_command(&a, log);
+            log_close(log);
+            job_start(&active, i, arguments_end(&a), log_path.data, true);
+            arguments_dispose(&a);
+        }
+        if active.count == 0 { break; }
+        var i: usize = 0;
+        var status = job_wait(&active, &i);
+        {
+            text_set(&line, rows.data[3 * i + 2]);
+            text_add(&line, status == 0 ? " emitted from " : " FAILED from ");
+            text_add(&line, rows.data[3 * i]);
+            text_add(&line, " in ");
+            text_add_signed(&line, milliseconds() - starts.data[i]);
+            text_add(&line, " ms\n");
+            say(line.data);
+            if status != 0 {
+                failed = true;
+                generator_log(&log_path, rows.data[3 * i + 2]);
+                var output: ByteBuffer = default;
+                defer bytes_dispose(&output);
+                if file_read(log_path.data, &output) { complain(output.data); }
+            }
+        }
+    }
+    if failed { fail("cannot emit the shaders (logs in build/wasm/generated)", null); }
+}
+
+// A program linked by tower itself: `tower SOURCE --target wasm32-unknown-unknown -o OUTPUT` (the Tower tests).
+fn wasm_compile_program(t: Toolchain*, target: WasmTarget*, units: vector(u8*)*, log: i64): bool {
+    var directory: ByteBuffer = default;
+    defer bytes_dispose(&directory);
+    path_join(&directory, "build/wasm", target.name);
+    var linked: ByteBuffer = default;
+    defer bytes_dispose(&linked);
+    path_join(&linked, directory.data, "linked.wasm");
+    var a: Arguments = default;
+    defer arguments_dispose(&a);
+    compiler_arguments(t, &a, units.data[0]);
+    arguments_add(&a, "--target");
+    var browser = target.browser_entry != null;
+    if browser {
+        parent_make_or_fail(target.output);
+        arguments_add(&a, "browser");
+        arguments_add(&a, "--emit");
+        arguments_add(&a, "esm");
+        arguments_add(&a, "--entry");
+        arguments_add(&a, target.browser_entry);
+    } else {
+        arguments_add(&a, "wasm32-unknown-unknown");
+    }
+    feature_arguments(target, &a);
+    abi_arguments(&a);
+    slp_arguments(t, &a);
+    arguments_add(&a, "-o");
+    arguments_add(&a, browser ? target.output : linked.data);
+    if !run_logged(&a, log) { return false; }
+    if browser { return true; }
+    if !wasm_finish(target, linked.data, log) { return false; }
+    return !target.asyncify || wasm_asyncify(t, target, log);
+}
+
+// Binaryen's wasm-opt: the npm package binaryen of devDependencies (JavaScript and WebAssembly), run by Node.
+var WasmOpt: u8* = "node_modules/binaryen/bin/wasm-opt";
+
+// Writes a line to the log of a compile.
+fn log_line(log: i64, text: u8*, detail: u8*): void {
+    write_all(log, text, strlen(text));
+    if detail != null { write_all(log, detail, strlen(detail)); }
+    write_all(log, "\n", 1);
+}
+
+// The variant of a test program for engines without JavaScript Promise Integration (Node 20 and 22):
+// <output>.asyncify.wasm, made by Binaryen's asyncify pass with jsb_await as the one import that unwinds
+// (library/js/fibers.mjs then runs its fibers that way), after the stack pointer is exported, before Binaryen may
+// reorder the globals. build/test/run.mjs takes these files where WebAssembly.Suspending is missing.
+fn wasm_asyncify(t: Toolchain*, target: WasmTarget*, log: i64): bool {
+    if !file_exists(WasmOpt) {
+        log_line(log, "build: the tests need Binaryen (node_modules/binaryen): run npm install first", null);
+        return false;
+    }
+    var module: ByteBuffer = default;
+    defer bytes_dispose(&module);
+    if !file_read(target.output, &module) { return false; }
+    if wasm_export_stack_pointer(&module) < 0 {
+        log_line(log, "build: the test program is damaged", null);
+        return false;
+    }
+    var exported: ByteBuffer = default;
+    defer bytes_dispose(&exported);
+    path_join(&exported, "build/wasm", target.name);
+    text_add(&exported, "/stack.wasm");
+    if !file_write(exported.data, module.data, module.length) { return false; }
+    var output: ByteBuffer = default;
+    defer bytes_dispose(&output);
+    text_add_bytes(&output, target.output, strlen(target.output) - strlen(".wasm"));
+    text_add(&output, ".asyncify.wasm");
+    {
+        var a: Arguments = default;
+        defer arguments_dispose(&a);
+        arguments_add(&a, environment("H264_BUILD_NODE", "node"));
+        arguments_add(&a, WasmOpt);
+        arguments_add(&a, exported.data);
+        arguments_add(&a, "--asyncify");
+        arguments_add(&a, "--pass-arg=asyncify-imports@env.jsb_await");
+        arguments_add(&a, "-O1");
+        arguments_add(&a, "-o");
+        arguments_add(&a, output.data);
+        if !run_logged(&a, log) { return false; }
+    }
+    if !file_read(output.data, &module) { return false; }
+    var names: ByteBuffer = default;
+    defer bytes_dispose(&names);
+    if !wasm_list_exports(module.data, module.length, &names) { return false; }
+    var wanted: u8*[3] = {"__stack_pointer", "asyncify_start_unwind", "jsb_async_callback"};
+    foreach (var name in &wanted) {
+        if !line_listed(&names, name) {
+            log_line(log, "build: the asyncify variant lacks the export ", name);
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether `name` is one of the lines of `lines` (each ending with a newline).
+fn line_listed(lines: ByteBuffer*, name: u8*): bool {
+    var length = strlen(name);
+    var at: usize = 0;
+    while at < lines.length {
+        var end = at;
+        while end < lines.length && lines.data[end] != 10 { end++; }
+        if end - at == length && memcmp(lines.data + at, name, length) == 0 { return true; }
+        at = end + 1;
+    }
+    return false;
+}

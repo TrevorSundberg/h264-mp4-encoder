@@ -1,0 +1,160 @@
+// SIMD kernels of the H.264 encoder: block differences, copies and picture borders.
+//
+// Copyright (C) Trevor Sundberg, MIT License (see LICENSE.md). Based on minih264, see THIRD_PARTY_LICENSES.md.
+import tower;
+import library.simd128;
+import library.sse2;
+import library.optimization;
+import .types;
+import common;
+
+[optimize(OptimizeAlwaysInline)]
+fn sad_lanes_16x8(a: Pixel*, a_stride: i32, b: Pixel*): v128 {
+    var sum = u16x8_extadd_pairwise_u8x16(abs_diff_u8(v128_load(a), v128_load(b)));
+    sum = add_sad_row(sum, v128_load(&a[a_stride]), v128_load(&b[16]));
+    a += 2 * a_stride;
+    sum = add_sad_row(sum, v128_load(a), v128_load(&b[32]));
+    sum = add_sad_row(sum, v128_load(&a[a_stride]), v128_load(&b[48]));
+    a += 2 * a_stride;
+    sum = add_sad_row(sum, v128_load(a), v128_load(&b[64]));
+    sum = add_sad_row(sum, v128_load(&a[a_stride]), v128_load(&b[80]));
+    a += 2 * a_stride;
+    sum = add_sad_row(sum, v128_load(a), v128_load(&b[96]));
+    return add_sad_row(sum, v128_load(&a[a_stride]), v128_load(&b[112]));
+}
+
+[optimize(OptimizeAlwaysInline)]
+fn sad_lanes_8x8(a: Pixel*, a_stride: i32, b: Pixel*): v128 {
+    var sum = u16x8_extadd_pairwise_u8x16(abs_diff_u8(load_2x8(a, a_stride), load_2x8(b, 16)));
+    a += 2 * a_stride;
+    sum = add_sad_row(sum, load_2x8(a, a_stride), load_2x8(b + 32, 16));
+    a += 2 * a_stride;
+    sum = add_sad_row(sum, load_2x8(a, a_stride), load_2x8(b + 64, 16));
+    a += 2 * a_stride;
+    return add_sad_row(sum, load_2x8(a, a_stride), load_2x8(b + 96, 16));
+}
+
+// The SADs of the four 8x8 quarters of a macroblock in sad[0..3], and their total. b has a stride of 16.
+fn sad_mb_8x8(a: Pixel*, a_stride: i32, b: Pixel*, sad: i32*): i32 {
+    var top = i32x4_extadd_pairwise_i16x8(sad_lanes_16x8(a, a_stride, b));
+    var bottom = i32x4_extadd_pairwise_i16x8(sad_lanes_16x8(a + 8 * a_stride, a_stride, b + 128));
+    var sum = i32x4_add(i32x4_shuffle(top, bottom, 0, 2, 4, 6), i32x4_shuffle(top, bottom, 1, 3, 5, 7));
+    v128_store(sad, sum);
+    sum = i32x4_add(sum, i32x4_shuffle(sum, sum, 2, 3, 2, 3));
+    sum = i32x4_add(sum, i32x4_shuffle(sum, sum, 1, 1, 1, 1));
+    return i32x4_extract_lane(sum, 0);
+}
+
+fn sad_mb_wh(a: Pixel*, a_stride: i32, b: Pixel*, wh: Point): i32 {
+    var sum: v128;
+    if wh.x == 16 {
+        sum = sad_lanes_16x8(a, a_stride, b);
+        if wh.y == 16 {
+            sum = i16x8_add(sum, sad_lanes_16x8(a + 8 * a_stride, a_stride, b + 128));
+        }
+    } else {
+        sum = sad_lanes_8x8(a, a_stride, b);
+        if wh.y == 16 {
+            sum = i16x8_add(sum, sad_lanes_8x8(a + 8 * a_stride, a_stride, b + 128));
+        }
+    }
+    return sum_lanes_u16(sum);
+}
+
+// s has a stride of 16. Both are 8-byte aligned.
+fn copy_8x8(d: Pixel*, d_stride: i32, s: Pixel*): void {
+    mm_storel_epi64(bits(m128i*, d), mm_loadl_epi64(bits(m128i*, s))); s += 16; d += d_stride;
+    mm_storel_epi64(bits(m128i*, d), mm_loadl_epi64(bits(m128i*, s))); s += 16; d += d_stride;
+    mm_storel_epi64(bits(m128i*, d), mm_loadl_epi64(bits(m128i*, s))); s += 16; d += d_stride;
+    mm_storel_epi64(bits(m128i*, d), mm_loadl_epi64(bits(m128i*, s))); s += 16; d += d_stride;
+    mm_storel_epi64(bits(m128i*, d), mm_loadl_epi64(bits(m128i*, s))); s += 16; d += d_stride;
+    mm_storel_epi64(bits(m128i*, d), mm_loadl_epi64(bits(m128i*, s))); s += 16; d += d_stride;
+    mm_storel_epi64(bits(m128i*, d), mm_loadl_epi64(bits(m128i*, s))); s += 16; d += d_stride;
+    mm_storel_epi64(bits(m128i*, d), mm_loadl_epi64(bits(m128i*, s)));
+}
+
+fn copy_16x16(d: Pixel*, d_stride: i32, s: Pixel*, s_stride: i32): void {
+    mm_storeu_si128(bits(m128i*, d), mm_loadu_si128(bits(m128i*, s))); s += s_stride; d += d_stride;
+    mm_storeu_si128(bits(m128i*, d), mm_loadu_si128(bits(m128i*, s))); s += s_stride; d += d_stride;
+    mm_storeu_si128(bits(m128i*, d), mm_loadu_si128(bits(m128i*, s))); s += s_stride; d += d_stride;
+    mm_storeu_si128(bits(m128i*, d), mm_loadu_si128(bits(m128i*, s))); s += s_stride; d += d_stride;
+    mm_storeu_si128(bits(m128i*, d), mm_loadu_si128(bits(m128i*, s))); s += s_stride; d += d_stride;
+    mm_storeu_si128(bits(m128i*, d), mm_loadu_si128(bits(m128i*, s))); s += s_stride; d += d_stride;
+    mm_storeu_si128(bits(m128i*, d), mm_loadu_si128(bits(m128i*, s))); s += s_stride; d += d_stride;
+    mm_storeu_si128(bits(m128i*, d), mm_loadu_si128(bits(m128i*, s))); s += s_stride; d += d_stride;
+    mm_storeu_si128(bits(m128i*, d), mm_loadu_si128(bits(m128i*, s))); s += s_stride; d += d_stride;
+    mm_storeu_si128(bits(m128i*, d), mm_loadu_si128(bits(m128i*, s))); s += s_stride; d += d_stride;
+    mm_storeu_si128(bits(m128i*, d), mm_loadu_si128(bits(m128i*, s))); s += s_stride; d += d_stride;
+    mm_storeu_si128(bits(m128i*, d), mm_loadu_si128(bits(m128i*, s))); s += s_stride; d += d_stride;
+    mm_storeu_si128(bits(m128i*, d), mm_loadu_si128(bits(m128i*, s))); s += s_stride; d += d_stride;
+    mm_storeu_si128(bits(m128i*, d), mm_loadu_si128(bits(m128i*, s))); s += s_stride; d += d_stride;
+    mm_storeu_si128(bits(m128i*, d), mm_loadu_si128(bits(m128i*, s))); s += s_stride; d += d_stride;
+    mm_storeu_si128(bits(m128i*, d), mm_loadu_si128(bits(m128i*, s)));
+}
+
+// Extends a w x h picture by guard pixels (8 or 16) on each side, repeating the outermost pixels. w is a multiple of 8.
+// The rows above and below are written 16 pixels at a time, so a width of 8 mod 16 also writes 8 pixels of the right
+// border, which the columns pass then rewrites.
+fn copy_borders(pic: u8*, w: i32, h: i32, guard: i32): void {
+    var rowbytes = w + 2 * guard;
+    var topbot = 2;
+    var s: Pixel* = pic;
+    var d: Pixel* = pic - guard * rowbytes;
+    loop {
+        var cloop = w;
+        loop {
+            var t = mm_loadu_si128(bits(m128i*, s));
+            mm_storeu_si128(bits(m128i*, d), t); d += rowbytes;
+            mm_storeu_si128(bits(m128i*, d), t); d += rowbytes;
+            mm_storeu_si128(bits(m128i*, d), t); d += rowbytes;
+            mm_storeu_si128(bits(m128i*, d), t); d += rowbytes;
+            mm_storeu_si128(bits(m128i*, d), t); d += rowbytes;
+            mm_storeu_si128(bits(m128i*, d), t); d += rowbytes;
+            mm_storeu_si128(bits(m128i*, d), t); d += rowbytes;
+            mm_storeu_si128(bits(m128i*, d), t); d += rowbytes;
+            if guard == 16 {
+                mm_storeu_si128(bits(m128i*, d), t); d += rowbytes;
+                mm_storeu_si128(bits(m128i*, d), t); d += rowbytes;
+                mm_storeu_si128(bits(m128i*, d), t); d += rowbytes;
+                mm_storeu_si128(bits(m128i*, d), t); d += rowbytes;
+                mm_storeu_si128(bits(m128i*, d), t); d += rowbytes;
+                mm_storeu_si128(bits(m128i*, d), t); d += rowbytes;
+                mm_storeu_si128(bits(m128i*, d), t); d += rowbytes;
+                mm_storeu_si128(bits(m128i*, d), t); d += rowbytes;
+            }
+            s += 16;
+            d += 16 - guard * rowbytes;
+            cloop -= 16;
+            if cloop <= 0 { break; }
+        }
+        s = pic + (h - 1) * rowbytes;
+        d = s + rowbytes;
+        topbot--;
+        if topbot == 0 { break; }
+    }
+
+    {
+        var s0: Pixel* = pic - guard * rowbytes;
+        var s1: Pixel* = pic - guard * rowbytes + w - 1;
+        var cloop = 2 * guard + h;
+        if guard == 8 {
+            loop {
+                mm_storel_epi64(bits(m128i*, s0 - 8), mm_set1_epi8(bits(i8, *s0)));
+                mm_storel_epi64(bits(m128i*, s1 + 1), mm_set1_epi8(bits(i8, *s1)));
+                s0 += rowbytes;
+                s1 += rowbytes;
+                cloop--;
+                if cloop == 0 { break; }
+            }
+        } else {
+            loop {
+                mm_storeu_si128(bits(m128i*, s0 - 16), mm_set1_epi8(bits(i8, *s0)));
+                mm_storeu_si128(bits(m128i*, s1 + 1), mm_set1_epi8(bits(i8, *s1)));
+                s0 += rowbytes;
+                s1 += rowbytes;
+                cloop--;
+                if cloop == 0 { break; }
+            }
+        }
+    }
+}
